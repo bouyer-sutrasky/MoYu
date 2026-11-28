@@ -1,0 +1,297 @@
+{
+  "boundary": "Built MoYu Web and API, PostgreSQL 16, Chromium virtual Passkey. Supervisor/runtime responses are fixtures.",
+  "checks": {
+    "空仓库列表可打开且提供添加入口": "pass",
+    "真实 API 与虚拟 Passkey 首次登记、刷新认证": "pass",
+    "健康状态隐去、长列表设置固定": "pass",
+    "A 会话编辑 B 检查命令，HTTP 200、数据库回读、刷新、还原": "pass",
+    "B 唤醒请求、仓库回读，运行时动作由隔离夹具接收": "pass",
+    "返回 A 会话保留文字、附件和已展开的详情": "pass",
+    "旧 SuperAgent 深链接与版本定位、刷新、后退、前进": "pass",
+    "原五组控件通过构建后 Web 渲染": "pass",
+    "部署草稿跨组恢复，保存与回读绑定 B，显示待重启": "pass",
+    "评估 409 与 422 保留草稿、字段反馈和 HTTP 200 回读": "pass",
+    "延迟 A 的旧读回包，B 评估字段保持目标值": "pass",
+    "503 显示恢复入口并可重试": "pass",
+    "旧通知偏好红点默认关闭、独立开关、刷新、活动与历史回跳": "pass",
+    "1440、1300、390 像素和浅深色，手机抽屉关闭、焦点与上下布局": "pass",
+    "只有明确选择在 Work 中使用才切换当前工作仓库": "pass",
+    "移除当前管理仓库，选择与 Work 地址回到可用仓库": "pass",
+    "账号管理退出并回到原 Passkey 鉴权流程": "pass"
+  },
+  "requests": [
+    {
+      "method": "GET",
+      "path": "/api/v1/repositories/8f1caf7a-5c06-4fee-8af7-ceb22035dae1/runtime",
+      "status": 200
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/repositories/e1c1b932-8d7d-4c9f-b36f-f4e6016e9085/runtime",
+      "status": 200
+    },
+    {
+      "method": "PATCH",
+      "path": "/api/v1/repositories/e1c1b932-8d7d-4c9f-b36f-f4e6016e9085",
+      "status": 200
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/repositories/e1c1b932-8d7d-4c9f-b36f-f4e6016e9085/runtime",
+      "status": 200
+    },
+    {
+      "method": "PATCH",
+      "path": "/api/v1/repositories/e1c1b932-8d7d-4c9f-b36f-f4e6016e9085",
+      "status": 200
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/repositories/e1c1b932-8d7d-4c9f-b36f-f4e6016e9085/wake",
+      "status": 200
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/repositories/e1c1b932-8d7d-4c9f-b36f-f4e6016e9085/runtime",
+      "status": 200
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/repositories/8f1caf7a-5c06-4fee-8af7-ceb22035dae1/runtime",
+      "status": 200
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/repositories/e1c1b932-8d7d-4c9f-b36f-f4e6016e9085/superagent/state",
+      "status": 200
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/repositories/e1c1b932-8d7d-4c9f-b36f-f4e6016e9085/superagent/settings",
+      "status": 200
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/repositories/e1c1b932-8d7d-4c9f-b36f-f4e6016e9085/superagent/models",
+      "status": 200
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/repositories/e1c1b932-8d7d-4c9f-b36f-f4e6016e9085/superagent/policy-history",
+      "status": 200
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/repositories/e1c1b932-8d7d-4c9f-b36f-f4e6016e9085/superagent/state",
+      "status": 200
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/repositories/e1c1b932-8d7d-4c9f-b36f-f4e6016e9085/superagent/settings",
+      "status": 200
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/repositories/e1c1b932-8d7d-4c9f-b36f-f4e6016e9085/superagent/models",
+      "status": 200
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/repositories/e1c1b932-8d7d-4c9f-b36f-f4e6016e9085/superagent/policy-history",
+      "status": 200
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/repositories/e1c1b932-8d7d-4c9f-b36f-f4e6016e9085/superagent/models",
+      "status": 200
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/repositories/e1c1b932-8d7d-4c9f-b36f-f4e6016e9085/superagent/models",
+      "status": 200
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/repositories/e1c1b932-8d7d-4c9f-b36f-f4e6016e9085/superagent/policy-history",
+      "status": 200
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/repositories/e1c1b932-8d7d-4c9f-b36f-f4e6016e9085/superagent/models",
+      "status": 200
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/repositories/e1c1b932-8d7d-4c9f-b36f-f4e6016e9085/superagent/prompts",
+      "status": 200
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/repositories/e1c1b932-8d7d-4c9f-b36f-f4e6016e9085/superagent/deployment",
+      "status": 200
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/repositories/e1c1b932-8d7d-4c9f-b36f-f4e6016e9085/superagent/settings",
+      "status": 200
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/repositories/e1c1b932-8d7d-4c9f-b36f-f4e6016e9085/superagent/deployment",
+      "status": 200
+    },
+    {
+      "method": "PUT",
+      "path": "/api/v1/repositories/e1c1b932-8d7d-4c9f-b36f-f4e6016e9085/superagent/deployment",
+      "status": 200
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/repositories/e1c1b932-8d7d-4c9f-b36f-f4e6016e9085/superagent/deployment",
+      "status": 200
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/repositories/e1c1b932-8d7d-4c9f-b36f-f4e6016e9085/superagent/deployment",
+      "status": 200
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/repositories/e1c1b932-8d7d-4c9f-b36f-f4e6016e9085/superagent/state",
+      "status": 200
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/repositories/e1c1b932-8d7d-4c9f-b36f-f4e6016e9085/superagent/settings",
+      "status": 200
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/repositories/e1c1b932-8d7d-4c9f-b36f-f4e6016e9085/superagent/models",
+      "status": 200
+    },
+    {
+      "method": "PUT",
+      "path": "/api/v1/repositories/e1c1b932-8d7d-4c9f-b36f-f4e6016e9085/superagent/settings/eval",
+      "status": 409
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/repositories/e1c1b932-8d7d-4c9f-b36f-f4e6016e9085/superagent/settings",
+      "status": 200
+    },
+    {
+      "method": "PUT",
+      "path": "/api/v1/repositories/e1c1b932-8d7d-4c9f-b36f-f4e6016e9085/superagent/settings/eval",
+      "status": 422
+    },
+    {
+      "method": "PUT",
+      "path": "/api/v1/repositories/e1c1b932-8d7d-4c9f-b36f-f4e6016e9085/superagent/settings/eval",
+      "status": 200
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/repositories/e1c1b932-8d7d-4c9f-b36f-f4e6016e9085/superagent/settings",
+      "status": 200
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/repositories/e1c1b932-8d7d-4c9f-b36f-f4e6016e9085/superagent/state",
+      "status": 200
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/repositories/e1c1b932-8d7d-4c9f-b36f-f4e6016e9085/superagent/settings",
+      "status": 200
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/repositories/e1c1b932-8d7d-4c9f-b36f-f4e6016e9085/superagent/models",
+      "status": 200
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/repositories/8f1caf7a-5c06-4fee-8af7-ceb22035dae1/superagent/state",
+      "status": 200
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/repositories/e1c1b932-8d7d-4c9f-b36f-f4e6016e9085/superagent/state",
+      "status": 200
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/repositories/e1c1b932-8d7d-4c9f-b36f-f4e6016e9085/superagent/settings",
+      "status": 200
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/repositories/e1c1b932-8d7d-4c9f-b36f-f4e6016e9085/superagent/models",
+      "status": 200
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/repositories/8f1caf7a-5c06-4fee-8af7-ceb22035dae1/superagent/settings",
+      "status": 200
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/repositories/e1c1b932-8d7d-4c9f-b36f-f4e6016e9085/superagent/state",
+      "status": 503
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/repositories/e1c1b932-8d7d-4c9f-b36f-f4e6016e9085/superagent/state",
+      "status": 200
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/repositories/e1c1b932-8d7d-4c9f-b36f-f4e6016e9085/superagent/settings",
+      "status": 200
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/repositories/e1c1b932-8d7d-4c9f-b36f-f4e6016e9085/superagent/models",
+      "status": 200
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/repositories/e1c1b932-8d7d-4c9f-b36f-f4e6016e9085/runtime",
+      "status": 200
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/repositories/e1c1b932-8d7d-4c9f-b36f-f4e6016e9085/runtime",
+      "status": 200
+    },
+    {
+      "method": "DELETE",
+      "path": "/api/v1/repositories/e1c1b932-8d7d-4c9f-b36f-f4e6016e9085",
+      "status": 202
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/repositories/8f1caf7a-5c06-4fee-8af7-ceb22035dae1/runtime",
+      "status": 200
+    }
+  ],
+  "screenshots": [
+    "work-1440-light.png",
+    "work-1300-light.png",
+    "repositories-1440-light.png",
+    "repositories-1300-light.png",
+    "superagent-1440-light.png",
+    "superagent-1300-light.png",
+    "work-1440-dark.png",
+    "repositories-1440-dark.png",
+    "superagent-1440-dark.png",
+    "work-390-light.png",
+    "repositories-390-light.png",
+    "superagent-390-light.png",
+    "work-390-dark.png",
+    "repositories-390-dark.png",
+    "superagent-390-dark.png"
+  ],
+  "errors": []
+}
