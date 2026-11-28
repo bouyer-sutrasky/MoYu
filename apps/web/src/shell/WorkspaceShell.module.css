@@ -1963,8 +1963,8 @@
 }
 
 @media (max-width: 420px) {
-  .breadcrumb span:first-child,
-  .breadcrumbSeparator:first-of-type {
+  .breadcrumb > span:first-child,
+  .breadcrumb > span:nth-child(2) {
     display: none;
   }
 
