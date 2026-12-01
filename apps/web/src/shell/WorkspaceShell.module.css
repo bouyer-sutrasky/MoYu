@@ -76,17 +76,14 @@
   font: var(--dsw-font-s-strong-14);
 }
 
-.sidebarBrandMark,
-.sidebarRailMark {
-  display: grid;
-  place-items: center;
+.sidebarBrandMark {
+  composes: mark from '../styles/brand.module.css';
   width: 24px;
   height: 24px;
-  border-radius: var(--dsw-radius-sm);
-  background: var(--dsw-alias-brand-primary);
-  color: var(--dsw-alias-label-primary-foreground);
-  font: var(--dsw-font-xxs-strong-12);
-  letter-spacing: -0.03em;
+}
+
+.sidebarRailMark {
+  composes: sidebarBrandMark;
 }
 
 .sidebarToggle {

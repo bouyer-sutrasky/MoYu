@@ -36,6 +36,7 @@ import { AddRepositoryDialog } from './AddRepositoryDialog';
 import { RepositoriesPage, type RepositoryAction } from './RepositoriesPage';
 import { SuperagentPage } from './SuperagentPage';
 import { Sidebar } from './Sidebar';
+import { loadLastTaskRepositoryId, saveLastTaskRepositoryId } from './repositoryPreference';
 import type { SettingsGroup } from '../superagent/contract';
 import {
   isPermanentTargetFailure,
@@ -156,6 +157,11 @@ export function WorkspaceShell({
   const [repositories, setRepositories] = useState<RepositorySummary[]>([]);
   const [repositoriesStatus, setRepositoriesStatus] = useState<LoadStatus>('loading');
   const [repositoriesError, setRepositoriesError] = useState<string | null>(null);
+  const [lastTaskRepositoryId, setLastTaskRepositoryId] = useState<string | null>(() =>
+    loadLastTaskRepositoryId(me.owner.id),
+  );
+  const [recentRepositoryId, setRecentRepositoryId] = useState<string | null>(null);
+  const [recentRepositoryStatus, setRecentRepositoryStatus] = useState<LoadStatus>('idle');
   const [selectedRepositoryId, setSelectedRepositoryId] = useState<string | null>(null);
 
   const [conversations, setConversations] = useState<ConversationSummary[]>([]);
@@ -213,6 +219,7 @@ export function WorkspaceShell({
   const [runtimeErrors, setRuntimeErrors] = useState<Record<string, string | null>>({});
   const runtimeRequestsRef = useRef(new Map<string, number>());
   const repositoriesRequestRef = useRef(0);
+  const recentRepositoryRequestRef = useRef(0);
   const busyRepositoriesRef = useRef(new Set<string>());
 
   const conversationRequestRef = useRef(0);
@@ -288,6 +295,14 @@ export function WorkspaceShell({
       );
     },
     [],
+  );
+
+  const rememberTaskRepository = useCallback(
+    (repositoryId: string) => {
+      setLastTaskRepositoryId(repositoryId);
+      saveLastTaskRepositoryId(me.owner.id, repositoryId);
+    },
+    [me.owner.id],
   );
 
   const refreshRepositoryRuntime = useCallback(
@@ -944,6 +959,52 @@ export function WorkspaceShell({
     void loadRepositories();
   }, [loadRepositories]);
 
+  // A fresh visit has no repository in the URL. Start from the repository of
+  // the last task instead of whichever repository happens to sort first. Local
+  // storage covers this browser; the API fallback covers a new browser/device.
+  useEffect(() => {
+    if (repositoriesStatus !== 'ready' || recentRepositoryStatus !== 'idle') return;
+    const requested = routeRef.current.repositoryId;
+    if (
+      (requested && repositories.some((repository) => repository.id === requested)) ||
+      (lastTaskRepositoryId &&
+        repositories.some((repository) => repository.id === lastTaskRepositoryId)) ||
+      repositories.length === 0
+    ) {
+      setRecentRepositoryStatus('ready');
+      return;
+    }
+    const request = ++recentRepositoryRequestRef.current;
+    setRecentRepositoryStatus('loading');
+    void (async () => {
+      try {
+        const result = await api.recentConversations(20);
+        if (request !== recentRepositoryRequestRef.current) return;
+        const latestTask = result.conversations.find(
+          (conversation) => conversation.mode === 'work' && conversation.task !== null,
+        );
+        setRecentRepositoryId(latestTask?.repositoryId ?? null);
+      } catch (caught) {
+        if (request !== recentRepositoryRequestRef.current) return;
+        if (caught instanceof ApiClientError && caught.status === 401) {
+          onSessionLost();
+          return;
+        }
+        setRecentRepositoryId(null);
+      } finally {
+        if (request === recentRepositoryRequestRef.current) {
+          setRecentRepositoryStatus('ready');
+        }
+      }
+    })();
+  }, [
+    lastTaskRepositoryId,
+    onSessionLost,
+    recentRepositoryStatus,
+    repositories,
+    repositoriesStatus,
+  ]);
+
   // The unread badge is derived from the durable activity feed and this
   // browser's read markers, so reopening a page restores what is still unread.
   useEffect(() => {
@@ -975,13 +1036,34 @@ export function WorkspaceShell({
       }
       return;
     }
+    const preferredRepositoryId =
+      lastTaskRepositoryId &&
+      repositories.some((repository) => repository.id === lastTaskRepositoryId)
+        ? lastTaskRepositoryId
+        : recentRepositoryId &&
+            repositories.some((repository) => repository.id === recentRepositoryId)
+          ? recentRepositoryId
+          : null;
+    if (preferredRepositoryId) {
+      if (selectedRepositoryId !== preferredRepositoryId) {
+        setSelectedRepositoryId(preferredRepositoryId);
+      }
+      return;
+    }
+    if (recentRepositoryStatus !== 'ready') return;
     if (
       !selectedRepositoryId ||
       !repositories.some((repository) => repository.id === selectedRepositoryId)
     ) {
       setSelectedRepositoryId(repositories[0]?.id ?? null);
     }
-  }, [repositories, selectedRepositoryId]);
+  }, [
+    lastTaskRepositoryId,
+    recentRepositoryId,
+    recentRepositoryStatus,
+    repositories,
+    selectedRepositoryId,
+  ]);
 
   useEffect(() => {
     conversationsRequestRef.current += 1;
@@ -1072,7 +1154,24 @@ export function WorkspaceShell({
       return;
     }
 
+    const rememberedIsUsable =
+      lastTaskRepositoryId &&
+      repositories.some((repository) => repository.id === lastTaskRepositoryId);
+    const requestedIsUsable =
+      desired.repositoryId &&
+      repositories.some((repository) => repository.id === desired.repositoryId);
+    if (!requestedIsUsable && !rememberedIsUsable && recentRepositoryStatus !== 'ready') {
+      return;
+    }
+
     const fallbackRepositoryId = (() => {
+      if (rememberedIsUsable) return lastTaskRepositoryId;
+      if (
+        recentRepositoryId &&
+        repositories.some((repository) => repository.id === recentRepositoryId)
+      ) {
+        return recentRepositoryId;
+      }
       const current = selectedRepositoryIdRef.current;
       if (current && repositories.some((repository) => repository.id === current)) {
         return current;
@@ -1129,6 +1228,7 @@ export function WorkspaceShell({
         if (!repositories.some((repository) => repository.id === target.repositoryId)) {
           throw new ApiClientError(404, 'not_found', 'Conversation repository is not accessible');
         }
+        rememberTaskRepository(target.repositoryId);
         if (selectedRepositoryIdRef.current !== target.repositoryId) {
           pendingOpenRef.current = {
             conversationId: target.id,
@@ -1168,7 +1268,18 @@ export function WorkspaceShell({
         commitRoute({ ...routeRef.current, conversationId: null }, { replace: true });
       }
     })();
-  }, [route, repositories, repositoriesStatus, routeRetryKey, commitRoute, onSessionLost]);
+  }, [
+    route,
+    repositories,
+    repositoriesStatus,
+    routeRetryKey,
+    commitRoute,
+    lastTaskRepositoryId,
+    recentRepositoryId,
+    recentRepositoryStatus,
+    rememberTaskRepository,
+    onSessionLost,
+  ]);
 
   // Management targets are resolved independently from the Work location.
   useEffect(() => {
@@ -1698,9 +1809,11 @@ export function WorkspaceShell({
     setRouteNotice(null);
     setSelectedConversationId(id);
     setSidebarOpen(false);
+    const repositoryId = selectedRepositoryIdRef.current ?? routeRef.current.repositoryId;
+    if (repositoryId) rememberTaskRepository(repositoryId);
     commitRoute({
       ...routeRef.current,
-      repositoryId: selectedRepositoryIdRef.current ?? routeRef.current.repositoryId,
+      repositoryId,
       conversationId: id,
       settings: null,
       repositories: undefined,
@@ -1712,6 +1825,7 @@ export function WorkspaceShell({
     setCreatingTask(false);
     setSelectedConversationId(created.id);
     setSidebarOpen(false);
+    rememberTaskRepository(created.repositoryId);
     commitRoute({
       ...routeRef.current,
       repositoryId: created.repositoryId ?? routeRef.current.repositoryId,

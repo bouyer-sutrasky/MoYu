@@ -111,9 +111,7 @@ export function Sidebar({
         title={collapsed ? '展开侧边栏' : '收起侧边栏'}
         onClick={toggle}
       >
-        <span className={styles.sidebarRailMark} aria-hidden="true">
-          Mo
-        </span>
+        <span className={styles.sidebarRailMark} aria-hidden="true" />
         <Icon name="panel" size={16} className={styles.sidebarPanelIcon} />
       </button>
       <button
@@ -128,9 +126,7 @@ export function Sidebar({
       <div className={styles.sidebarContent}>
         <div className={styles.sidebarHeader}>
           <div className={styles.sidebarBrand}>
-            <span className={styles.sidebarBrandMark} aria-hidden="true">
-              Mo
-            </span>
+            <span className={styles.sidebarBrandMark} aria-hidden="true" />
             <strong>MoYu</strong>
           </div>
         </div>

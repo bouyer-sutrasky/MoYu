@@ -74,7 +74,7 @@ function AppInner() {
   if (session.status === 'loading') {
     return (
       <main className={styles.splash} aria-busy="true">
-        <span className={styles.splashMark}>Mo</span>
+        <span className={styles.splashMark} role="img" aria-label="MoYu" />
         <p>正在读取登录状态…</p>
       </main>
     );
@@ -83,7 +83,7 @@ function AppInner() {
   if (session.status === 'error') {
     return (
       <main className={styles.splash}>
-        <span className={styles.splashMark}>Mo</span>
+        <span className={styles.splashMark} role="img" aria-label="MoYu" />
         <h1>无法打开工作台</h1>
         <p className={styles.errorText}>{session.message}</p>
         <button type="button" className={styles.retry} onClick={() => void refresh()}>

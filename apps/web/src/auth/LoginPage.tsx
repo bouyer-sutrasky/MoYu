@@ -39,9 +39,7 @@ export function LoginPage({ authState, onAuthenticated }: LoginPageProps) {
     <main className={styles.page}>
       <section className={styles.card} aria-labelledby="login-title">
         <div className={styles.brandRow}>
-          <span className={styles.mark} aria-hidden="true">
-            Mo
-          </span>
+          <span className={styles.mark} aria-hidden="true" />
           <div>
             <p className={styles.eyebrow}>MoYu · 个人智能体工作台</p>
             <p className={styles.phase}>M2 · Passkey 与页面外壳</p>

@@ -10,7 +10,8 @@ import type { SettingsGroup } from '../superagent/contract';
  * Parsing never trusts a value. Only ids shaped like UUIDs and the known
  * section/group names survive; every other value is dropped and the caller
  * resolves the remaining target against the owner's actual repositories
- * before it falls back to the first repository.
+ * before it falls back to the repository of the last task, then the first
+ * repository.
  */
 export const WORKSPACE_SETTINGS_SECTIONS = [
   'appearance',
