@@ -1,23 +1,32 @@
-# MoYu 部署与验收事实（现行）
-
-本文件记录**当前真实环境**，供每个阶段任务直接引用，不必在 Issue 里重复交代。
-事实变更时（换域名、换端口、换机器）更新本文件并走 PR，不要散落在 Issue 里。
-
-## 0. 2026-11-17 现场快照
+## 0. 2026-12-01 现场快照
 
 - 公网 `https://moyu.sutrasky.com` 当前 nginx upstream 是 `127.0.0.1:4310`，由
   `moyu-m6c-api.service` 提供服务；旧 `moyu.service`（4300）已停止但仍 enabled。
-- 旧 bootstrap 的 `127.0.0.1:3082` 仍可能监听（本轮现场为 node PID `2146551`），
-  它不属于当前 M6-C 发布链；未获所有者决定前不要重启、替换或清理。
+- 旧 bootstrap 的 `127.0.0.1:3082` 仍可能监听，它不属于当前 M6-C 发布链；
+  未获所有者决定前不要重启、替换或清理。
 - API、supervisor 与 dispatcher 的实际进程目录均为
-  `/opt/moyu-m6c/releases/9b9bff9850d5`；本机 `/readyz` 返回应用与数据库健康。
-  发布与回滚操作见 [M6-C 运行手册](./M6-C-RUNBOOK.md)。
-- 在用数据库是 `moyu_m6c`，2026-11-16 回读 20 条迁移；0019 正向文件 hash
-  为 `e26aa1a486c36303d69dbae6b5f125187738d1c3460184f119e009a95fda7453`。
+  `/opt/moyu-m6c/releases/37b47d7d5caa`（main 合并提交
+  `37b47d7d5caa0003c94c9246398cc92bcc553fe4`）；`current` symlink 指向同一目录。
+- 运行插件为 `/opt/moyu-m6c/artifacts/superagent-37b47d7d5caa`，入口
+  `lib/index.js` SHA-256 为
+  `ff46314942f216139632ba97aac82a6bbbcd78fd6a3abf6686cbc24c293f711a`；本版本新增
+  `0031-host-restart-stop-proof` 与 `0032-pause-recheck` 补丁。
+- 2026-12-01 发布后回读：本机与公网 `/readyz` 均 HTTP 200，supervisor health
+  HTTP 200，`scripts/m6c/verify-running.mjs` 三个服务均 `OK`。在线 runtime 的
+  dispatcher 握手日志确认 `pauseRecheckSupported: true`，`panel/settings`、
+  `panel/state` 与 `deployment` 回读均为 200。
+- 在用数据库是 `moyu_m6c`，2026-12-01 回读 25 条迁移；journal 末项为
+  `0024_deletion_operation_id`。本次发布没有新增迁移。
+- 发布前版本为 `/opt/moyu-m6c/releases/b6c2efab08e2`
+  （`b6c2efab08e2703cc8e974dda7ff872db3122612`），保持不可变，供回滚。
+- 本次一致备份集：`/root/m6c-backups/M6C-DEPLOY-37B47D7-20261201T0808Z/backup`，
+  8 个 part 均已按 manifest 重算 SHA-256 通过；发布证据见
+  `docs/evidence/m6c/M6C-DEPLOY-20261201/`。
 - M6-C unit 模板在 `deploy/systemd/moyu-m6c-*.{service,slice}`；正式切换必须
   三服务指向同一 release，并用 `scripts/m6c/verify-running.mjs` 回读 MainPID、
-  cwd、cmdline 和制品 hash。
-- 切换版本后重新回读运行状态并更新本节。
+  cwd、cmdline 和制品 hash。切换版本后重新回读运行状态并更新本节。
+- 本次未执行 owner 会话下的真实任务、暂停恢复和设置写入验收；不得把面板回读
+  当作完整业务闭环证据。
 
 ## 1. 仓库与流程
 

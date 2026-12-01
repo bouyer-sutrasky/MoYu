@@ -1,0 +1,1 @@
+{"data":{"status":"ready","writable":true,"mode":"config","revision":1190570588,"value":{"promptMaxChars":100000,"admissionContextMaxPages":10,"admissionContextTimeoutMs":15000},"stateDir":"/var/lib/moyu-m6c/dsh/homes/m6c-3/state/m6c-3","profile":"m6c-3","instanceId":"7a838ef8-335f-41c6-8380-26c7dc6a83ae:m6c-3:2026-11-20T04:46:21.982Z"}}

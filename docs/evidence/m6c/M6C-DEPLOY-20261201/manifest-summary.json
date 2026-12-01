@@ -1,0 +1,16 @@
+{
+  "gitHead": "37b47d7d5caa0003c94c9246398cc92bcc553fe4",
+  "gitTree": "f5198ab9e9f19face41e0c3c62636b3f4be9b2fd",
+  "artifacts": {
+    "apps/api/dist/server.js": "0328c27c99f3540aacda29771d6038d0c81a5083d774b15a65c13ba5dd34e685",
+    "apps/supervisor/dist/main.js": "17e8bf0360d7d6a9683f7359929505b077e9725566ddbc50655e6acdf0e05186",
+    "apps/dispatcher/dist/main.js": "21fdafc1628b02ab5df8a5fdb2ce464f96037c90506ca3353036d8f1eec1fd28",
+    "apps/web/dist/index.html": "b9a215c3305a4dc549d6ac631fa4a1289b39c502b16ff40dd966ca6a8ba630e8"
+  },
+  "pluginEntrySha256": "ff46314942f216139632ba97aac82a6bbbcd78fd6a3abf6686cbc24c293f711a",
+  "migrations": {
+    "count": 25,
+    "last": "0024_deletion_operation_id",
+    "journalSha256": "811d2401822ab1012da9e22227c74a4d065f6acb97317d6cc35b644ee4389bbd"
+  }
+}
