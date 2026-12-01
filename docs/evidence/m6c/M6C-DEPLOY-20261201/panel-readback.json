@@ -1,0 +1,50 @@
+{
+  "checkedAt": "2026-12-01T08:15:14Z",
+  "repositoryId": "7a838ef8-335f-41c6-8380-26c7dc6a83ae",
+  "profile": "m6c-3",
+  "panel": {
+    "state": {
+      "http": 200,
+      "runtime": "ready",
+      "workspace": "ready",
+      "github": "ready",
+      "load": {
+        "running": 0,
+        "queued": 0,
+        "maxWorkers": 1
+      }
+    },
+    "settings": {
+      "http": 200,
+      "bytes": 12909,
+      "policyVersion": "47f85c5f8138637779f50973c8941e0e",
+      "blocks": [
+        "eval",
+        "executor",
+        "policy"
+      ]
+    },
+    "sources": {
+      "http": 200,
+      "sources": [
+        {
+          "id": "github",
+          "state": "ready",
+          "enabled": true
+        },
+        {
+          "id": "workspace",
+          "state": "ready",
+          "enabled": true
+        }
+      ]
+    },
+    "deployment": {
+      "http": 200,
+      "status": "ready",
+      "writable": true,
+      "profile": "m6c-3",
+      "instanceId": "7a838ef8-335f-41c6-8380-26c7dc6a83ae:m6c-3:2026-11-20T04:46:21.982Z"
+    }
+  }
+}
