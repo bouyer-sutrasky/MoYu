@@ -21,7 +21,9 @@
 
 .shell {
   display: grid;
-  --workspace-sidebar-width: 244px;
+  --workspace-expanded-sidebar-width: 244px;
+  --workspace-rail-width: 56px;
+  --workspace-sidebar-width: var(--workspace-expanded-sidebar-width);
   grid-template-columns: var(--workspace-sidebar-width) minmax(0, 1fr);
   height: 100dvh;
 }
@@ -33,13 +35,27 @@
 /* ---------------------------------- Sidebar --------------------------------- */
 
 .sidebar {
+  position: relative;
+  min-width: 0;
+  min-height: 0;
+  overflow: clip;
+  border-right: 1px solid var(--dsw-alias-border-l2);
+  background: var(--dsw-specific-sidebar-fill);
+}
+
+.sidebarContent {
   display: grid;
   grid-template-rows: auto auto auto minmax(0, 1fr) auto;
   align-items: start;
+  height: 100%;
   min-height: 0;
   padding: 6px 12px 12px;
-  border-right: 1px solid var(--dsw-alias-border-l2);
-  background: var(--dsw-specific-sidebar-fill);
+}
+
+.sidebarConversationSlot {
+  min-height: 0;
+  min-width: 0;
+  height: 100%;
 }
 
 .sidebarHeader {
@@ -74,6 +90,9 @@
 }
 
 .sidebarToggle {
+  position: absolute;
+  z-index: 1;
+  inset: 15px 10px auto auto;
   display: grid;
   place-items: center;
   width: 36px;
@@ -172,56 +191,6 @@
   gap: 2px;
   padding: 12px 0 8px;
   border-bottom: 1px solid var(--dsw-alias-border-l2);
-}
-
-.sidebarSection {
-  display: grid;
-  grid-template-rows: auto minmax(0, 1fr);
-  min-height: 0;
-  height: 100%;
-  max-block-size: 48dvh;
-  padding-top: 8px;
-}
-
-.conversationScroll {
-  min-height: 0;
-  overflow-y: auto;
-  overscroll-behavior: contain;
-  padding: 4px 0;
-}
-
-.sectionHeading {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  padding: 0 6px;
-}
-
-.sectionHeading h2 {
-  margin: 0;
-  color: var(--dsw-alias-label-tertiary);
-  font: var(--dsw-font-xxxs-strong-11);
-  letter-spacing: 0.08em;
-  text-transform: uppercase;
-}
-
-.iconButton {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 30px;
-  height: 30px;
-  flex: none;
-  border: 0;
-  border-radius: var(--dsw-radius-sm);
-  background: transparent;
-  color: var(--dsw-alias-label-tertiary);
-}
-
-.iconButton:hover {
-  background: var(--dsw-alias-interactive-bg-hover);
-  color: var(--dsw-alias-label-primary);
 }
 
 .sectionHint {
@@ -838,50 +807,6 @@
 }
 
 /* ------------------------------- Conversations ------------------------------ */
-
-.conversationList {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  margin: 0;
-  padding: 0;
-  list-style: none;
-}
-
-.conversationItem {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  width: 100%;
-  padding: 6px 10px;
-  border: 0;
-  border-radius: var(--dsw-radius-md);
-  background: transparent;
-  color: var(--dsw-alias-label-secondary);
-  text-align: left;
-}
-
-.conversationItem:hover {
-  background: var(--dsw-alias-interactive-bg-hover);
-  color: var(--dsw-alias-label-primary);
-}
-
-.conversationItemActive {
-  background: var(--dsw-specific-sidebar-nav-item-active);
-  color: var(--dsw-alias-label-primary);
-}
-
-.conversationItem svg {
-  flex: none;
-}
-
-.conversationTitle {
-  overflow: hidden;
-  color: inherit;
-  font: var(--dsw-font-xs-strong-13);
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
 
 /* ------------------------------ Connection pill ----------------------------- */
 
@@ -1736,20 +1661,6 @@
   text-align: center;
 }
 
-.sectionMore {
-  display: flex;
-  flex-direction: column;
-  align-items: flex-start;
-  gap: 6px;
-  padding: 2px 4px 4px;
-}
-
-.sectionMore p {
-  margin: 0;
-  color: var(--dsw-alias-state-error-primary);
-  font: var(--dsw-font-xxxs-11);
-}
-
 /* ------------------------- Effective task configuration -------------------- */
 
 .configSummary {
@@ -1874,34 +1785,53 @@
 }
 
 @media (width > 900px) {
-  .sidebarCollapsed {
-    --workspace-sidebar-width: 56px;
+  .shell {
+    transition: grid-template-columns 280ms var(--ds-ease-in-out);
   }
 
-  .sidebarCollapsed .sidebar {
+  .sidebarCollapsed {
+    --workspace-sidebar-width: var(--workspace-rail-width);
+  }
+
+  .sidebarContent {
+    width: calc(var(--workspace-expanded-sidebar-width) - 1px);
+    transition: opacity var(--sidebar-content-fade) var(--ds-ease-in-out);
+  }
+
+  .sidebarFading .sidebarContent {
+    opacity: 0;
+    pointer-events: none;
+  }
+
+  .sidebarEntering .sidebarContent {
+    animation: sidebarFadeIn var(--sidebar-content-fade) var(--ds-ease-in-out);
+  }
+
+  .sidebarRail .sidebarContent {
+    width: calc(var(--workspace-rail-width) - 1px);
     padding: 18px 9px 6px;
   }
 
-  .sidebarCollapsed .sidebarHeader {
+  .sidebarRail .sidebarHeader {
     min-height: 36px;
     margin-bottom: 12px;
   }
 
-  .sidebarCollapsed .sidebarBrand,
-  .sidebarCollapsed .sidebarToggle:not(:hover):not(:focus-visible) .sidebarPanelIcon,
-  .sidebarCollapsed .navButtonValue {
+  .sidebarRail .sidebarBrand,
+  .sidebarRail .sidebarToggle:not(:hover):not(:focus-visible) .sidebarPanelIcon,
+  .sidebarRail .navButtonValue {
     display: none;
   }
 
-  .sidebarCollapsed .sidebarToggle:not(:hover):not(:focus-visible) .sidebarRailMark {
+  .sidebarRail .sidebarToggle:not(:hover):not(:focus-visible) .sidebarRailMark {
     display: grid;
   }
 
-  .sidebarCollapsed .sidebarSection {
+  .sidebarRail .sidebarConversationSlot {
     visibility: hidden;
   }
 
-  .sidebarCollapsed .modeSwitch {
+  .sidebarRail .modeSwitch {
     grid-template-columns: 1fr;
     gap: 2px;
     padding: 0;
@@ -1909,7 +1839,7 @@
     background: transparent;
   }
 
-  .sidebarCollapsed .sidebarLabel {
+  .sidebarRail .sidebarLabel {
     position: absolute;
     width: 1px;
     height: 1px;
@@ -1918,8 +1848,8 @@
     white-space: nowrap;
   }
 
-  .sidebarCollapsed .sidebarNewConversation,
-  .sidebarCollapsed .navButton {
+  .sidebarRail .sidebarNewConversation,
+  .sidebarRail .navButton {
     justify-content: center;
     width: 36px;
     height: 36px;
@@ -1928,19 +1858,25 @@
     padding: 0;
   }
 
-  .sidebarCollapsed .sidebarNewConversation {
+  .sidebarRail .sidebarNewConversation {
     margin: 0 0 6px;
     border-color: transparent;
     background: transparent;
   }
 
-  .sidebarCollapsed .sidebarNewConversation:hover:not(:disabled) {
+  .sidebarRail .sidebarNewConversation:hover:not(:disabled) {
     background: var(--dsw-alias-interactive-bg-hover);
   }
 
-  .sidebarCollapsed .sidebarNewIcon {
+  .sidebarRail .sidebarNewIcon {
     width: 18px;
     height: 18px;
+  }
+}
+
+@keyframes sidebarFadeIn {
+  from {
+    opacity: 0;
   }
 }
 
@@ -1958,13 +1894,18 @@
     width: min(300px, 86vw);
     border-right: 1px solid var(--dsw-alias-border-l3);
     box-shadow: var(--dsw-elevation-prominent);
+    pointer-events: none;
     transform: translateX(-102%);
-    transition: transform var(--ds-transition-duration) var(--ds-ease-in-out);
+    transition:
+      transform var(--ds-transition-duration) var(--ds-ease-in-out),
+      visibility 0s linear var(--ds-transition-duration);
   }
 
   .sidebarOpen {
     visibility: visible;
+    pointer-events: auto;
     transform: none;
+    transition: transform var(--ds-transition-duration) var(--ds-ease-in-out);
   }
 
   .sidebarToggle:not(.mobileClose) {
@@ -3138,5 +3079,16 @@
     gap: 13px;
     margin-top: 18px;
     margin-bottom: 20px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .shell,
+  .sidebar,
+  .sidebarOpen,
+  .sidebarContent,
+  .sidebarEntering .sidebarContent {
+    animation: none;
+    transition: none;
   }
 }

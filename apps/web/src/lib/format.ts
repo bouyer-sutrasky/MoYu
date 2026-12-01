@@ -357,7 +357,7 @@ function isSameDay(left: Date, right: Date): boolean {
 }
 
 /** Compact "updated at" copy for the conversation list. */
-export function formatUpdatedAt(value: string): string {
+export function formatUpdatedAt(value: string, compact = false): string {
   const date = new Date(value);
   if (Number.isNaN(date.getTime())) {
     return value;
@@ -365,10 +365,12 @@ export function formatUpdatedAt(value: string): string {
   const now = new Date();
   const time = `${pad(date.getHours())}:${pad(date.getMinutes())}`;
   if (isSameDay(date, now)) {
-    return `今天 ${time}`;
+    return compact ? time : `今天 ${time}`;
   }
   if (date.getFullYear() === now.getFullYear()) {
-    return `${date.getMonth() + 1}月${date.getDate()}日 ${time}`;
+    return compact
+      ? `${date.getMonth() + 1}/${date.getDate()}`
+      : `${date.getMonth() + 1}月${date.getDate()}日 ${time}`;
   }
   return `${date.getFullYear()}年${date.getMonth() + 1}月${date.getDate()}日`;
 }

@@ -1,0 +1,137 @@
+.region {
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr);
+  min-width: 0;
+  min-height: 0;
+  block-size: 100%;
+  max-block-size: 48dvh;
+  padding-block-start: 9px;
+}
+
+.region h2 {
+  margin: 0 0 4px;
+  padding: 0 8px;
+  color: var(--dsw-alias-label-tertiary);
+  font: var(--dsw-font-xxxs-strong-11);
+}
+
+.viewport {
+  position: relative;
+  min-height: 0;
+}
+
+.viewport::after {
+  position: absolute;
+  inset: auto 8px 0 0;
+  height: 16px;
+  background: linear-gradient(transparent, var(--dsw-specific-sidebar-fill));
+  content: '';
+  pointer-events: none;
+}
+
+.scroll {
+  height: 100%;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-gutter: stable;
+  scrollbar-width: thin;
+  scrollbar-color: transparent transparent;
+  padding-block-end: 16px;
+}
+
+.scroll:hover,
+.scroll:focus-within {
+  scrollbar-color: var(--dsw-alias-scrollbar-bg-l2) transparent;
+}
+
+.rows {
+  display: grid;
+  gap: 2px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  min-width: 0;
+  height: 32px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--dsw-alias-label-primary);
+  text-align: left;
+  font: var(--dsw-font-xs-13);
+  cursor: pointer;
+}
+
+.row:hover,
+.row[aria-current='true'] {
+  background: var(--dsw-alias-interactive-bg-hover);
+}
+
+.row[aria-current='true'] .title {
+  font-weight: 600;
+}
+
+.title {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.time {
+  flex: none;
+  color: var(--dsw-alias-label-tertiary);
+  font: var(--dsw-font-xxxs-11);
+  font-variant-numeric: tabular-nums;
+}
+
+.indicator {
+  flex: none;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--dsw-alias-state-business-primary);
+}
+
+.indicator[data-tone='attention'] {
+  background: var(--dsw-alias-state-warn-primary);
+}
+
+.indicator[data-tone='error'] {
+  background: var(--dsw-alias-state-error-primary);
+}
+
+.hint,
+.feedback {
+  margin: 0;
+  padding: 8px;
+  color: var(--dsw-alias-label-tertiary);
+  font: var(--dsw-font-xs-13);
+}
+
+.feedback p {
+  margin: 0 0 4px;
+  color: var(--dsw-alias-state-error-primary);
+}
+
+.feedback button {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--dsw-alias-link);
+  font: inherit;
+  cursor: pointer;
+}
+
+.feedback button:disabled {
+  color: var(--dsw-alias-label-tertiary);
+  cursor: default;
+}
