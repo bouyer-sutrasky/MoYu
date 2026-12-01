@@ -316,6 +316,16 @@ export const api = {
     }
     return request(`/api/v1/conversations?${query.toString()}`, conversationListDataSchema);
   },
+  /**
+   * Lists conversations across every repository owned by the signed-in owner.
+   * The API already scopes the query to the owner; this is used to recover the
+   * repository of the most recently used task when this browser has no local
+   * preference yet.
+   */
+  recentConversations(limit = 20): Promise<ConversationListData> {
+    const query = new URLSearchParams({ limit: String(limit) });
+    return request(`/api/v1/conversations?${query.toString()}`, conversationListDataSchema);
+  },
   createConversation(input: CreateConversationInput): Promise<ConversationDetailData> {
     return request('/api/v1/conversations', conversationDetailDataSchema, {
       method: 'POST',
