@@ -1,4 +1,10 @@
 import clsx from 'clsx';
+import {
+  useEffect,
+  useRef,
+  type MouseEvent as ReactMouseEvent,
+  type PointerEvent as ReactPointerEvent,
+} from 'react';
 import type { RepositorySummary } from '@moyu/contracts';
 
 import { Icon } from '../components/Icon';
@@ -16,6 +22,17 @@ import { RepositoryCheckCommands } from './RepositorySettingsDialog';
 import styles from './WorkspaceShell.module.css';
 
 export type RepositoryAction = 'wake' | 'sleep' | 'retry' | 'retry_stop' | 'prepare';
+
+const LONG_PRESS_MS = 220;
+const DRAG_THRESHOLD_PX = 4;
+
+interface RepositoryDragState {
+  pointerId: number;
+  startX: number;
+  startScrollLeft: number;
+  active: boolean;
+  moved: boolean;
+}
 
 export function RepositoriesPage({
   repositories,
@@ -52,6 +69,103 @@ export function RepositoriesPage({
   onSaved: (repository: RepositorySummary) => void;
   onSessionLost: () => void;
 }) {
+  const dragRef = useRef<RepositoryDragState | null>(null);
+  const pressTimerRef = useRef<number | null>(null);
+  const suppressClickRef = useRef(false);
+
+  useEffect(
+    () => () => {
+      if (pressTimerRef.current !== null) window.clearTimeout(pressTimerRef.current);
+    },
+    [],
+  );
+
+  function clearPressTimer() {
+    if (pressTimerRef.current === null) return;
+    window.clearTimeout(pressTimerRef.current);
+    pressTimerRef.current = null;
+  }
+
+  function beginRepositoryDrag(event: ReactPointerEvent<HTMLElement>) {
+    if (event.pointerType === 'mouse' && event.button !== 0) return;
+    const list = event.currentTarget;
+    const pointerId = event.pointerId;
+    clearPressTimer();
+    suppressClickRef.current = false;
+    dragRef.current = {
+      pointerId,
+      startX: event.clientX,
+      startScrollLeft: list.scrollLeft,
+      active: false,
+      moved: false,
+    };
+    pressTimerRef.current = window.setTimeout(() => {
+      const drag = dragRef.current;
+      if (!drag || drag.pointerId !== pointerId) return;
+      drag.active = true;
+      pressTimerRef.current = null;
+      list.dataset.dragging = 'true';
+      try {
+        list.setPointerCapture(pointerId);
+      } catch {
+        // The pointer may disappear before the timer fires; pointercancel and
+        // pointerleave still clean up the transient drag state.
+      }
+    }, LONG_PRESS_MS);
+  }
+
+  function moveRepositoryDrag(event: ReactPointerEvent<HTMLElement>) {
+    const drag = dragRef.current;
+    if (!drag || drag.pointerId !== event.pointerId) return;
+    const delta = event.clientX - drag.startX;
+    if (!drag.active) {
+      if (Math.abs(delta) > DRAG_THRESHOLD_PX) {
+        clearPressTimer();
+        dragRef.current = null;
+      }
+      return;
+    }
+    if (Math.abs(delta) > DRAG_THRESHOLD_PX) drag.moved = true;
+    event.preventDefault();
+    event.currentTarget.scrollLeft = drag.startScrollLeft - delta;
+  }
+
+  function endRepositoryDrag(event: ReactPointerEvent<HTMLElement>, cancelled = false) {
+    const drag = dragRef.current;
+    clearPressTimer();
+    if (!drag) return;
+    if (drag.active) {
+      suppressClickRef.current = drag.moved && !cancelled;
+      const list = event.currentTarget;
+      if (list.hasPointerCapture(event.pointerId)) {
+        list.releasePointerCapture(event.pointerId);
+      }
+      list.removeAttribute('data-dragging');
+    }
+    dragRef.current = null;
+  }
+
+  function leaveRepositoryDrag() {
+    if (dragRef.current?.active) return;
+    clearPressTimer();
+    dragRef.current = null;
+  }
+
+  function loseRepositoryDragCapture(event: ReactPointerEvent<HTMLElement>) {
+    const drag = dragRef.current;
+    if (!drag?.active) return;
+    suppressClickRef.current = drag.moved;
+    dragRef.current = null;
+    event.currentTarget.removeAttribute('data-dragging');
+  }
+
+  function suppressRepositoryDragClick(event: ReactMouseEvent<HTMLElement>) {
+    if (!suppressClickRef.current) return;
+    suppressClickRef.current = false;
+    event.preventDefault();
+    event.stopPropagation();
+  }
+
   const runtime = repository?.runtime;
   const waiting = waitingForLabel(runtime?.waitingFor);
   const resource = runtimeResourceLabel(runtime?.resource);
@@ -65,7 +179,20 @@ export function RepositoriesPage({
           添加仓库
         </button>
       </header>
-      <nav className={styles.pageTabs} aria-label="已接入仓库">
+      <nav
+        className={clsx(styles.pageTabs, styles.repositoryTabs)}
+        aria-label="已接入仓库"
+        onPointerDown={beginRepositoryDrag}
+        onPointerMove={moveRepositoryDrag}
+        onPointerUp={(event) => endRepositoryDrag(event)}
+        onPointerCancel={(event) => endRepositoryDrag(event, true)}
+        onPointerLeave={leaveRepositoryDrag}
+        onLostPointerCapture={loseRepositoryDragCapture}
+        onClickCapture={suppressRepositoryDragClick}
+        onContextMenu={(event) => {
+          if (dragRef.current || pressTimerRef.current !== null) event.preventDefault();
+        }}
+      >
         {repositories.map((item) => (
           <button
             key={item.id}

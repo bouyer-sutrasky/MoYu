@@ -59,31 +59,8 @@
 }
 
 .sidebarHeader {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
   min-height: 54px;
   margin-bottom: 6px;
-}
-
-.sidebarBrand {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-  padding-inline-start: 4px;
-  color: var(--dsw-alias-label-primary);
-  font: var(--dsw-font-s-strong-14);
-}
-
-.sidebarBrandMark {
-  composes: mark from '../styles/brand.module.css';
-  width: 24px;
-  height: 24px;
-}
-
-.sidebarRailMark {
-  composes: sidebarBrandMark;
 }
 
 .sidebarToggle {
@@ -111,8 +88,7 @@
   transform: scaleX(-1);
 }
 
-.mobileClose,
-.sidebarRailMark {
+.mobileClose {
   display: none;
 }
 
@@ -1814,14 +1790,8 @@
     margin-bottom: 12px;
   }
 
-  .sidebarRail .sidebarBrand,
-  .sidebarRail .sidebarToggle:not(:hover):not(:focus-visible) .sidebarPanelIcon,
   .sidebarRail .navButtonValue {
     display: none;
-  }
-
-  .sidebarRail .sidebarToggle:not(:hover):not(:focus-visible) .sidebarRailMark {
-    display: grid;
   }
 
   .sidebarRail .sidebarConversationSlot {
@@ -2942,6 +2912,23 @@
   padding: 0 3px;
   border-bottom: 1px solid var(--dsw-alias-border-l2);
   overscroll-behavior-x: contain;
+}
+
+.repositoryTabs {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+  touch-action: pan-y;
+  cursor: grab;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.repositoryTabs::-webkit-scrollbar {
+  display: none;
+}
+
+.repositoryTabs[data-dragging='true'] {
+  cursor: grabbing;
 }
 
 .pageTabs button,
