@@ -17,6 +17,7 @@
 
 .viewport {
   position: relative;
+  min-width: 0;
   min-height: 0;
 }
 
@@ -31,6 +32,8 @@
 
 .scroll {
   height: 100%;
+  min-width: 0;
+  overflow-x: hidden;
   overflow-y: auto;
   overscroll-behavior: contain;
   scrollbar-gutter: stable;
@@ -46,10 +49,17 @@
 
 .rows {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 2px;
+  width: 100%;
+  min-width: 0;
   margin: 0;
   padding: 0;
   list-style: none;
+}
+
+.rows > li {
+  min-width: 0;
 }
 
 .row {
@@ -58,7 +68,9 @@
   gap: 6px;
   width: 100%;
   min-width: 0;
+  max-width: 100%;
   height: 32px;
+  overflow: hidden;
   padding: 0 8px;
   border: 0;
   border-radius: 8px;
@@ -79,8 +91,10 @@
 }
 
 .title {
-  flex: 1;
+  display: block;
+  flex: 1 1 0;
   min-width: 0;
+  max-width: 100%;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;

@@ -111,7 +111,6 @@ export function Sidebar({
         title={collapsed ? '展开侧边栏' : '收起侧边栏'}
         onClick={toggle}
       >
-        <span className={styles.sidebarRailMark} aria-hidden="true" />
         <Icon name="panel" size={16} className={styles.sidebarPanelIcon} />
       </button>
       <button
@@ -124,12 +123,8 @@ export function Sidebar({
         <Icon name="panel" size={16} className={styles.sidebarPanelIcon} />
       </button>
       <div className={styles.sidebarContent}>
-        <div className={styles.sidebarHeader}>
-          <div className={styles.sidebarBrand}>
-            <span className={styles.sidebarBrandMark} aria-hidden="true" />
-            <strong>MoYu</strong>
-          </div>
-        </div>
+        {/* Reserve the top row for the absolutely positioned collapse button. */}
+        <div className={styles.sidebarHeader} aria-hidden="true" />
 
         <div className={styles.modeSwitch} role="tablist" aria-label="模式">
           <button
