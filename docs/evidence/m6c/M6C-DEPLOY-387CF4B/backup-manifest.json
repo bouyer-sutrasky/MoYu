@@ -1,0 +1,86 @@
+{
+  "schemaVersion": 1,
+  "backupSetId": "M6C-DEPLOY-387CF4B-20261201T0958Z",
+  "createdAt": "2026-12-01T09:59:14.745Z",
+  "completedAt": "2026-12-01T09:59:14.745Z",
+  "database": {
+    "name": "moyu_m6c",
+    "host": "127.0.0.1",
+    "port": "5432"
+  },
+  "writersStopped": true,
+  "release": {
+    "root": "/opt/moyu-m6c/releases/63a7e4291759",
+    "gitHead": "63a7e42917594a46c0847d59d62a43d62148d989"
+  },
+  "parts": [
+    {
+      "name": "postgres",
+      "kind": "pg_dump",
+      "path": "/root/m6c-backups/M6C-DEPLOY-387CF4B-20261201T0958Z/backup/moyu_m6c.dump",
+      "sha256": "97d1a9c816a19aa14ee695123ce789e45ef7c70e86fcd9f556c328500e61baf6",
+      "bytes": 14151136,
+      "database": "moyu_m6c"
+    },
+    {
+      "name": "sqlite:homes/m6c-2/state/m6c-2/orchestrator.sqlite",
+      "kind": "sqlite-backup",
+      "path": "/root/m6c-backups/M6C-DEPLOY-387CF4B-20261201T0958Z/backup/sqlite/homes__m6c-2__state__m6c-2__orchestrator.sqlite",
+      "sha256": "9964202dc487af82a4e006d0b06907a722ff75b1093097b5e591d228896152ef",
+      "bytes": 135168,
+      "source": "/var/lib/moyu-m6c/dsh/homes/m6c-2/state/m6c-2/orchestrator.sqlite"
+    },
+    {
+      "name": "sqlite:homes/m6c-3/state/m6c-3/orchestrator.sqlite",
+      "kind": "sqlite-backup",
+      "path": "/root/m6c-backups/M6C-DEPLOY-387CF4B-20261201T0958Z/backup/sqlite/homes__m6c-3__state__m6c-3__orchestrator.sqlite",
+      "sha256": "90b1a10b3ccc05b304c2c3f83f66cf5789a2e57e4f39cecc2aef83538d2ab62d",
+      "bytes": 135168,
+      "source": "/var/lib/moyu-m6c/dsh/homes/m6c-3/state/m6c-3/orchestrator.sqlite"
+    },
+    {
+      "name": "sqlite:state/m6c-1/orchestrator.sqlite",
+      "kind": "sqlite-backup",
+      "path": "/root/m6c-backups/M6C-DEPLOY-387CF4B-20261201T0958Z/backup/sqlite/state__m6c-1__orchestrator.sqlite",
+      "sha256": "b72c3e22469383c47617be55a3645c5c9eabd71e5df363fafcb68763911e8a09",
+      "bytes": 135168,
+      "source": "/var/lib/moyu-m6c/dsh/state/m6c-1/orchestrator.sqlite"
+    },
+    {
+      "name": "sqlite:state/m6c-a/orchestrator.sqlite",
+      "kind": "sqlite-backup",
+      "path": "/root/m6c-backups/M6C-DEPLOY-387CF4B-20261201T0958Z/backup/sqlite/state__m6c-a__orchestrator.sqlite",
+      "sha256": "ecb0ed55828bd2d370ec1a615e0722ebf16f1164ce3978a6487f943fe2b2a52c",
+      "bytes": 155648,
+      "source": "/var/lib/moyu-m6c/dsh/state/m6c-a/orchestrator.sqlite"
+    },
+    {
+      "name": "sqlite:state/m6c-b/orchestrator.sqlite",
+      "kind": "sqlite-backup",
+      "path": "/root/m6c-backups/M6C-DEPLOY-387CF4B-20261201T0958Z/backup/sqlite/state__m6c-b__orchestrator.sqlite",
+      "sha256": "82f057cbe62598852970e821579e77ff19b5c60b2fed7b6e56af011cc08ecac5",
+      "bytes": 135168,
+      "source": "/var/lib/moyu-m6c/dsh/state/m6c-b/orchestrator.sqlite"
+    },
+    {
+      "name": "dsh-state",
+      "kind": "tar",
+      "path": "/root/m6c-backups/M6C-DEPLOY-387CF4B-20261201T0958Z/backup/dsh-state.tgz",
+      "sha256": "2d72a8fcdb3ddd77cf280d4f1f8ea0436ae0a7d174d23e7bbdf86a419bc1fd40",
+      "bytes": 826666,
+      "source": "/var/lib/moyu-m6c/dsh"
+    },
+    {
+      "name": "worktrees",
+      "kind": "tar",
+      "path": "/root/m6c-backups/M6C-DEPLOY-387CF4B-20261201T0958Z/backup/worktrees.tgz",
+      "sha256": "bfb2d90cc09f62ad198e9e55aa09ef559422b43158e333d80dfec6fc4b684979",
+      "bytes": 250450,
+      "source": "/var/lib/moyu-m6c/worktrees"
+    }
+  ],
+  "notes": [
+    "The manifest records hashes and paths only; the directory is mode 0700.",
+    "Restore must verify the same backupSetId and every part hash before touching a target."
+  ]
+}

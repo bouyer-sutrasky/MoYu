@@ -1,0 +1,10 @@
+{
+  "http": 200,
+  "title": "MoYu",
+  "assets": [
+    "/moyu.svg",
+    "/moyu-icon.png",
+    "/moyu-icon.png"
+  ],
+  "errors": []
+}
