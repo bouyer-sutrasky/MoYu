@@ -34,6 +34,8 @@ interface SidebarProps {
   onOpenRepositories: () => void;
   onOpenSuperagent: () => void;
   onOpenSettings: () => void;
+  collapsed: boolean;
+  onToggle: () => void;
   mobileOpen: boolean;
   onClose: () => void;
 }
@@ -57,6 +59,8 @@ export function Sidebar({
   onOpenRepositories,
   onOpenSuperagent,
   onOpenSettings,
+  collapsed,
+  onToggle,
   mobileOpen,
   onClose,
 }: SidebarProps) {
@@ -68,6 +72,37 @@ export function Sidebar({
       className={clsx(styles.sidebar, mobileOpen && styles.sidebarOpen)}
       aria-label="工作台导航"
     >
+      <div className={styles.sidebarHeader}>
+        <div className={styles.sidebarBrand}>
+          <span className={styles.sidebarBrandMark} aria-hidden="true">
+            Mo
+          </span>
+          <strong>MoYu</strong>
+        </div>
+        <button
+          type="button"
+          className={styles.sidebarToggle}
+          aria-label={collapsed ? '展开侧边栏' : '收起侧边栏'}
+          aria-expanded={!collapsed}
+          title={collapsed ? '展开侧边栏' : '收起侧边栏'}
+          onClick={onToggle}
+        >
+          <span className={styles.sidebarRailMark} aria-hidden="true">
+            Mo
+          </span>
+          <Icon name="panel" size={16} className={styles.sidebarPanelIcon} />
+        </button>
+        <button
+          type="button"
+          className={clsx(styles.sidebarToggle, styles.mobileClose)}
+          aria-label="关闭导航"
+          title="收起侧边栏"
+          onClick={onClose}
+        >
+          <Icon name="panel" size={16} className={styles.sidebarPanelIcon} />
+        </button>
+      </div>
+
       <div className={styles.modeSwitch} role="tablist" aria-label="模式">
         <button
           type="button"
@@ -80,7 +115,7 @@ export function Sidebar({
           onClick={() => onModeChange('chat')}
         >
           <Icon name="chat" />
-          Chat
+          <span className={styles.sidebarLabel}>Chat</span>
         </button>
         <button
           type="button"
@@ -93,11 +128,21 @@ export function Sidebar({
           onClick={() => onModeChange('work')}
         >
           <Icon name="work" />
-          Work
+          <span className={styles.sidebarLabel}>Work</span>
         </button>
       </div>
 
       <nav className={styles.managementNav} aria-label="管理">
+        <button
+          type="button"
+          className={styles.sidebarNewConversation}
+          title={selectedRepositoryId ? '新建会话' : '请先选择仓库'}
+          onClick={onNewTask}
+          disabled={!selectedRepositoryId}
+        >
+          <Icon name="new-chat" className={styles.sidebarNewIcon} />
+          <span className={styles.sidebarLabel}>新建会话</span>
+        </button>
         <button
           type="button"
           className={styles.navButton}
@@ -105,7 +150,7 @@ export function Sidebar({
           onClick={onOpenRepositories}
         >
           <Icon name="repository" />
-          仓库
+          <span className={styles.sidebarLabel}>仓库</span>
         </button>
         <button
           type="button"
@@ -114,25 +159,13 @@ export function Sidebar({
           onClick={onOpenSuperagent}
         >
           <Icon name="sparkles" />
-          SuperAgent
+          <span className={styles.sidebarLabel}>SuperAgent</span>
         </button>
       </nav>
 
       <section className={styles.sidebarSection} aria-labelledby="conversation-heading">
         <div className={styles.sectionHeading}>
           <h2 id="conversation-heading">会话</h2>
-          <div className={styles.sectionHeadingActions}>
-            <button
-              type="button"
-              className={styles.iconButton}
-              onClick={onNewTask}
-              aria-label="新建任务"
-              title="新建任务"
-              disabled={!selectedRepositoryId}
-            >
-              <Icon name="plus" size={16} />
-            </button>
-          </div>
         </div>
 
         <div className={styles.conversationScroll}>
@@ -224,7 +257,7 @@ export function Sidebar({
           onClick={() => setThemeMode(theme.next)}
         >
           <Icon name={theme.icon} />
-          外观
+          <span className={styles.sidebarLabel}>外观</span>
           <span className={styles.navButtonValue}>{theme.label}</span>
         </button>
         <button
@@ -234,12 +267,9 @@ export function Sidebar({
           onClick={onOpenSettings}
         >
           <Icon name="settings" />
-          设置
+          <span className={styles.sidebarLabel}>设置</span>
         </button>
       </nav>
-      <button type="button" className={styles.mobileClose} aria-label="关闭导航" onClick={onClose}>
-        <Icon name="x" />
-      </button>
     </aside>
   );
 }

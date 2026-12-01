@@ -68,6 +68,16 @@ function isPreparing(repository: RepositorySummary): boolean {
   );
 }
 
+const SIDEBAR_COLLAPSED_KEY = 'moyu.sidebarCollapsed';
+
+function readSidebarCollapsed(): boolean {
+  try {
+    return window.localStorage.getItem(SIDEBAR_COLLAPSED_KEY) === 'true';
+  } catch {
+    return false;
+  }
+}
+
 interface ProgressEntry {
   id: string;
   text: string;
@@ -185,6 +195,8 @@ export function WorkspaceShell({
   const [reviewBusy, setReviewBusy] = useState<'changes' | 'checks' | null>(null);
   const reviewTaskRef = useRef<string | null>(null);
   const [sidebarOpen, setSidebarOpen] = useState(false);
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(readSidebarCollapsed);
+  const mobileMenuRef = useRef<HTMLButtonElement>(null);
   const [notificationSettings, setNotificationSettings] = useState(() =>
     loadNotificationSettings(me.owner.id),
   );
@@ -1639,6 +1651,16 @@ export function WorkspaceShell({
     ],
   );
 
+  function toggleSidebar() {
+    const next = !sidebarCollapsed;
+    setSidebarCollapsed(next);
+    try {
+      window.localStorage.setItem(SIDEBAR_COLLAPSED_KEY, String(next));
+    } catch {
+      // Keep the in-memory selection if browser storage is unavailable.
+    }
+  }
+
   function closeDrawers() {
     setSidebarOpen(false);
     if (page === 'work') setDetailsOpen(false);
@@ -1707,7 +1729,13 @@ export function WorkspaceShell({
         跳到主内容
       </a>
 
-      <div className={clsx(styles.shell, detailsVisible && styles.shellWithDetails)}>
+      <div
+        className={clsx(
+          styles.shell,
+          detailsVisible && styles.shellWithDetails,
+          sidebarCollapsed && styles.sidebarCollapsed,
+        )}
+      >
         <Sidebar
           mode={mode}
           onModeChange={closeManagement}
@@ -1731,8 +1759,13 @@ export function WorkspaceShell({
           onOpenRepositories={openRepositories}
           onOpenSuperagent={() => openSettings('superagent')}
           onOpenSettings={() => openSettings()}
+          collapsed={sidebarCollapsed}
+          onToggle={toggleSidebar}
           mobileOpen={sidebarOpen}
-          onClose={() => setSidebarOpen(false)}
+          onClose={() => {
+            setSidebarOpen(false);
+            mobileMenuRef.current?.focus();
+          }}
         />
 
         <div
@@ -1749,7 +1782,9 @@ export function WorkspaceShell({
             <div className={styles.topbarLeft}>
               <button
                 type="button"
+                ref={mobileMenuRef}
                 className={styles.mobileMenu}
+                aria-expanded={sidebarOpen}
                 onClick={() => setSidebarOpen(true)}
                 aria-label="打开导航"
               >

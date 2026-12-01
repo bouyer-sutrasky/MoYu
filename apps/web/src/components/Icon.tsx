@@ -7,6 +7,7 @@ export type IconName =
   | 'settings'
   | 'work'
   | 'chat'
+  | 'new-chat'
   | 'plus'
   | 'x'
   | 'key'
@@ -38,6 +39,7 @@ const paths: Record<IconName, string[]> = {
   ],
   work: ['M4 7h16v12H4z', 'M9 7V5h6v2', 'M4 12h16'],
   chat: ['M21 15a4 4 0 0 1-4 4H8l-5 3V7a4 4 0 0 1 4-4h10a4 4 0 0 1 4 4z'],
+  'new-chat': ['M11 4H6a2 2 0 0 0-2 2v8l-1 4 4-2h10a2 2 0 0 0 2-2v-3', 'M17 3v6m-3-3h6'],
   plus: ['M12 5v14', 'M5 12h14'],
   x: ['M6 6l12 12', 'M18 6L6 18'],
   key: [
