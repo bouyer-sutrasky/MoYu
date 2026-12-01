@@ -81,7 +81,7 @@
 .primary {
   border-color: transparent;
   background: var(--dsw-alias-brand-primary);
-  color: var(--dsw-alias-label-inverse, #fff);
+  color: var(--dsw-alias-label-primary-foreground);
 }
 
 .addButton:disabled,
