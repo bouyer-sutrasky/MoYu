@@ -70,9 +70,7 @@ export function SetupPage({ authState, onRegistered, onGoLogin }: SetupPageProps
       <main className={styles.page}>
         <section className={styles.card} aria-labelledby="setup-closed-title">
           <div className={styles.brandRow}>
-            <span className={styles.mark} aria-hidden="true">
-              Mo
-            </span>
+            <span className={styles.mark} aria-hidden="true" />
             <div>
               <p className={styles.eyebrow}>MoYu · 初始化入口</p>
               <p className={styles.phase}>已关闭</p>
@@ -101,9 +99,7 @@ export function SetupPage({ authState, onRegistered, onGoLogin }: SetupPageProps
     <main className={styles.page}>
       <section className={styles.card} aria-labelledby="setup-title">
         <div className={styles.brandRow}>
-          <span className={styles.mark} aria-hidden="true">
-            Mo
-          </span>
+          <span className={styles.mark} aria-hidden="true" />
           <div>
             <p className={styles.eyebrow}>
               MoYu · {mode === 'initial' ? '首次绑定' : '服务器恢复'}

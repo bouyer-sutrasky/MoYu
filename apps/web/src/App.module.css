@@ -18,18 +18,10 @@
 }
 
 .splashMark {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
+  composes: mark from './styles/brand.module.css';
   width: 48px;
   height: 48px;
   margin-bottom: 6px;
-  border-radius: var(--dsw-radius-lg);
-  background: var(--dsw-alias-brand-primary);
-  color: var(--dsw-alias-label-primary-foreground);
-  font-size: 16px;
-  font-weight: 600;
-  letter-spacing: -0.03em;
   animation: pulse 1.6s var(--ds-ease-in-out) infinite;
 }
 

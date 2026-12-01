@@ -32,16 +32,9 @@
 }
 
 .mark {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
+  composes: mark from '../styles/brand.module.css';
   width: 40px;
   height: 40px;
-  border-radius: var(--dsw-radius-md);
-  background: var(--dsw-alias-brand-primary);
-  color: var(--dsw-alias-label-primary-foreground);
-  font-weight: 600;
-  letter-spacing: -0.03em;
 }
 
 .eyebrow {
