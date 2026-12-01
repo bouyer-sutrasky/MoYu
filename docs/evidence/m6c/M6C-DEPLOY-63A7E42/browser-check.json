@@ -1,0 +1,26 @@
+{
+  "http": 200,
+  "title": "MoYu",
+  "icons": [
+    {
+      "rel": "icon",
+      "href": "/moyu.svg"
+    },
+    {
+      "rel": "icon",
+      "href": "/moyu-icon.png"
+    },
+    {
+      "rel": "apple-touch-icon",
+      "href": "/moyu-icon.png"
+    }
+  ],
+  "marks": [
+    {
+      "width": 40,
+      "height": 40,
+      "hidden": "true"
+    }
+  ],
+  "errors": []
+}
