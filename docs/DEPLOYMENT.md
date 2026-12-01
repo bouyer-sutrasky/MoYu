@@ -5,28 +5,29 @@
 - 旧 bootstrap 的 `127.0.0.1:3082` 仍可能监听，它不属于当前 M6-C 发布链；
   未获所有者决定前不要重启、替换或清理。
 - API、supervisor 与 dispatcher 的实际进程目录均为
-  `/opt/moyu-m6c/releases/37b47d7d5caa`（main 合并提交
-  `37b47d7d5caa0003c94c9246398cc92bcc553fe4`）；`current` symlink 指向同一目录。
-- 运行插件为 `/opt/moyu-m6c/artifacts/superagent-37b47d7d5caa`，入口
+  `/opt/moyu-m6c/releases/63a7e4291759`（main 合并提交
+  `63a7e42917594a46c0847d59d62a43d62148d989`）；`current` symlink 指向同一目录。
+- 运行插件为 `/opt/moyu-m6c/artifacts/superagent-63a7e4291759`，入口
   `lib/index.js` SHA-256 为
-  `ff46314942f216139632ba97aac82a6bbbcd78fd6a3abf6686cbc24c293f711a`；本版本新增
-  `0031-host-restart-stop-proof` 与 `0032-pause-recheck` 补丁。
+  `ff46314942f216139632ba97aac82a6bbbcd78fd6a3abf6686cbc24c293f711a`；插件源码相对
+  上一版无 diff，继续包含 `0031-host-restart-stop-proof` 与 `0032-pause-recheck` 补丁。
 - 2026-12-01 发布后回读：本机与公网 `/readyz` 均 HTTP 200，supervisor health
-  HTTP 200，`scripts/m6c/verify-running.mjs` 三个服务均 `OK`。在线 runtime 的
-  dispatcher 握手日志确认 `pauseRecheckSupported: true`，`panel/settings`、
-  `panel/state` 与 `deployment` 回读均为 200。
+  HTTP 200，`scripts/m6c/verify-running.mjs` 三个服务均 `OK`。公网首页由新制品提供，
+  `index.html` SHA-256 为
+  `0ac89e0b376c6df60d26709ccfb05d6bd0aee595a69426d6b06f9435227d13c7`；无头 Chromium
+  回读 HTTP 200、无 pageerror，Logo 与图标资源均 200。
 - 在用数据库是 `moyu_m6c`，2026-12-01 回读 25 条迁移；journal 末项为
   `0024_deletion_operation_id`。本次发布没有新增迁移。
-- 发布前版本为 `/opt/moyu-m6c/releases/b6c2efab08e2`
-  （`b6c2efab08e2703cc8e974dda7ff872db3122612`），保持不可变，供回滚。
-- 本次一致备份集：`/root/m6c-backups/M6C-DEPLOY-37B47D7-20261201T0808Z/backup`，
+- 发布前版本为 `/opt/moyu-m6c/releases/37b47d7d5caa`
+  （`37b47d7d5caa0003c94c9246398cc92bcc553fe4`），保持不可变，供回滚。
+- 本次一致备份集：`/root/m6c-backups/M6C-DEPLOY-63A7E42-20261201T0905Z/backup`，
   8 个 part 均已按 manifest 重算 SHA-256 通过；发布证据见
-  `docs/evidence/m6c/M6C-DEPLOY-20261201/`。
+  `docs/evidence/m6c/M6C-DEPLOY-63A7E42/`。
 - M6-C unit 模板在 `deploy/systemd/moyu-m6c-*.{service,slice}`；正式切换必须
   三服务指向同一 release，并用 `scripts/m6c/verify-running.mjs` 回读 MainPID、
   cwd、cmdline 和制品 hash。切换版本后重新回读运行状态并更新本节。
-- 本次未执行 owner 会话下的真实任务、暂停恢复和设置写入验收；不得把面板回读
-  当作完整业务闭环证据。
+- 本次没有 owner passkey 会话，未在真实登录状态下执行 Logo、深色按钮和“最后任务
+  仓库”交互验收；不得把构建、单测或无头登录页回读当作完整业务闭环证据。
 
 ## 1. 仓库与流程
 
