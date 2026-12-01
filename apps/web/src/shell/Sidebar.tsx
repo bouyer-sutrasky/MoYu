@@ -3,7 +3,14 @@ import clsx from 'clsx';
 import type { ConversationSummary } from '@moyu/contracts';
 
 import { Icon } from '../components/Icon';
+import { useTheme } from '../theme/ThemeProvider';
 import styles from './WorkspaceShell.module.css';
+
+const THEME_CYCLE = {
+  system: { label: '跟随系统', icon: 'monitor', next: 'light' },
+  light: { label: '浅色', icon: 'sun', next: 'dark' },
+  dark: { label: '深色', icon: 'moon', next: 'system' },
+} as const;
 
 type Mode = 'work' | 'chat';
 type LoadStatus = 'idle' | 'loading' | 'ready' | 'error';
@@ -53,6 +60,9 @@ export function Sidebar({
   mobileOpen,
   onClose,
 }: SidebarProps) {
+  const { mode: themeMode, setMode: setThemeMode } = useTheme();
+  const theme = THEME_CYCLE[themeMode];
+
   return (
     <aside
       className={clsx(styles.sidebar, mobileOpen && styles.sidebarOpen)}
@@ -207,6 +217,16 @@ export function Sidebar({
       </section>
 
       <nav className={styles.sidebarNav} aria-label="设置入口">
+        <button
+          type="button"
+          className={styles.navButton}
+          aria-label={`切换外观，当前${theme.label}`}
+          onClick={() => setThemeMode(theme.next)}
+        >
+          <Icon name={theme.icon} />
+          外观
+          <span className={styles.navButtonValue}>{theme.label}</span>
+        </button>
         <button
           type="button"
           className={styles.navButton}

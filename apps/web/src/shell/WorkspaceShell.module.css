@@ -219,6 +219,11 @@
   text-align: left;
 }
 
+.navButtonValue {
+  margin-inline-start: auto;
+  font: var(--dsw-font-xxs-12);
+}
+
 .navButton:hover {
   background: var(--dsw-alias-interactive-bg-hover);
   color: var(--dsw-alias-label-primary);
