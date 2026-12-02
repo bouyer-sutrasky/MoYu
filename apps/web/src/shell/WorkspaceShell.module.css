@@ -654,6 +654,28 @@
   padding-top: 4px;
 }
 
+.composerFooterStart {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  flex: 1;
+}
+
+.attachButton {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: none;
+  min-height: 30px;
+  padding: 0 4px;
+}
+
+.attachButton:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
 .composerFooter span {
   display: inline-flex;
   align-items: center;

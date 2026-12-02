@@ -228,16 +228,14 @@ export function Composer({
     mode === 'chat'
       ? 'Chat 接口在后续阶段接入'
       : notAccepted
-        ? '上一条请求未接单。请新建任务提交修改后的请求。'
+        ? null
         : terminal
           ? '任务已结束；可基于此任务新建'
           : conversation?.task?.state === 'stopped'
             ? '任务已停止：新消息会先保存，继续后按顺序投递'
             : conversation?.task?.state === 'waiting_input'
               ? '等待回复：发送内容会作为任务答复'
-              : conversation
-                ? '消息按投递证据更新，不提前显示已读取'
-                : '消息输入区未启用';
+              : null;
 
   function attachmentVersion(scope: string): number {
     return attachmentVersionsRef.current.get(scope) ?? 0;
@@ -703,52 +701,30 @@ export function Composer({
             }
           }}
         />
-        <div className={styles.composerAttachments}>
-          <input
-            ref={fileRef}
-            className={styles.composerFileInput}
-            type="file"
-            disabled={disabled || !attachmentsReady}
-            multiple
-            accept={ATTACHMENT_ACCEPT}
-            onChange={(event) => addFiles(event.target.files)}
-            aria-label="选择附件"
-          />
-          <button
-            type="button"
-            className={styles.textButton}
-            onClick={() => fileRef.current?.click()}
-            disabled={
-              disabled ||
-              !attachmentsReady ||
-              uploading ||
-              files.length >= attachmentLimits.maxFilesPerMessage
-            }
-            title="添加截图、日志或文本文件"
-          >
-            <Icon name="plus" size={13} /> 附件
-          </button>
-          {files.map((file, index) => (
-            <span className={styles.attachmentChip} key={`${file.name}-${file.size}-${index}`}>
-              {file.name}
-              <span className={styles.attachmentSize}>{formatFileSize(file.size)}</span>
-              <button
-                type="button"
-                className={styles.attachmentRemove}
-                onClick={() => removeFile(index)}
-                disabled={uploading}
-                aria-label={`移除附件 ${file.name}`}
-              >
-                <Icon name="x" size={12} />
-              </button>
-            </span>
-          ))}
-          {uploading ? (
-            <span className={styles.attachmentSize}>正在上传…</span>
-          ) : files.length > 0 ? (
-            <span className={styles.attachmentSize}>发送时上传</span>
-          ) : null}
-        </div>
+        {files.length > 0 || uploading ? (
+          <div className={styles.composerAttachments}>
+            {files.map((file, index) => (
+              <span className={styles.attachmentChip} key={`${file.name}-${file.size}-${index}`}>
+                {file.name}
+                <span className={styles.attachmentSize}>{formatFileSize(file.size)}</span>
+                <button
+                  type="button"
+                  className={styles.attachmentRemove}
+                  onClick={() => removeFile(index)}
+                  disabled={uploading}
+                  aria-label={`移除附件 ${file.name}`}
+                >
+                  <Icon name="x" size={12} />
+                </button>
+              </span>
+            ))}
+            {uploading ? (
+              <span className={styles.attachmentSize}>正在上传…</span>
+            ) : (
+              <span className={styles.attachmentSize}>发送时上传</span>
+            )}
+          </div>
+        ) : null}
         {attachmentScope && fileStorageErrors[attachmentScope] && files.length > 0 ? (
           <p className={styles.composerHint} role="status">
             浏览器无法保存所选附件，刷新前请发送或保留原文件。
@@ -803,9 +779,33 @@ export function Composer({
           </p>
         ) : null}
         <div className={styles.composerFooter}>
-          <span className={styles.composerHint}>
-            <Icon name="session" size={13} /> {hint}
-          </span>
+          <div className={styles.composerFooterStart}>
+            <input
+              ref={fileRef}
+              className={styles.composerFileInput}
+              type="file"
+              disabled={disabled || !attachmentsReady}
+              multiple
+              accept={ATTACHMENT_ACCEPT}
+              onChange={(event) => addFiles(event.target.files)}
+              aria-label="选择附件"
+            />
+            <button
+              type="button"
+              className={`${styles.textButton} ${styles.attachButton}`}
+              onClick={() => fileRef.current?.click()}
+              disabled={
+                disabled ||
+                !attachmentsReady ||
+                uploading ||
+                files.length >= attachmentLimits.maxFilesPerMessage
+              }
+              title="添加截图、日志或文本文件"
+            >
+              <Icon name="plus" size={13} /> 附件
+            </button>
+            {hint ? <span className={styles.composerHint}>{hint}</span> : null}
+          </div>
           <div className={styles.composerActions}>
             {pendingDraft && pendingTextMismatch ? (
               <button
