@@ -621,7 +621,7 @@
 }
 
 .composer {
-  width: min(880px, 100%);
+  width: min(var(--conversation-width, 880px), 100%);
   margin: 0 auto;
   padding: 10px 12px 8px;
   border: 1px solid var(--dsw-alias-border-l3);
@@ -834,7 +834,7 @@
   display: flex;
   flex-direction: column;
   gap: 16px;
-  width: min(900px, 100%);
+  width: min(var(--conversation-width, 900px), 100%);
   margin: 0 auto;
   padding: 24px 32px 28px;
 }

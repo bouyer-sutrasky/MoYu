@@ -32,6 +32,7 @@ import { Composer } from './Composer';
 import { ConversationPane } from './ConversationPane';
 import { DetailsPanel } from './DetailsPanel';
 import { ChatPane } from './ChatPane';
+import { ResizableConversation } from './ResizableConversation';
 import { SettingsPage } from './SettingsDialog';
 import { AddRepositoryDialog } from './AddRepositoryDialog';
 import { RepositoriesPage, type RepositoryAction } from './RepositoriesPage';
@@ -1987,92 +1988,97 @@ export function WorkspaceShell({
             </div>
           ) : null}
 
-          <main
-            ref={mainRef}
-            id={page === 'work' ? 'main-content' : undefined}
-            className={styles.main}
-            tabIndex={-1}
+          <ResizableConversation
             hidden={page !== 'work'}
+            enabled={mode === 'chat' || Boolean(selectedConversationId && !creatingTask)}
           >
-            {mode === 'chat' ? (
-              page === 'work' ? (
-                <ChatPane onSessionLost={onSessionLost} />
-              ) : null
-            ) : (
-              <ConversationPane
-                repository={selectedRepository}
-                repositories={repositories}
-                conversation={conversation}
-                conversationStatus={conversationStatus}
-                conversationError={conversationError}
-                messages={messages}
-                messagesStatus={messagesStatus}
-                messagesError={messagesError}
-                messagesHasMoreOlder={messagesHasMoreOlder}
-                messagesOlderStatus={messagesOlderStatus}
-                messagesOlderError={messagesOlderError}
-                onLoadOlderMessages={() => void loadOlderMessages()}
-                onRetryOlderMessages={() => void loadOlderMessages()}
-                progress={progress}
-                creatingTask={creatingTask}
-                taskCommandBusy={taskCommandBusy}
-                taskCommandError={taskCommandError}
-                onTaskCommand={runTaskCommand}
-                onRetryConversation={() => {
-                  if (selectedConversationIdRef.current) {
-                    void loadConversation(selectedConversationIdRef.current);
+            <main
+              ref={mainRef}
+              id={page === 'work' ? 'main-content' : undefined}
+              className={styles.main}
+              tabIndex={-1}
+              hidden={page !== 'work'}
+            >
+              {mode === 'chat' ? (
+                page === 'work' ? (
+                  <ChatPane onSessionLost={onSessionLost} />
+                ) : null
+              ) : (
+                <ConversationPane
+                  repository={selectedRepository}
+                  repositories={repositories}
+                  conversation={conversation}
+                  conversationStatus={conversationStatus}
+                  conversationError={conversationError}
+                  messages={messages}
+                  messagesStatus={messagesStatus}
+                  messagesError={messagesError}
+                  messagesHasMoreOlder={messagesHasMoreOlder}
+                  messagesOlderStatus={messagesOlderStatus}
+                  messagesOlderError={messagesOlderError}
+                  onLoadOlderMessages={() => void loadOlderMessages()}
+                  onRetryOlderMessages={() => void loadOlderMessages()}
+                  progress={progress}
+                  creatingTask={creatingTask}
+                  taskCommandBusy={taskCommandBusy}
+                  taskCommandError={taskCommandError}
+                  onTaskCommand={runTaskCommand}
+                  onRetryConversation={() => {
+                    if (selectedConversationIdRef.current) {
+                      void loadConversation(selectedConversationIdRef.current);
+                    }
+                  }}
+                  onRetryMessages={() => {
+                    if (selectedConversationIdRef.current) {
+                      void loadMessages(selectedConversationIdRef.current);
+                    }
+                  }}
+                  onOpenDetails={() => setDetailsOpen(true)}
+                  onNewTask={startNewTask}
+                  onCancelNewTask={() => setCreatingTask(false)}
+                  onCreatedTask={handleCreatedTask}
+                  onSessionLost={onSessionLost}
+                  conversations={conversations}
+                  conversationsLoading={conversationsStatus === 'loading'}
+                  pendingConversations={pendingConversations}
+                  pendingCount={pendingCount}
+                  pendingHasMore={pendingHasMore}
+                  pendingLoading={pendingStatus === 'loading'}
+                  onOpenConversation={openConversation}
+                  onViewAllPending={() => openSettings('activity')}
+                  onOpenRepositories={openRepositories}
+                  onRepositoryAction={(action) => {
+                    if (selectedRepositoryId)
+                      void handleRepositoryAction(selectedRepositoryId, action);
+                  }}
+                  repositoryActionBusy={
+                    selectedRepositoryId
+                      ? (repositoryActions[selectedRepositoryId]?.busy ?? false)
+                      : false
                   }
-                }}
-                onRetryMessages={() => {
-                  if (selectedConversationIdRef.current) {
-                    void loadMessages(selectedConversationIdRef.current);
+                  repositoryActionError={
+                    selectedRepositoryId
+                      ? (repositoryActions[selectedRepositoryId]?.error ?? null)
+                      : null
                   }
-                }}
-                onOpenDetails={() => setDetailsOpen(true)}
-                onNewTask={startNewTask}
-                onCancelNewTask={() => setCreatingTask(false)}
-                onCreatedTask={handleCreatedTask}
-                onSessionLost={onSessionLost}
-                conversations={conversations}
-                conversationsLoading={conversationsStatus === 'loading'}
-                pendingConversations={pendingConversations}
-                pendingCount={pendingCount}
-                pendingHasMore={pendingHasMore}
-                pendingLoading={pendingStatus === 'loading'}
-                onOpenConversation={openConversation}
-                onViewAllPending={() => openSettings('activity')}
-                onOpenRepositories={openRepositories}
-                onRepositoryAction={(action) => {
-                  if (selectedRepositoryId)
-                    void handleRepositoryAction(selectedRepositoryId, action);
-                }}
-                repositoryActionBusy={
-                  selectedRepositoryId
-                    ? (repositoryActions[selectedRepositoryId]?.busy ?? false)
-                    : false
-                }
-                repositoryActionError={
-                  selectedRepositoryId
-                    ? (repositoryActions[selectedRepositoryId]?.error ?? null)
-                    : null
-                }
-              />
-            )}
-          </main>
+                />
+              )}
+            </main>
 
-          <div
-            className={styles.composerSlot}
-            hidden={page !== 'work' || mode === 'chat' || !selectedConversationId || creatingTask}
-          >
-            <Composer
-              mode={mode}
-              repository={selectedRepository}
-              conversation={conversation}
-              conversationLoading={conversationStatus === 'loading'}
-              ownerId={me.owner.id}
-              onSend={sendMessage}
-            />
-          </div>
+            <div
+              className={styles.composerSlot}
+              hidden={page !== 'work' || mode === 'chat' || !selectedConversationId || creatingTask}
+            >
+              <Composer
+                mode={mode}
+                repository={selectedRepository}
+                conversation={conversation}
+                conversationLoading={conversationStatus === 'loading'}
+                ownerId={me.owner.id}
+                onSend={sendMessage}
+              />
+            </div>
+          </ResizableConversation>
           {page !== 'work' ? (
             <main ref={pageRef} id="main-content" className={styles.main} tabIndex={-1}>
               <div className={styles.workspacePage}>
