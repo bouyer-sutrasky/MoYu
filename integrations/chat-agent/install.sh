@@ -14,7 +14,7 @@ cfg = json.loads((src/'config.json').read_text(encoding='utf-8-sig'))
 settings = {k:cfg[k] for k in ('api','persona','send','store','sticker','skills','wakeDelayMs','drainDelayMs','tools','webSearch') if k in cfg}
 # The local model router supplies upstream credentials. Do not copy QQ login or admin credentials.
 settings['api']['apiKey'] = ''
-settings['api']['visionModel'] = 'moonshotai/kimi-k2.5'
+settings['api']['visionModel'] = 'deepseek/deepseek-v4.1-flash'
 settings['api']['fallbackModels'] = []
 for k in ('sticker-images','stickers.json','whale-memes','meme-dict.json'):
     source = src/k
