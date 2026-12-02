@@ -116,13 +116,7 @@ function mergeMessages(previous: ChatMessage[], incoming: ChatMessage[]) {
   incoming.forEach((m) => entries.set(m.id, m));
   return [...entries.values()].sort((a, b) => a.id - b.id);
 }
-export function ChatPane({
-  onSessionLost,
-  onSettings,
-}: {
-  onSessionLost: () => void;
-  onSettings: () => void;
-}) {
+export function ChatPane({ onSessionLost }: { onSessionLost: () => void }) {
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [profile, setProfile] = useState<ChatProfile | null>(null);
   const [older, setOlder] = useState(false);
@@ -237,18 +231,6 @@ export function ChatPane({
   }
   return (
     <section className={styles.chat} aria-label="机器人聊天">
-      <header className={styles.header}>
-        <Avatar image={profile?.botAvatar} bot />
-        <strong>{profile?.botName || '机器人'}</strong>
-        <button
-          type="button"
-          className={work.secondaryButton}
-          onClick={onSettings}
-          aria-label="聊天设置"
-        >
-          <Icon name="settings" size={16} />
-        </button>
-      </header>
       <div
         className={styles.stream}
         ref={list}
