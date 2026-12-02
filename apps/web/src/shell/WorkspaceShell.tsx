@@ -1996,7 +1996,7 @@ export function WorkspaceShell({
           >
             {mode === 'chat' ? (
               page === 'work' ? (
-                <ChatPane onSessionLost={onSessionLost} onSettings={() => openSettings('chat')} />
+                <ChatPane onSessionLost={onSessionLost} />
               ) : null
             ) : (
               <ConversationPane

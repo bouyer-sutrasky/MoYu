@@ -8,20 +8,12 @@
   padding: 0 clamp(12px, 3vw, 32px);
   color: var(--dsw-alias-label-primary);
 }
-.header,
 .composer,
 .preference,
 .row {
   display: flex;
   align-items: center;
   gap: 10px;
-}
-.header {
-  padding: 14px 0;
-  border-bottom: 1px solid var(--dsw-alias-border-l2);
-}
-.header button {
-  margin-left: auto;
 }
 .avatar {
   width: 38px;
