@@ -1,0 +1,12 @@
+[Unit]
+Description=MoYu private chat transport
+
+[Socket]
+ListenStream=/run/moyu-chat.sock
+SocketUser=root
+SocketGroup=moyu-m6c
+SocketMode=0660
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target

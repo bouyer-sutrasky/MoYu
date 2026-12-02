@@ -4,6 +4,7 @@ export * from './attachments';
 export * from './auth';
 export * from './common';
 export * from './cleanup';
+export * from './chat';
 export * from './conversations';
 export * from './github';
 export * from './history';
