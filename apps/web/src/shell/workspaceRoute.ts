@@ -15,6 +15,7 @@ import type { SettingsGroup } from '../superagent/contract';
  */
 export const WORKSPACE_SETTINGS_SECTIONS = [
   'appearance',
+  'chat',
   'activity',
   'history',
   'account',

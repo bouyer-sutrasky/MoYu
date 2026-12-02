@@ -1,0 +1,145 @@
+.chat {
+  height: 100%;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  max-width: 920px;
+  margin: auto;
+  padding: 0 clamp(12px, 3vw, 32px);
+  color: var(--dsw-alias-label-primary);
+}
+.header,
+.composer,
+.preference,
+.row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.header {
+  padding: 14px 0;
+  border-bottom: 1px solid var(--dsw-alias-border-l2);
+}
+.header button {
+  margin-left: auto;
+}
+.avatar {
+  width: 38px;
+  height: 38px;
+  border-radius: 50%;
+  object-fit: cover;
+  flex: none;
+  display: inline-grid;
+  place-items: center;
+  background: var(--dsw-specific-bubble);
+  font: var(--dsw-font-s-14);
+}
+.stream {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  padding: 15px 4px;
+  scrollbar-gutter: stable;
+}
+.row {
+  align-items: flex-start;
+  margin: 0 0 16px;
+}
+.row[data-self='false'] {
+  flex-direction: row-reverse;
+}
+.row > div {
+  min-width: 0;
+  max-width: calc(100% - 52px);
+}
+.picture {
+  display: block;
+  max-width: min(100%, 280px);
+  max-height: 300px;
+  object-fit: contain;
+  border-radius: var(--dsw-radius-lg);
+}
+.text {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font: var(--dsw-font-s-14);
+}
+.empty,
+.status {
+  color: var(--dsw-alias-label-secondary);
+  font: var(--dsw-font-s-14);
+}
+.empty {
+  text-align: center;
+  margin: 48px 0;
+}
+.footer {
+  padding: 4px 0 14px;
+}
+.status {
+  min-height: 1.5em;
+}
+.composer {
+  padding: 8px;
+  border: 1px solid var(--dsw-alias-border-l2);
+  border-radius: var(--dsw-radius-lg);
+  background: var(--dsw-alias-bg-layer-1);
+}
+.composer textarea {
+  flex: 1;
+  min-width: 0;
+  color: inherit;
+  border: 0;
+  background: transparent;
+  resize: none;
+  font: inherit;
+}
+.fileButton {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  cursor: pointer;
+  padding: 6px 8px;
+  border: 1px solid var(--dsw-alias-border-l2);
+  border-radius: var(--dsw-radius-lg);
+  font: var(--dsw-font-s-14);
+}
+.fileButton input {
+  position: absolute;
+  inset: 0;
+  opacity: 0;
+  width: 100%;
+  cursor: pointer;
+}
+.fileButton:focus-within {
+  outline: 2px solid var(--dsw-alias-state-business-primary);
+}
+.stickers {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(58px, 1fr));
+  gap: 5px;
+  max-height: 180px;
+  overflow: auto;
+  padding: 6px;
+}
+.stickers button {
+  border: 1px solid var(--dsw-alias-border-l2);
+  background: var(--dsw-alias-bg-layer-1);
+  color: inherit;
+  border-radius: var(--dsw-radius-lg);
+}
+.stickers img {
+  width: 100%;
+  height: 52px;
+  object-fit: contain;
+}
+.preferences {
+  display: grid;
+  gap: 16px;
+}
+.preference {
+  flex-wrap: wrap;
+}
+.preference strong {
+  margin-right: auto;
+}

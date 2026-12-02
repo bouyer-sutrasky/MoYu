@@ -21,7 +21,6 @@ import { NewTaskPanel } from './NewTaskPanel';
 import { WorkbenchHome } from './WorkbenchHome';
 import styles from './WorkspaceShell.module.css';
 
-type Mode = 'work' | 'chat';
 type LoadStatus = 'idle' | 'loading' | 'ready' | 'error';
 
 export interface ProgressEntry {
@@ -31,7 +30,6 @@ export interface ProgressEntry {
 }
 
 interface ConversationPaneProps {
-  mode: Mode;
   repository: RepositorySummary | null;
   repositories: RepositorySummary[];
   conversation: ConversationSummary | null;
@@ -143,7 +141,6 @@ function MessageItem({ message }: { message: Message }) {
 }
 
 export function ConversationPane({
-  mode,
   repository,
   conversation,
   conversationStatus,
@@ -182,25 +179,6 @@ export function ConversationPane({
   repositoryActionError,
   onOpenRepositories,
 }: ConversationPaneProps) {
-  if (mode === 'chat') {
-    return (
-      <div className={styles.conversation}>
-        <div className={styles.hero}>
-          <span className={styles.heroIcon}>
-            <Icon name="chat" size={26} />
-          </span>
-          <p className={styles.heroEyebrow}>Chat 模式</p>
-          <h1 className={styles.heroTitle}>Chat 尚未接入</h1>
-          <p className={styles.heroLead}>
-            Chat
-            只提供模式入口与布局。机器人身份、聊天消息接口与回复路由会在后续阶段接入；当前不会发送或保存任何内容。
-          </p>
-          <span className={styles.phasePill}>预留接口 · 当前不可用</span>
-        </div>
-      </div>
-    );
-  }
-
   if (!repository) {
     return (
       <div className={styles.conversation}>

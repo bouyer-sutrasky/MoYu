@@ -1,0 +1,20 @@
+[Unit]
+Description=MoYu chat agent
+Requires=moyu-chat.socket
+After=network-online.target
+
+[Service]
+User=moyu-chat
+Group=moyu-chat
+Environment=QQ_AGENT_DATA_DIR=/var/lib/moyu-chat
+WorkingDirectory=/opt/qq-agent
+ExecStart=/usr/bin/node /opt/moyu-chat/worker.mjs
+StateDirectory=moyu-chat
+StateDirectoryMode=0700
+UMask=0077
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+Restart=on-failure
+RestartSec=3

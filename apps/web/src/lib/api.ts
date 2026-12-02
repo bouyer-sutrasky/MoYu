@@ -68,8 +68,16 @@ import {
   type TaskCommandInput,
   type TaskReviewData,
 } from '@moyu/contracts';
-import type { z } from 'zod';
+import { z } from 'zod';
 
+import {
+  chatStickers,
+  chatPage,
+  chatMessage,
+  chatProfile,
+  chatImage,
+  type chatInput,
+} from '@moyu/contracts';
 const API_BASE_URL = import.meta.env.VITE_API_BASE_URL ?? '';
 
 export class ApiClientError extends Error {
@@ -180,6 +188,25 @@ async function uploadRequest<T>(path: string, file: File, schema: z.ZodType<T>):
 }
 
 export const api = {
+  chatMessages(before?: number) {
+    return request('/api/v1/chat/messages' + (before ? '?before=' + before : ''), chatPage);
+  },
+  sendChat(body: z.infer<typeof chatInput>) {
+    return request('/api/v1/chat/messages', chatMessage, { method: 'POST', body });
+  },
+  chatProfile() {
+    return request('/api/v1/chat/profile', chatProfile);
+  },
+  setChatAvatar(field: 'userAvatar' | 'botAvatar', image: string | null) {
+    return request('/api/v1/chat/profile', chatProfile, { method: 'PUT', body: { field, image } });
+  },
+  chatStickers() {
+    return request('/api/v1/chat/stickers', chatStickers);
+  },
+  chatUpload(file: File) {
+    return uploadRequest('/api/v1/chat/media', file, z.object({ image: chatImage }));
+  },
+
   authState(): Promise<AuthStateData> {
     return request('/api/v1/auth/state', authStateDataSchema);
   },

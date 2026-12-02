@@ -14,6 +14,7 @@ import { Icon, type IconName } from '../components/Icon';
 import { useTheme, type ThemeMode } from '../theme/ThemeProvider';
 import type { NotificationSettings } from '../lib/activity';
 import workspaceStyles from './WorkspaceShell.module.css';
+import { ChatAvatars } from './ChatPane';
 import { CleanupPanel } from './CleanupPanel';
 import { NotificationSettingsSection } from './NotificationSettingsSection';
 import type { WorkspaceSettingsSection } from './workspaceRoute';
@@ -36,6 +37,7 @@ interface SettingsPageProps {
 type SettingsSectionId = Exclude<WorkspaceSettingsSection, 'superagent'>;
 
 const SETTINGS_SECTIONS: Array<{ id: SettingsSectionId; label: string; icon: IconName }> = [
+  { id: 'chat', label: '聊天头像', icon: 'chat' },
   { id: 'activity', label: '活动中心', icon: 'bell' },
   { id: 'history', label: '历史搜索', icon: 'search' },
   { id: 'account', label: '账号管理', icon: 'session' },
@@ -258,6 +260,7 @@ export function SettingsPage({
       <div className={styles.options}>
         <h2 className={workspaceStyles.pageSectionTitle}>{activeSection.label}</h2>
         {children}
+        {section === 'chat' ? <ChatAvatars onSessionLost={onSessionLost} /> : null}
         {section === 'account' ? (
           <section className={styles.section}>
             <dl className={styles.facts}>

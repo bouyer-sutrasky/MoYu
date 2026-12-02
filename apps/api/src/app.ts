@@ -20,6 +20,7 @@ import { ApiProblem } from './lib/errors';
 import { createLoggerOptions } from './logger';
 import { registerActivityRoutes } from './routes/activity';
 import { registerAttachmentRoutes } from './routes/attachments';
+import { registerChatRoutes } from './routes/chat';
 import { registerCleanupRoutes } from './routes/cleanup';
 import { ensureConfiguredRepository } from './domain/repositories';
 import {
@@ -167,6 +168,7 @@ export function buildApp({
     registerAuthRoutes(app, { config, database, sessions: sessionService });
     registerRepositoryRoutes(app, { config, database, authenticate });
     registerSuperagentSettingsRoutes(app, { config, database, authenticate, events: eventBus });
+    registerChatRoutes(app, authenticate);
     registerPreferenceRoutes(app, { config, database, authenticate });
     registerEventRoutes(app, {
       database,

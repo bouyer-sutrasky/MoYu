@@ -155,51 +155,55 @@ export function Sidebar({
           </button>
         </div>
 
-        <nav className={styles.managementNav} aria-label="管理">
-          <button
-            type="button"
-            className={styles.sidebarNewConversation}
-            title={selectedRepositoryId ? '新建会话' : '请先选择仓库'}
-            onClick={onNewTask}
-            disabled={!selectedRepositoryId}
-          >
-            <Icon name="new-chat" className={styles.sidebarNewIcon} />
-            <span className={styles.sidebarLabel}>新建会话</span>
-          </button>
-          <button
-            type="button"
-            className={styles.navButton}
-            aria-current={page === 'repositories' ? 'page' : undefined}
-            onClick={onOpenRepositories}
-          >
-            <Icon name="repository" />
-            <span className={styles.sidebarLabel}>仓库</span>
-          </button>
-          <button
-            type="button"
-            className={styles.navButton}
-            aria-current={page === 'superagent' ? 'page' : undefined}
-            onClick={onOpenSuperagent}
-          >
-            <Icon name="sparkles" />
-            <span className={styles.sidebarLabel}>SuperAgent</span>
-          </button>
-        </nav>
+        {mode === 'work' && (
+          <nav className={styles.managementNav} aria-label="管理">
+            <button
+              type="button"
+              className={styles.sidebarNewConversation}
+              title={selectedRepositoryId ? '新建会话' : '请先选择仓库'}
+              onClick={onNewTask}
+              disabled={!selectedRepositoryId}
+            >
+              <Icon name="new-chat" className={styles.sidebarNewIcon} />
+              <span className={styles.sidebarLabel}>新建会话</span>
+            </button>
+            <button
+              type="button"
+              className={styles.navButton}
+              aria-current={page === 'repositories' ? 'page' : undefined}
+              onClick={onOpenRepositories}
+            >
+              <Icon name="repository" />
+              <span className={styles.sidebarLabel}>仓库</span>
+            </button>
+            <button
+              type="button"
+              className={styles.navButton}
+              aria-current={page === 'superagent' ? 'page' : undefined}
+              onClick={onOpenSuperagent}
+            >
+              <Icon name="sparkles" />
+              <span className={styles.sidebarLabel}>SuperAgent</span>
+            </button>
+          </nav>
+        )}
 
         <div className={styles.sidebarConversationSlot}>
-          <SidebarConversations
-            repositoryId={selectedRepositoryId}
-            conversations={conversations}
-            selectedId={page === 'work' && mode === 'work' ? selectedConversationId : null}
-            status={conversationsStatus}
-            error={conversationsError}
-            hasMore={conversationsHasMore}
-            moreStatus={conversationsMoreStatus}
-            moreError={conversationsMoreError}
-            onSelect={onSelectConversation}
-            onRetry={onReloadConversations}
-            onLoadMore={onLoadMoreConversations}
-          />
+          {mode === 'work' && (
+            <SidebarConversations
+              repositoryId={selectedRepositoryId}
+              conversations={conversations}
+              selectedId={page === 'work' && mode === 'work' ? selectedConversationId : null}
+              status={conversationsStatus}
+              error={conversationsError}
+              hasMore={conversationsHasMore}
+              moreStatus={conversationsMoreStatus}
+              moreError={conversationsMoreError}
+              onSelect={onSelectConversation}
+              onRetry={onReloadConversations}
+              onLoadMore={onLoadMoreConversations}
+            />
+          )}
         </div>
 
         <nav className={styles.sidebarNav} aria-label="设置入口">
