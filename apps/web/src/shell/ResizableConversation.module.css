@@ -1,0 +1,60 @@
+.body {
+  position: relative;
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
+  min-width: 0;
+}
+
+.body[hidden] {
+  display: none;
+}
+
+.handle {
+  position: absolute;
+  inset-block: 0;
+  z-index: 8;
+  width: clamp(0px, (100% - var(--conversation-width, 100%)) / 2 - 48px, 40px);
+  cursor: col-resize;
+  touch-action: none;
+}
+
+.handle[data-width-handle='left'] {
+  right: calc(50% + var(--conversation-width, 100%) / 2 + 24px);
+}
+
+.handle[data-width-handle='right'] {
+  left: calc(50% + var(--conversation-width, 100%) / 2 + 24px);
+}
+
+.handle::after {
+  --pointer-y: var(--handle-y, 50%);
+  --line-color: var(--dsw-alias-scrollbar-hover-l1);
+  content: '';
+  position: absolute;
+  inset-block: 0;
+  width: 3px;
+  border-radius: 3px;
+  background: linear-gradient(
+    transparent calc(var(--pointer-y) - 52px),
+    var(--line-color) calc(var(--pointer-y) - 12px),
+    var(--line-color) calc(var(--pointer-y) + 12px),
+    transparent calc(var(--pointer-y) + 52px)
+  );
+  opacity: 0;
+  pointer-events: none;
+}
+
+.handle[data-width-handle='left']::after {
+  right: 16px;
+}
+
+.handle[data-width-handle='right']::after {
+  left: 16px;
+}
+
+.handle:hover::after,
+.handle[data-dragging]::after {
+  opacity: 1;
+}
