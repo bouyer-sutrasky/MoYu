@@ -1,11 +1,19 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
-import type { ChatMessage, ChatProfile } from '@moyu/contracts';
+import {
+  ATTACHMENT_IMAGE_TYPES,
+  ATTACHMENT_TEXT_EXTENSIONS,
+  attachmentLimits,
+  type ChatMessage,
+  type ChatProfile,
+} from '@moyu/contracts';
 import { api, ApiClientError } from '../lib/api';
 import { Icon } from '../components/Icon';
 import work from './WorkspaceShell.module.css';
 import styles from './ChatPane.module.css';
 
 const mediaUrl = (image: string) => '/api/v1/chat/media/' + image;
+const attachmentAccept = [...ATTACHMENT_IMAGE_TYPES, ...ATTACHMENT_TEXT_EXTENSIONS].join(',');
+const fileUrl = (id: string) => '/api/v1/chat/files/' + id;
 const accept = 'image/jpeg,image/png,image/gif,image/webp';
 const messageOf = (err: unknown) => (err instanceof Error ? err.message : '请求失败，请重试');
 function useChatError(onSessionLost: () => void) {
@@ -126,10 +134,11 @@ export function ChatPane({
   const [picker, setPicker] = useState(false);
   const [choices, setChoices] = useState<{ image: string; label: string }[]>([]);
   const [showCount, setShowCount] = useState(18);
-  const [file, setFile] = useState<File | null>(null);
+  const [files, setFiles] = useState<File[]>([]);
   const [sending, setSending] = useState(false);
   const { error, setError, handle } = useChatError(onSessionLost);
   const retry = useRef(crypto.randomUUID());
+  const fileRef = useRef<HTMLInputElement>(null);
   const stick = useRef(true);
   const list = useRef<HTMLDivElement>(null);
   const initial = useRef(true);
@@ -186,17 +195,37 @@ export function ChatPane({
       setPaging(false);
     }
   }
+  function addFiles(selected: FileList | null) {
+    const next = [...files, ...Array.from(selected || [])];
+    if (
+      next.length > attachmentLimits.maxFilesPerMessage ||
+      next.some((file) => file.size > attachmentLimits.maxFileBytes) ||
+      next.reduce((sum, file) => sum + file.size, 0) > attachmentLimits.maxTotalBytesPerMessage
+    ) {
+      setError('最多添加 20 个附件，单个最大 10 MiB，总大小最多 25 MiB');
+      return;
+    }
+    setFiles(next);
+    setError('');
+    retry.current = crypto.randomUUID();
+  }
   async function send() {
-    if (sending || (!text.trim() && !file && !sticker)) return;
+    if (sending || (!text.trim() && !files.length && !sticker)) return;
     setSending(true);
     setError('');
     try {
-      const image = file ? await upload(file) : sticker || null;
-      const msg = await api.sendChat({ requestId: retry.current, text: text.trim(), image });
+      const uploaded = [];
+      for (const file of files) uploaded.push((await api.chatUploadFile(file)).id);
+      const msg = await api.sendChat({
+        requestId: retry.current,
+        text: text.trim(),
+        image: sticker || null,
+        ...(uploaded.length ? { files: uploaded } : {}),
+      });
       stick.current = true;
       setMessages((old) => mergeMessages(old, [msg]));
       setText('');
-      setFile(null);
+      setFiles([]);
       setSticker('');
       retry.current = crypto.randomUUID();
       setStatus('等待回复…');
@@ -268,6 +297,31 @@ export function ChatPane({
                   />
                 </a>
               )}
+              {m.files?.map((file, index) =>
+                file.kind === 'image' ? (
+                  <a key={index} href={fileUrl(file.id)} target="_blank" rel="noreferrer">
+                    <img
+                      className={styles.picture}
+                      src={fileUrl(file.id)}
+                      alt={file.name}
+                      onLoad={() => {
+                        if (stick.current && list.current)
+                          list.current.scrollTop = list.current.scrollHeight;
+                      }}
+                    />
+                  </a>
+                ) : (
+                  <a
+                    className={styles.attachmentLink}
+                    key={index}
+                    href={fileUrl(file.id)}
+                    download={file.name}
+                  >
+                    <Icon name="file" size={16} />
+                    {file.name}
+                  </a>
+                ),
+              )}
               {(!m.image || !/^\[(图片|表情包)(:.*)?\]$/.test(m.text)) && (
                 <div className={styles.text}>{m.text}</div>
               )}
@@ -286,7 +340,6 @@ export function ChatPane({
                 key={s.image}
                 type="button"
                 onClick={() => {
-                  setFile(null);
                   setSticker(s.image);
                   setPicker(false);
                   retry.current = crypto.randomUUID();
@@ -303,31 +356,45 @@ export function ChatPane({
             {!choices.length && <span>暂无本地收藏表情</span>}
           </div>
         )}
-        {(file || sticker) && (
+        {files.length > 0 && (
+          <ul className={styles.pendingAttachments} aria-label="待发送附件">
+            {files.map((file, index) => (
+              <li key={index}>
+                <button
+                  type="button"
+                  disabled={sending}
+                  className={work.secondaryButton}
+                  onClick={() => {
+                    setFiles((previous) => previous.filter((_, i) => i !== index));
+                    retry.current = crypto.randomUUID();
+                  }}
+                >
+                  移除 {file.name} ×
+                </button>
+              </li>
+            ))}
+          </ul>
+        )}
+        {sticker && (
           <button
             disabled={sending}
             className={work.secondaryButton}
             onClick={() => {
-              setFile(null);
               setSticker('');
               retry.current = crypto.randomUUID();
             }}
           >
-            移除 {file?.name || '所选表情'} ×
+            移除所选表情 ×
           </button>
         )}
-        <form
-          className={styles.composer}
-          onSubmit={(e) => {
-            e.preventDefault();
-            void send();
-          }}
-        >
+        <div className={styles.composerRow}>
           <button
             type="button"
-            className={styles.fileButton}
+            className={styles.roundButton}
             disabled={sending}
+            aria-label={picker ? '收起表情' : '选择表情'}
             aria-expanded={picker}
+            title="选择表情"
             onClick={async () => {
               if (picker) {
                 setPicker(false);
@@ -341,52 +408,65 @@ export function ChatPane({
               }
             }}
           >
-            表情
+            <Icon name="smile" size={22} />
           </button>
-          <label className={styles.fileButton}>
-            图片
-            <input
-              type="file"
-              aria-label="添加图片或表情包"
-              accept={accept}
+          <form
+            className={styles.composer}
+            onSubmit={(e) => {
+              e.preventDefault();
+              void send();
+            }}
+          >
+            <textarea
+              rows={2}
+              aria-label="聊天消息"
+              placeholder="发消息…"
+              value={text}
+              maxLength={6000}
               disabled={sending}
               onChange={(e) => {
-                const next = e.target.files?.[0];
-                e.target.value = '';
-                if (next) {
-                  setFile(next);
-                  setSticker('');
-                  retry.current = crypto.randomUUID();
+                setText(e.target.value);
+                retry.current = crypto.randomUUID();
+              }}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
+                  e.preventDefault();
+                  void send();
                 }
               }}
             />
-          </label>
-          <textarea
-            rows={2}
-            aria-label="聊天消息"
-            placeholder="发消息…"
-            value={text}
-            maxLength={6000}
+            <button
+              type="submit"
+              className={work.primaryButton}
+              disabled={sending || (!text.trim() && !files.length && !sticker)}
+            >
+              发送
+            </button>
+          </form>
+          <input
+            ref={fileRef}
+            className={styles.uploadInput}
+            type="file"
+            aria-label="选择附件文件"
+            accept={attachmentAccept}
+            multiple
             disabled={sending}
             onChange={(e) => {
-              setText(e.target.value);
-              retry.current = crypto.randomUUID();
-            }}
-            onKeyDown={(e) => {
-              if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
-                e.preventDefault();
-                void send();
-              }
+              addFiles(e.currentTarget.files);
+              e.currentTarget.value = '';
             }}
           />
           <button
-            type="submit"
-            className={work.primaryButton}
-            disabled={sending || (!text.trim() && !file && !sticker)}
+            type="button"
+            className={styles.roundButton}
+            disabled={sending}
+            aria-label="添加附件"
+            title="添加附件"
+            onClick={() => fileRef.current?.click()}
           >
-            发送
+            <Icon name="plus" size={22} />
           </button>
-        </form>
+        </div>
       </div>
     </section>
   );

@@ -22,6 +22,7 @@ const [
   { detectImageType },
   { safeFetchBinary },
   { loadPlugins },
+  { registerTool },
 ] = await Promise.all(
   [
     'store',
@@ -34,6 +35,7 @@ const [
     'image-type',
     'safe-fetch',
     'plugin-loader',
+    'tool-registry',
   ].map(moduleFrom),
 );
 
@@ -44,6 +46,38 @@ const sessions = new SessionRegistry();
 const uuid = /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i;
 const digest = /^[a-f0-9]{64}$/;
 const imageLimit = 8 * 1024 * 1024;
+const fileLimit = 10 * 1024 * 1024;
+const totalLimit = 25 * 1024 * 1024;
+const filePath = (id, hash) => path.join(ownerDir(id), 'files', hash);
+function fileInfo(id, hash) {
+  if (typeof hash !== 'string' || !digest.test(hash)) fail(422, '附件编号无效');
+  const file = filePath(id, hash);
+  if (!fs.existsSync(file + '.json')) fail(404, '附件不存在');
+  return JSON.parse(fs.readFileSync(file + '.json', 'utf8'));
+}
+function saveFile(id, name, bytes) {
+  if (
+    !name ||
+    name.length > 120 ||
+    /[/\\]/.test(name) ||
+    [...name].some((c) => c.charCodeAt(0) < 32 || c.charCodeAt(0) === 127) ||
+    !bytes.length
+  )
+    fail(422, '附件无效');
+  const hash = createHash('sha256').update(name).update('\0').update(bytes).digest('hex');
+  const file = filePath(id, hash);
+  const info = {
+    id: hash,
+    name,
+    kind: detectImageType(bytes) ? 'image' : 'text',
+    sizeBytes: bytes.length,
+  };
+  if (!fs.existsSync(file + '.json')) {
+    atomic(file, bytes);
+    atomic(file + '.json', JSON.stringify(info));
+  }
+  return info;
+}
 const fail = (status, message) => {
   throw Object.assign(new Error(message), { status });
 };
@@ -169,27 +203,72 @@ agent.toolDefs = agent.toolDefs.map((tool) =>
         ...vision,
         async execute(ctx, args) {
           const entry = store.findByMid(ctx.chatKey, args.messageId);
-          const hash = entry?.media?.[0]?.file;
-          if (!digest.test(hash || '')) return { content: '这条消息没有图片' };
-          const bytes = fs.readFileSync(mediaFile(ctx.chatId, hash));
-          const url = 'data:' + detectImageType(bytes).mime + ';base64,' + bytes.toString('base64');
+          const images = (entry?.media || []).filter(
+            (item) => item.kind === 'image' && digest.test(item.file),
+          );
+          if (!images.length) return { content: '这条消息没有图片' };
+          const parts = images.map((item) => {
+            const file = item.attachment
+              ? filePath(ctx.chatId, item.file)
+              : mediaFile(ctx.chatId, item.file);
+            const bytes = fs.readFileSync(file);
+            const url =
+              'data:' + detectImageType(bytes).mime + ';base64,' + bytes.toString('base64');
+            return { type: 'image_url', image_url: { url } };
+          });
           return {
-            content: [
-              { type: 'text', text: '用户发送的图片' },
-              { type: 'image_url', image_url: { url } },
-            ],
+            content: [{ type: 'text', text: '用户发送的图片' }, ...parts],
           };
         },
       },
 );
+const readFileTool = {
+  id: 'read_chat_attachment',
+  name: '读取聊天附件',
+  description:
+    '读取当前会话中用户发送的文本附件。看到 [附件] 时，按消息编号和文件名读取。大文件可用 nextOffset 分段读取。',
+  parameters: {
+    type: 'object',
+    properties: {
+      messageId: { type: 'string' },
+      filename: { type: 'string' },
+      offset: { type: 'integer', minimum: 0 },
+    },
+    required: ['messageId', 'filename'],
+  },
+  async execute(ctx, args) {
+    const entry = store.findByMid(ctx.chatKey, args.messageId);
+    const item = entry?.media?.find(
+      (media) => media.kind === 'text' && media.attachment?.name === args.filename,
+    );
+    if (!item) return { content: '这条消息没有对应的文本附件', isError: true };
+    const text = fs.readFileSync(filePath(ctx.chatId, item.file), 'utf8');
+    const start = Number.isSafeInteger(args.offset) && args.offset >= 0 ? args.offset : 0;
+    const end = start + 8000;
+    return {
+      content: JSON.stringify({
+        text: text.slice(start, end),
+        nextOffset: end < text.length ? end : null,
+      }),
+    };
+  },
+};
+registerTool(readFileTool);
+agent.toolDefs.push(readFileTool);
 function project(entry) {
   const image = entry.self
     ? /^image:([0-9a-f]{64}):/.exec(String(entry.mid))?.[1]
-    : entry.media?.[0]?.file;
+    : entry.media?.find((item) => item.kind === 'image' && !item.attachment)?.file;
+  const attachments = (entry.media || []).filter((item) => item.attachment);
   return {
     id: entry.id,
     self: entry.self,
-    text: !entry.self && image ? entry.text.replace(/\n?\[图片\]$/, '') : entry.text,
+    text: attachments.length
+      ? entry.text.slice(0, attachments[0].textLength)
+      : !entry.self && image
+        ? entry.text.replace(/\n?\[图片\]$/, '')
+        : entry.text,
+    files: attachments.map((item) => item.attachment),
     image: image || null,
     at: entry.ts,
   };
@@ -239,6 +318,17 @@ const service = http.createServer(async (req, res) => {
       res.writeHead(200, { 'Content-Type': detectImageType(bytes).mime });
       return res.end(bytes);
     }
+    if (req.method === 'POST' && action === 'files')
+      return json(201, saveFile(id, url.searchParams.get('name'), await body(req, fileLimit)));
+    if (req.method === 'GET' && action === 'files') {
+      const info = fileInfo(id, arg);
+      const bytes = fs.readFileSync(filePath(id, arg));
+      res.writeHead(200, {
+        'Content-Type':
+          info.kind === 'image' ? detectImageType(bytes).mime : 'application/octet-stream',
+      });
+      return res.end(bytes);
+    }
     if (req.method === 'POST' && action === 'media')
       return json(201, { image: saveImage(id, await body(req, imageLimit)) });
     const input = JSON.parse((await body(req, 48 * 1024)).toString() || '{}');
@@ -254,14 +344,35 @@ const service = http.createServer(async (req, res) => {
       return json(200, next);
     }
     if (req.method === 'POST' && action === 'messages') {
-      const { requestId, image } = input;
+      const { requestId, image, files = [] } = input;
       if (!uuid.test(requestId) || typeof input.text !== 'string' || input.text.length > 6000)
         fail(422, '消息无效');
-      const text = [input.text.trim(), image ? '[图片]' : ''].filter(Boolean).join('\n');
+      if (!Array.isArray(files) || files.length > 20) fail(422, '附件数量超限');
+      const attachments = files.map((hash) => fileInfo(id, hash));
+      if (attachments.reduce((sum, file) => sum + file.sizeBytes, 0) > totalLimit)
+        fail(413, '附件总量超限');
+      const message = input.text.trim();
+      let previewBudget = 8000;
+      const labels = attachments.map((file) => {
+        if (file.kind === 'image') return '[图片] ' + file.name;
+        if (previewBudget === 0) return '[附件] ' + file.name + '，可用 read_chat_attachment 读取';
+        const decoded = fs.readFileSync(filePath(id, file.id), 'utf8');
+        const preview = decoded.slice(0, previewBudget);
+        previewBudget -= preview.length;
+        const more =
+          preview.length < decoded.length ? '（其余内容可用 read_chat_attachment 读取）' : '';
+        return '[附件] ' + JSON.stringify({ filename: file.name, content: preview }) + more;
+      });
+      const text = [message, image ? '[图片]' : '', ...labels].filter(Boolean).join('\n');
       if (!text || (image != null && (!digest.test(image) || !fs.existsSync(mediaFile(id, image)))))
         fail(422, '消息内容无效');
       const prev = store.findByMid(key, requestId);
-      if (prev && (prev.text !== text || (prev.media?.[0]?.file || null) !== (image || null)))
+      if (
+        prev &&
+        (prev.text !== text ||
+          project(prev).image !== (image || null) ||
+          JSON.stringify(project(prev).files.map((file) => file.id)) !== JSON.stringify(files))
+      )
         fail(409, '消息编号冲突');
       if (prev) return json(200, project(prev));
       fs.mkdirSync(ownerDir(id), { recursive: true });
@@ -270,7 +381,15 @@ const service = http.createServer(async (req, res) => {
         senderId: id,
         senderName: '你',
         text,
-        media: image ? [{ kind: 'image', file: image, url: 'moyu:' + image }] : [],
+        media: [
+          ...(image ? [{ kind: 'image', file: image, url: 'moyu:' + image }] : []),
+          ...attachments.map((file) => ({
+            kind: file.kind,
+            file: file.id,
+            attachment: file,
+            textLength: message.length,
+          })),
+        ],
       });
       agent.onIncoming(key, entry);
       return json(201, project(entry));

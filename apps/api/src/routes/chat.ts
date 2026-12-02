@@ -1,6 +1,10 @@
 import { request as httpRequest } from 'node:http';
 import type { FastifyInstance } from 'fastify';
 import {
+  ATTACHMENT_ALLOWED_TYPES,
+  attachmentMimeFromFilename,
+  attachmentLimits,
+  chatFile,
   chatStickers,
   chatImage,
   chatInput,
@@ -11,6 +15,7 @@ import {
 } from '@moyu/contracts';
 import { z } from 'zod';
 import type { Authenticate } from '../auth/guards';
+import { decideUploadType } from '../domain/mime-sniff';
 import { ApiProblem } from '../lib/errors';
 import { parseInput, sendData } from '../lib/http';
 
@@ -30,7 +35,7 @@ async function callAgent(owner: string, method: string, route: string, body?: Bu
         let size = 0;
         res.on('data', (chunk: Buffer) => {
           size += chunk.length;
-          if (size > maxBytes) {
+          if (size > attachmentLimits.maxFileBytes) {
             res.destroy(new Error('Oversize response'));
             return;
           }
@@ -51,7 +56,7 @@ async function callAgent(owner: string, method: string, route: string, body?: Bu
               reject(ApiProblem.conflict('消息编号冲突'));
               return;
             case 413:
-              reject(ApiProblem.payloadTooLarge('图片最大为 8 MiB'));
+              reject(ApiProblem.payloadTooLarge('附件超出大小限制'));
               return;
             case 422:
               reject(ApiProblem.invalid('消息或图片格式无效'));
@@ -106,6 +111,48 @@ export function registerChatRoutes(app: FastifyInstance, authenticate: Authentic
       Buffer.from(JSON.stringify(parseInput(chatProfileInput, req.body))),
     );
     return sendData(reply, req, chatProfile.parse(JSON.parse(r.bytes.toString())));
+  });
+  app.post(base + '/files', guard, async (req, reply) => {
+    const file = await req.file({ limits: { fileSize: attachmentLimits.maxFileBytes, files: 1 } });
+    if (!file) throw ApiProblem.invalid('请选择附件');
+    const name = file.filename.split(/[/\\]/).pop()?.trim();
+    if (
+      !name ||
+      name.length > attachmentLimits.maxFilenameLength ||
+      [...name].some((c) => c.charCodeAt(0) < 32 || c.charCodeAt(0) === 127)
+    )
+      throw ApiProblem.invalid('附件名称无效');
+    const candidate = ATTACHMENT_ALLOWED_TYPES.includes(file.mimetype)
+      ? file.mimetype
+      : attachmentMimeFromFilename(name);
+    if (!candidate) throw ApiProblem.invalid('请选择图片或文本类文件');
+    const bytes = await file.toBuffer();
+    if (file.file.truncated) throw ApiProblem.payloadTooLarge('单个附件最大为 10 MiB');
+    const decision = decideUploadType(candidate, bytes);
+    if (!decision.ok) throw ApiProblem.invalid(decision.reason);
+    const r = await callAgent(
+      req.auth!.owner.id,
+      'POST',
+      'files?' + new URLSearchParams({ name }),
+      bytes,
+    );
+    return sendData(reply, req, chatFile.parse(JSON.parse(r.bytes.toString())), 201);
+  });
+  app.get(base + '/files/:id', guard, async (req, reply) => {
+    const { id } = parseInput(z.object({ id: chatImage }), req.params);
+    const r = await callAgent(req.auth!.owner.id, 'GET', 'files/' + id);
+    return reply
+      .header('cache-control', 'private, no-store')
+      .header(
+        'content-disposition',
+        r.type === 'application/octet-stream' ? 'attachment' : 'inline',
+      )
+      .type(
+        ['image/jpeg', 'image/webp', 'image/png', 'image/gif'].includes(r.type)
+          ? r.type
+          : 'application/octet-stream',
+      )
+      .send(r.bytes);
   });
   app.post(base + '/media', guard, async (req, reply) => {
     const file = await req.file({ limits: { fileSize: maxBytes, files: 1 } });

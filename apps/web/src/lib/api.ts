@@ -71,6 +71,7 @@ import {
 import { z } from 'zod';
 
 import {
+  chatFile,
   chatStickers,
   chatPage,
   chatMessage,
@@ -202,6 +203,9 @@ export const api = {
   },
   chatStickers() {
     return request('/api/v1/chat/stickers', chatStickers);
+  },
+  chatUploadFile(file: File) {
+    return uploadRequest('/api/v1/chat/files', file, chatFile);
   },
   chatUpload(file: File) {
     return uploadRequest('/api/v1/chat/media', file, z.object({ image: chatImage }));

@@ -79,7 +79,17 @@
 .status {
   min-height: 1.5em;
 }
+.composerRow {
+  --chat-composer-height: 64px;
+  display: flex;
+  align-items: stretch;
+  gap: 8px;
+}
 .composer {
+  flex: 1;
+  min-width: 0;
+  height: var(--chat-composer-height);
+  box-sizing: border-box;
   padding: 8px;
   border: 1px solid var(--dsw-alias-border-l2);
   border-radius: var(--dsw-radius-lg);
@@ -88,11 +98,71 @@
 .composer textarea {
   flex: 1;
   min-width: 0;
+  height: 100%;
+  box-sizing: border-box;
+  padding: 4px 0;
   color: inherit;
   border: 0;
   background: transparent;
   resize: none;
   font: inherit;
+  line-height: 1.4;
+}
+.roundButton {
+  display: grid;
+  place-items: center;
+  flex: none;
+  box-sizing: border-box;
+  width: var(--chat-composer-height);
+  height: var(--chat-composer-height);
+  padding: 0;
+  border: 1px solid var(--dsw-alias-border-l2);
+  border-radius: 50%;
+  background: var(--dsw-alias-bg-layer-1);
+  color: var(--dsw-alias-label-secondary);
+  cursor: pointer;
+}
+.roundButton:hover:not(:disabled) {
+  background: var(--dsw-alias-interactive-bg-hover);
+  color: var(--dsw-alias-label-primary);
+}
+.roundButton:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+.roundButton:focus-visible {
+  outline: 2px solid var(--dsw-alias-state-business-primary);
+  outline-offset: 2px;
+}
+.pendingAttachments {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  max-height: 115px;
+  overflow: auto;
+  padding: 0;
+  margin: 0 0 6px;
+  list-style: none;
+}
+.pendingAttachments li {
+  min-width: 0;
+  max-width: 100%;
+}
+.pendingAttachments button {
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+.attachmentLink {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  overflow-wrap: anywhere;
+}
+.attachmentLink svg {
+  flex-shrink: 0;
+}
+.uploadInput {
+  display: none;
 }
 .fileButton {
   position: relative;

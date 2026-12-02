@@ -24,7 +24,8 @@ export type IconName =
   | 'task'
   | 'search'
   | 'trash'
-  | 'file';
+  | 'file'
+  | 'smile';
 
 const paths: Record<IconName, string[]> = {
   file: ['M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z', 'M14 3v5h5'],
@@ -74,6 +75,12 @@ const paths: Record<IconName, string[]> = {
     'M18 9a9 9 0 0 1-9 9',
   ],
   task: ['M9 5h11', 'M9 12h11', 'M9 19h11', 'M4 5h.01', 'M4 12h.01', 'M4 19h.01'],
+  smile: [
+    'M12 22a10 10 0 1 0 0-20 10 10 0 0 0 0 20z',
+    'M8 14s1.5 2 4 2 4-2 4-2',
+    'M9 9h.01',
+    'M15 9h.01',
+  ],
 };
 
 export function Icon({
