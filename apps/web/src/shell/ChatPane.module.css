@@ -99,6 +99,11 @@
   resize: none;
   font: inherit;
   line-height: 1.4;
+  caret-color: var(--dsw-alias-state-business-primary);
+  outline: none;
+}
+.composer textarea:focus::placeholder {
+  color: transparent;
 }
 .roundButton {
   display: grid;
