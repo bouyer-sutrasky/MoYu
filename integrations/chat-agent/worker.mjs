@@ -352,9 +352,17 @@ const service = http.createServer(async (req, res) => {
       if (attachments.reduce((sum, file) => sum + file.sizeBytes, 0) > totalLimit)
         fail(413, '附件总量超限');
       const message = input.text.trim();
-      const labels = attachments.map((file) =>
-        file.kind === 'image' ? '[图片] ' + file.name : '[附件] ' + file.name,
-      );
+      let previewBudget = 8000;
+      const labels = attachments.map((file) => {
+        if (file.kind === 'image') return '[图片] ' + file.name;
+        if (previewBudget === 0) return '[附件] ' + file.name + '，可用 read_chat_attachment 读取';
+        const decoded = fs.readFileSync(filePath(id, file.id), 'utf8');
+        const preview = decoded.slice(0, previewBudget);
+        previewBudget -= preview.length;
+        const more =
+          preview.length < decoded.length ? '（其余内容可用 read_chat_attachment 读取）' : '';
+        return '[附件] ' + JSON.stringify({ filename: file.name, content: preview }) + more;
+      });
       const text = [message, image ? '[图片]' : '', ...labels].filter(Boolean).join('\n');
       if (!text || (image != null && (!digest.test(image) || !fs.existsSync(mediaFile(id, image)))))
         fail(422, '消息内容无效');
