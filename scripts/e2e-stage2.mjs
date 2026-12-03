@@ -359,6 +359,21 @@ async function main() {
       .then((label) => label?.includes('解锁') ?? false);
     await screenshot(adminPage, 'after-admin-locked-desktop-light.png');
 
+    // Same administrator account on the phone, so the mobile Before/After pair
+    // compares the same role and viewport rather than switching accounts.
+    const adminMobile = await browser.newContext({
+      viewport: { width: 390, height: 844 },
+      colorScheme: 'light',
+      locale: 'zh-CN',
+      isMobile: true,
+    });
+    const adminMobilePage = await adminMobile.newPage();
+    await login(adminMobilePage, afterBase, 'sutrasky');
+    await adminMobilePage.getByRole('heading', { name: '我的任务' }).waitFor();
+    await adminMobilePage.getByRole('button', { name: '打开导航' }).click();
+    await adminMobilePage.getByLabel('当前账号').waitFor();
+    await screenshot(adminMobilePage, 'after-admin-drawer-mobile-light.png');
+
     // Unbound organisation state, then Passkey unlock and bind the shared repo.
     await adminPage.getByRole('button', { name: '团队动态' }).click();
     await adminPage.getByRole('heading', { name: '团队动态' }).waitFor();
@@ -585,6 +600,7 @@ async function main() {
       checks,
       screenshots: [
         'after-admin-locked-desktop-light.png',
+        'after-admin-drawer-mobile-light.png',
         'after-team-unbound-desktop-light.png',
         'after-team-bound-desktop-light.png',
         'after-admin-chat-desktop-light.png',

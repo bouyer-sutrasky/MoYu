@@ -1,5 +1,5 @@
 {
-  "runAt": "2026-12-03T11:50:42.435Z",
+  "runAt": "2026-12-03T11:53:10.929Z",
   "afterPort": 4412,
   "beforePort": 4414,
   "checks": {
@@ -20,6 +20,7 @@
   },
   "screenshots": [
     "after-admin-locked-desktop-light.png",
+    "after-admin-drawer-mobile-light.png",
     "after-team-unbound-desktop-light.png",
     "after-team-bound-desktop-light.png",
     "after-admin-chat-desktop-light.png",
