@@ -457,6 +457,48 @@ describe('routed admission handoff on real PostgreSQL', () => {
     await testDatabase?.drop();
   });
 
+  it('never exposes or hands off a target task owned by another account', async () => {
+    const fixture = await seed();
+    const otherOwner = await testDatabase.pool.query<{ id: string }>(
+      `insert into owners (display_name) values ('Second Routing Owner') returning id`,
+    );
+    await testDatabase.pool.query(`update conversations set owner_id = $2 where id = $1`, [
+      fixture.target.conversationId,
+      otherOwner.rows[0]!.id,
+    ]);
+
+    expect(await syncOnce(testDatabase.pool, fixture.repository, client, logger)).toBe(true);
+    const source = await readDecision(fixture.source.taskId);
+    expect(source.decision).toMatchObject({
+      outcome: 'routed',
+      routingState: 'failed',
+      routingError: '目标工单不属于当前账号，无法转交',
+    });
+    expect(source.decision).not.toHaveProperty('targetTaskId');
+    expect(source.decision).not.toHaveProperty('targetConversationId');
+    expect(source.decision).not.toHaveProperty('targetTitle');
+
+    // A stale/pre-version decision that only names the runtime ticket must not
+    // resolve the target after the fact either.
+    await testDatabase.pool.query(
+      `update task_links
+          set decision = jsonb_set(decision, '{routingState}', '"pending"')
+        where id = $1`,
+      [fixture.source.taskId],
+    );
+    expect(
+      await handoffRoutedOnce(testDatabase.pool, config, fixture.repository, client, true, logger),
+    ).toBe(true);
+    expect(bridge.admissions).toHaveLength(0);
+    const retried = await readDecision(fixture.source.taskId);
+    expect(retried.decision).toMatchObject({
+      routingState: 'failed',
+      routingError: '目标工单不属于当前账号，无法交接。',
+    });
+    const target = await readTaskRow(fixture.target.taskId);
+    expect(target.state).toBe('awaiting_review');
+  });
+
   it('persists a routed decision, releases the source slot and admits the target', async () => {
     const fixture = await seed();
     expect(await syncOnce(testDatabase.pool, fixture.repository, client, logger)).toBe(true);

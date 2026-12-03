@@ -1131,16 +1131,35 @@ async function applyIgnoredDecision(
   if (targetTicketId) {
     const targetTask = await taskByTicket(client, targetTicketId, repository.id);
     if (targetTask && targetTask.id !== task.id) {
-      const targetConversation = await client.query<{ title: string | null }>(
-        `select title from conversations where id = $1`,
-        [targetTask.conversationId],
+      const owners = await client.query<{ source_owner: string; target_owner: string }>(
+        `select source.owner_id as source_owner, target.owner_id as target_owner
+           from task_links source_task
+           join conversations source on source.id = source_task.conversation_id
+           join task_links target_task on target_task.id = $2
+           join conversations target on target.id = target_task.conversation_id
+          where source_task.id = $1`,
+        [task.id, targetTask.id],
       );
-      Object.assign(decision, {
-        targetTaskId: targetTask.id,
-        targetConversationId: targetTask.conversationId,
-        targetRepositoryId: targetTask.repositoryId,
-        targetTitle: targetConversation.rows[0]?.title ?? null,
-      });
+      const ownerRow = owners.rows[0];
+      if (!ownerRow || ownerRow.source_owner !== ownerRow.target_owner) {
+        // A shared repository can hold several private tasks. A handoff must
+        // never copy the target's title/id into the source account's result.
+        Object.assign(decision, {
+          routingState: 'failed',
+          routingError: '目标工单不属于当前账号，无法转交',
+        });
+      } else {
+        const targetConversation = await client.query<{ title: string | null }>(
+          `select title from conversations where id = $1`,
+          [targetTask.conversationId],
+        );
+        Object.assign(decision, {
+          targetTaskId: targetTask.id,
+          targetConversationId: targetTask.conversationId,
+          targetRepositoryId: targetTask.repositoryId,
+          targetTitle: targetConversation.rows[0]?.title ?? null,
+        });
+      }
     } else if (targetTask?.id === task.id) {
       // Routing a message to the admission that is still pending cannot hand
       // off work; say so instead of pretending the target was woken.
@@ -1276,9 +1295,11 @@ async function applyImportedEvent(
   const isPr = data.isPr === true;
 
   // A shared repository can contain private conversations for several accounts.
-  // The import event has no MoYu owner today, so an unconfirmed event must skip
-  // instead of claiming a row by repository + external key. Personal
-  // repositories keep their existing single-owner semantics.
+  // Membership alone is not ownership proof, and the Bridge event is not a
+  // trusted external-object mapping. Only an existing task already linked to
+  // this runtime ticket may be updated; otherwise skip until stage 3 supplies
+  // a published-object mapping. Personal repositories keep their existing
+  // single-owner import semantics.
   const repositoryScope = await client.query<{
     owner_id: string;
     organization_id: string | null;
@@ -1288,62 +1309,21 @@ async function applyImportedEvent(
   if (!repositoryOwnerId) {
     return undefined;
   }
-  let importOwnerId = repositoryOwnerId;
-  if (sharedRepository) {
-    const claimedOwner = asString(data.ownerId) ?? asString(data.actorOwnerId);
-    if (!claimedOwner) {
-      logger.info(
-        {
-          event: 'bridge.import_unattributed_shared',
-          bridgeEvent: event.id,
-          ticketId,
-          repositoryId: repository.id,
-        },
-        'skipped a shared-repository import without a confirmed MoYu owner',
-      );
-      return undefined;
-    }
-    const membership = await client.query(
-      `select 1 from organization_members om
-        join repositories r on r.organization_id = om.organization_id
-       where r.id = $1 and om.owner_id = $2`,
-      [repository.id, claimedOwner],
-    );
-    if (membership.rowCount === 0) {
-      logger.warn(
-        {
-          event: 'bridge.import_unconfirmed_owner',
-          bridgeEvent: event.id,
-          ticketId,
-          repositoryId: repository.id,
-        },
-        'skipped a shared-repository import for an account outside the organisation',
-      );
-      return undefined;
-    }
-    importOwnerId = claimedOwner;
-  }
-
   const existingTask = await taskByTicket(client, ticketId, repository.id);
+  if (!existingTask && sharedRepository) {
+    logger.info(
+      {
+        event: 'bridge.import_unmapped_shared',
+        bridgeEvent: event.id,
+        ticketId,
+        repositoryId: repository.id,
+      },
+      'skipped a shared-repository import without a trusted owner mapping',
+    );
+    return undefined;
+  }
+  const importOwnerId = repositoryOwnerId;
   if (existingTask) {
-    if (sharedRepository) {
-      const owner = await client.query<{ owner_id: string }>(
-        `select owner_id from conversations where id = $1`,
-        [existingTask.conversationId],
-      );
-      if (owner.rows[0]?.owner_id !== importOwnerId) {
-        logger.info(
-          {
-            event: 'bridge.import_ticket_owned_elsewhere',
-            bridgeEvent: event.id,
-            ticketId,
-            repositoryId: repository.id,
-          },
-          'skipped a shared ticket whose task belongs to another account',
-        );
-        return undefined;
-      }
-    }
     // A Web-first requirement already has a task before the GitHub thread is
     // linked. Claim that exact conversation only when one of its messages names
     // this repository and number; never guess from recent activity.

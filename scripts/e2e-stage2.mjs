@@ -118,6 +118,13 @@ async function login(page, baseUrl, loginName) {
   await page.getByRole('main').first().waitFor({ state: 'visible', timeout: 25_000 });
 }
 
+async function submitLoginInPlace(page, loginName) {
+  await page.locator('#login-name').fill(loginName);
+  await page.getByRole('button', { name: '进入工作台' }).click();
+  await page.locator('#login-name').waitFor({ state: 'detached', timeout: 25_000 });
+  await page.getByRole('main').first().waitFor({ state: 'visible', timeout: 25_000 });
+}
+
 async function screenshot(page, name) {
   await page.waitForTimeout(350);
   await page.screenshot({ path: path.join(evidenceDir, name), animations: 'disabled' });
@@ -427,12 +434,14 @@ async function main() {
     );
     await adminPage.getByRole('button', { name: '换号' }).click();
     await adminPage.locator('#login-name').waitFor({ state: 'visible', timeout: 20_000 });
-    await login(adminPage, afterBase, 'Xero-Blip');
-    await adminPage.getByRole('heading', { name: '我的任务' }).waitFor();
+    // Assert the post-logout address on the page the user is actually on; the
+    // login helper would navigate to the base URL and hide a stale query.
     assert(
       new URL(adminPage.url()).search === '',
       `account switch kept the previous account's address: ${adminPage.url()}`,
     );
+    await submitLoginInPlace(adminPage, 'Xero-Blip');
+    await adminPage.getByRole('heading', { name: '我的任务' }).waitFor();
     assert(
       (await adminPage.getByRole('tab').count()) === 1,
       'Chat tab survived an account switch to a member',

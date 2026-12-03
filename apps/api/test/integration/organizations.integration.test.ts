@@ -715,6 +715,51 @@ describe('organisation workspace, binding and private-data isolation', () => {
     expect(activeTargets).toEqual([{ id: second!.id, fullName: 'acme/second' }]);
   });
 
+  it('serialises a concurrent restore and bind so only one shared target survives', async () => {
+    await harness.database
+      .update(repositories)
+      .set({ deletionState: 'removed', removedAt: new Date() })
+      .where(eq(repositories.fullName, 'acme/second'));
+    const cookie = { cookie: harness.cookiesByLogin.get('sutrasky')! };
+    const [restore, bindNew] = await Promise.all([
+      harness.app.inject({
+        method: 'POST',
+        url: '/api/v1/repositories',
+        headers: cookie,
+        payload: { fullName: 'acme/widgets' },
+      }),
+      harness.app.inject({
+        method: 'POST',
+        url: `/api/v1/organizations/${harness.organizationId}/repository`,
+        headers: cookie,
+        payload: { fullName: 'acme/admin-new' },
+      }),
+    ]);
+    expect([restore.statusCode, bindNew.statusCode].sort()).toEqual([200, 409]);
+    const activeTargets = await harness.database
+      .select({ id: repositories.id, fullName: repositories.fullName })
+      .from(repositories)
+      .where(
+        and(
+          eq(repositories.organizationId, harness.organizationId),
+          sql`${repositories.deletionState} <> 'removed'`,
+        ),
+      );
+    expect(activeTargets).toHaveLength(1);
+
+    // Restore the deterministic state the remaining assertions expect: the
+    // original widgets target active, no second target, no admin-new row.
+    await harness.database.delete(repositories).where(eq(repositories.fullName, 'acme/admin-new'));
+    await harness.database
+      .update(repositories)
+      .set({ deletionState: 'none', removedAt: null, status: 'active' })
+      .where(eq(repositories.id, harness.repositoryId));
+    await harness.database
+      .update(repositories)
+      .set({ deletionState: 'removed', removedAt: new Date() })
+      .where(eq(repositories.fullName, 'acme/second'));
+  });
+
   it('rejects every Chat and Superagent management call before the backend without admin unlock', async () => {
     const member = await harness.app.inject({
       method: 'GET',

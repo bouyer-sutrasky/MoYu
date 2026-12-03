@@ -9,7 +9,7 @@ Playwright 1.56.1 Chromium + CDP 虚拟认证器。基线：
 | --- | --- |
 | `pnpm check` | 通过：ESLint（仅 1 条既有 warning）、Prettier、全仓 typecheck、包内单元测试与脚本测试（Web 35、API 28、dispatcher 7、contracts 26、runtime-client 13、supervisor 153、脚本 66） |
 | `pnpm build` | 通过：Web、API、dispatcher、supervisor 全部构建 |
-| `pnpm test:integration` | 通过：db 68、API 178、dispatcher 126（1 skip）、supervisor 4，全部在真实 PostgreSQL |
+| `pnpm test:integration` | 通过：db 68、API 179、dispatcher 127（1 skip）、supervisor 4，全部在真实 PostgreSQL |
 | `node scripts/e2e-stage2.mjs` | 通过：见 `docs/evidence/org-collab/stage-2/`，19 张桌面/手机、浅色/深色 Before/After 截图与 `e2e-result.json` |
 | `pnpm test:e2e`（阶段 1 回归，隔离数据库与本地回环） | 通过：首次绑定、五账号登录、Passkey 开启与登录、管理员解锁、会话撤销关闭 SSE、撤销后附件 401、登出与定向恢复等检查全部为 true |
 
@@ -58,7 +58,22 @@ Playwright 1.56.1 Chromium + CDP 虚拟认证器。基线：
 - 从设置/任务地址显式换号后回到 `/`「我的任务」，旧账号查询串不保留；匿名打开合法深链接
   首次登录仍恢复目标。
 - 回退测试按手册实际顺序：先检查 0027 重复导入前置条件（拒绝时绑定/发布数据仍在），
-  再授权清退 0026 数据，然后 0027 → 0026；阶段 1 停点保留 0025。
+  再授权清退 0026 数据，然后 0027 → 0026；阶段 1 停点保留 0025。回退命令块用
+  `set -euo pipefail` + `&&`，0027 失败不会继续 0026。
+
+第三轮复审回归（归属证明与并发边界）：
+
+- 共享仓库导入不再把事件自报的 `ownerId/actorOwnerId` 或成员资格当归属证明；有效成员、
+  已停用 owner、非法 UUID 三种自报都被跳过，两个成员的会话/任务/ticket 不变，后续
+  `ticket.imported` 仍能处理，且只更新服务端已有 ticket 关联的任务。
+- 跨账号工单转交：源账号决定结果不包含目标标题/任务/会话/仓库 ID，只记录通用失败；
+  即使手工把旧决定改回 pending，handoff 也因 owner 不一致拒绝，不产生 admission。
+- 恢复旧仓库与绑定新仓库并发时按组织 → 仓库统一锁顺序串行化；两个并发请求只有一个
+  200，另一个 409，活动共享目标只有一条。
+- 换号清理同时关闭旧版 `moyu:<eventId>` 持久通知，不误关其他 owner 的新格式通知；
+  页内诊断只保留 id/tag/via，不再保存标题和正文。
+- 换号 E2E 在退出后的当前页面断言地址已清空，再用就地表单登录；匿名深链接首次登录
+  恢复测试保留。
 
 `packages/db` 测试同步更新：迁移表清单包含三个新表；0025 回退测试先逆序回退 0026 再回退 0025，
 并验证重新迁移恢复。

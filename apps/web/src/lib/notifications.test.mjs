@@ -228,6 +228,8 @@ test('a page-level notification routes its click and claims the event once', asy
     eventId: 'e-window',
   });
   assert.equal(debug().delivered[0].via, 'window');
+  assert.equal('body' in debug().delivered[0], false);
+  assert.equal('title' in debug().delivered[0], false);
 
   created[0].onclick();
   assert.deepEqual(opened, [
@@ -408,6 +410,52 @@ test('stopping an owner closes its visible notifications before the next account
   });
   assert.deepEqual(after, { delivered: true, reason: 'delivered' });
   assert.equal(created.length, 2);
+});
+
+test('stopping an owner also removes pre-owner-tag MoYu notifications', async () => {
+  reset();
+  const legacy = {
+    tag: 'moyu:old-event-id',
+    close() {
+      this.closed = true;
+    },
+    closed: false,
+  };
+  const other = {
+    tag: 'moyu:other-owner:event-id',
+    data: { ownerId: 'other-owner' },
+    close() {
+      this.closed = true;
+    },
+    closed: false,
+  };
+  const own = {
+    tag: `moyu:${OWNER}:event-id`,
+    data: { ownerId: OWNER },
+    close() {
+      this.closed = true;
+    },
+    closed: false,
+  };
+  const registration = {
+    scope: 'https://moyu.example/',
+    async getNotifications() {
+      return [legacy, other, own];
+    },
+  };
+  installNavigator({
+    locks: undefined,
+    serviceWorker: {
+      async getRegistrations() {
+        return [registration];
+      },
+    },
+  });
+  stopOwnerNotifications(OWNER);
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(legacy.closed, true);
+  assert.equal(own.closed, true);
+  assert.equal(other.closed, false);
 });
 
 test('a logout while waiting for the dedupe lock makes the delivery fail closed', async () => {

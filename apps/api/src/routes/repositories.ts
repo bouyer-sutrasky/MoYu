@@ -13,7 +13,13 @@ import {
   uuidSchema,
   type RepositorySummary,
 } from '@moyu/contracts';
-import { repositories, repositoryAuditEvents, type Database, type Repository } from '@moyu/db';
+import {
+  organizations,
+  repositories,
+  repositoryAuditEvents,
+  type Database,
+  type Repository,
+} from '@moyu/db';
 
 import type { Authenticate } from '../auth/guards';
 import type { ApiConfig } from '../config';
@@ -150,6 +156,20 @@ export function registerRepositoryRoutes(
           // The pre-check above is only a fast path. Re-read under the row lock
           // a concurrent removal/purge uses, so ownership, state and expiry
           // cannot change between the check and the restore.
+          // Binding locks the organisation before the repository row. Restore
+          // uses the same order so the single-target check and the restore
+          // cannot interleave with a concurrent bind and create two targets.
+          const [scope] = await transaction
+            .select({ organizationId: repositories.organizationId })
+            .from(repositories)
+            .where(eq(repositories.id, existing.id));
+          if (scope?.organizationId) {
+            await transaction
+              .select({ id: organizations.id })
+              .from(organizations)
+              .where(eq(organizations.id, scope.organizationId))
+              .for('update');
+          }
           const [current] = await transaction
             .select()
             .from(repositories)

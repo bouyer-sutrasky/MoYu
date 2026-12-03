@@ -118,7 +118,11 @@ export function stopOwnerNotifications(ownerId: string): void {
         const shown = await registration.getNotifications();
         for (const notification of shown) {
           const data = notification.data as { ownerId?: unknown } | undefined;
-          if (data?.ownerId === ownerId || notification.tag.startsWith(`moyu:${ownerId}:`)) {
+          const tag = notification.tag;
+          // Before owner-scoped tags the worker used `moyu:<eventId>`. Those
+          // notifications cannot be attributed, so any logout removes them.
+          const legacyMoyuTag = tag.startsWith('moyu:') && tag.split(':').length === 2;
+          if (data?.ownerId === ownerId || tag.startsWith(`moyu:${ownerId}:`) || legacyMoyuTag) {
             notification.close();
           }
         }
@@ -139,8 +143,6 @@ interface NotificationDebug {
   }>;
   delivered?: Array<{
     id: string;
-    title: string;
-    body: string;
     tag: string;
     via: NotificationDeliveryPath;
   }>;
@@ -404,7 +406,7 @@ export async function deliverWebNotification(input: {
       notification.close();
     };
     notification.onclose = () => forgetNotification(input.ownerId, notification);
-    pushBounded(debug().delivered, { id: input.event.id, title, body, tag, via: 'window' });
+    pushBounded(debug().delivered, { id: input.event.id, tag, via: 'window' });
     return record('delivered', 'window');
   } catch {
     // Nearly every mobile browser throws from this constructor; fall through to
@@ -431,8 +433,6 @@ export async function deliverWebNotification(input: {
       }
       pushBounded(debug().delivered, {
         id: input.event.id,
-        title,
-        body,
         tag,
         via: 'service-worker',
       });

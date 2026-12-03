@@ -101,15 +101,18 @@ external_key)`。两者都不重写业务历史；`auth:migrate` 负责组织与
 4. **逆序回退到阶段 1 停点**：
 
    ```bash
+   set -euo pipefail
    psql "$DATABASE_URL" -v ON_ERROR_STOP=1 \
      -v hash="$(sha256sum packages/db/migrations/0027_broken_naoko.sql | cut -d' ' -f1)" \
-     -f packages/db/migrations/rollback/0027_broken_naoko.down.sql
-   psql "$DATABASE_URL" -v ON_ERROR_STOP=1 \
+     -f packages/db/migrations/rollback/0027_broken_naoko.down.sql \
+   && psql "$DATABASE_URL" -v ON_ERROR_STOP=1 \
      -v hash="$(sha256sum packages/db/migrations/0026_brief_ink.sql | cut -d' ' -f1)" \
      -f packages/db/migrations/rollback/0026_brief_ink.down.sql
    # 阶段 1 停点：保留 0025 的账号/登录结构，不要再执行 0025 回退；
    # 只有完整退回阶段 0 时才按 0025 原有步骤继续。
    ```
+
+   命令块使用 `set -euo pipefail` 和 `&&`：0027 回退失败时不会继续执行 0026。
 5. **恢复**：优先把备份 `pg_restore` 到新数据库，运行 `db:migrate`、`auth:migrate` 后切换；
    或在同一库重新 `db:migrate` 重建 0026/0027。0027 回退会丢失事件 owner，回退前必须导出事件
    并确认旧版本不会再向共享仓库广播历史私人事件。
@@ -125,7 +128,7 @@ external_key)`。两者都不重写业务历史；`auth:migrate` 负责组织与
 | 目标仓库 | `organizations.repository`（id/fullName/githubRepositoryId/defaultBranch/status）即发布目标；写入时仍只按服务端解析的仓库与绑定关系 |
 | 发起账号 | 发布事务记录当前 `ownerId`；PR 正文署名只作展示，不能反推权限 |
 | 私人任务 | `GET /api/v1/conversations`（可按 `repositoryId`/`pending`）、会话详情/消息均按 `conversations.owner_id` 过滤；成员可继续在 Work 讨论 |
-| 导入会话 | 同一公开 Issue 的导入唯一键已按 `(repository, owner)` 分开。dispatcher 对共享仓库的 `ticket.imported` 只接受事件中已确认的 MoYu owner（且必须是组织成员）；当前事件没有 owner 时**跳过**，不会按仓库+外部键认领任何人的私人会话。阶段 3 应通过已发布对象映射补上归属后重新导入，并继续保留个人仓库的既有单 owner 语义 |
+| 导入会话 | 同一公开 Issue 的导入唯一键已按 `(repository, owner)` 分开。dispatcher 对共享仓库的 `ticket.imported` 不再接受事件自报的 `ownerId`/成员资格：只有**服务端已有的 task 与 runtime ticket 关联**可更新既有任务；没有可信映射时跳过，不按仓库+外部键创建或认领任何人的私人会话。阶段 3 应通过已发布对象映射补上归属后重新导入，并继续保留个人仓库的既有单 owner 语义。工单转交在生成结果和实际交接两处核对源/目标会话 owner；不一致时只记录通用失败，不返回目标标题/ID，也不执行交接。 |
 | 已发布动态 | 阶段 3 在 Issue/PR 成功发布后写 `organization_publications`（Issue 数字编号、URL、标题、发起账号；PR 编号/URL/head SHA/状态/检查）。`GET /api/v1/organizations/:id/activity` 负责排序、分页和空状态，不读取私人任务 |
 | 团队动态 | 按 Issue 聚合一行；`pr_state=open` 展示为待审查并优先；关闭/合并分别展示；阶段 4 可在同一契约上扩展 diff/审批字段 |
 | 桌面/手机 | `MyTasksPage`、`TeamActivityPage`、`Sidebar` 已提供入口、空状态、未绑定状态与账号切换 |
@@ -139,12 +142,12 @@ external_key)`。两者都不重写业务历史；`auth:migrate` 负责组织与
 | --- | --- |
 | `pnpm check` | 通过（lint、Prettier、全仓 typecheck、单元与脚本测试） |
 | `pnpm build` | 通过（Web、API、dispatcher、supervisor） |
-| `pnpm test:integration` | 通过：db 68、API 178、dispatcher 126（1 skip）、supervisor 4 |
+| `pnpm test:integration` | 通过：db 68、API 179、dispatcher 127（1 skip）、supervisor 4 |
 | `node scripts/e2e-stage2.mjs` | 通过：19 张 Before/After 桌面/手机、浅色/深色截图；五账号、深链接与同浏览器换号检查全部通过 |
 | `pnpm test:e2e`（阶段 1 回归） | 通过：首次绑定、五账号登录、Passkey、管理员解锁、会话撤销关闭 SSE、附件失效与定向恢复 |
 
 细节见 `docs/evidence/org-collab/stage-2/README.md` 与 `VERIFICATION.md`，运行制品位于
-`docs/evidence/org-collab/stage-2/run-20261203T145751/`。Before 使用阶段 1 基线真实构建，
+`docs/evidence/org-collab/stage-2/run-20261203T151758/`。Before 使用阶段 1 基线真实构建，
 After 使用本阶段构建；两者都连接隔离数据库。
 
 ## 未验证项

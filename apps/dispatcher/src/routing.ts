@@ -218,6 +218,24 @@ async function markTargetQueued(
   }
 }
 
+async function tasksShareOwner(
+  pool: pg.Pool,
+  sourceTaskId: string,
+  targetTaskId: string,
+): Promise<boolean> {
+  const owners = await pool.query<{ source_owner: string; target_owner: string }>(
+    `select source.owner_id as source_owner, target.owner_id as target_owner
+       from task_links source_task
+       join conversations source on source.id = source_task.conversation_id
+       join task_links target_task on target_task.id = $2
+       join conversations target on target.id = target_task.conversation_id
+      where source_task.id = $1`,
+    [sourceTaskId, targetTaskId],
+  );
+  const row = owners.rows[0];
+  return Boolean(row && row.source_owner === row.target_owner);
+}
+
 /**
  * Wakes the Ticket a routed message was attached to, under the repository's
  * single execution lease. A paused target stays paused: its input waits for the
@@ -257,6 +275,22 @@ export async function handoffRoutedOnce(
     if (!targetTaskId && targetTicketId) {
       const found = await loadTargetByTicket(pool, repository.id, targetTicketId);
       if (found) {
+        if (!(await tasksShareOwner(pool, source.id, found.id))) {
+          worked = true;
+          await saveRouting(
+            pool,
+            repository,
+            source,
+            {
+              routingState: 'failed',
+              routingError: '目标工单不属于当前账号，无法交接。',
+              routingAttempts: attemptsOf(source) + 1,
+              routingAttemptedAt: new Date().toISOString(),
+            },
+            logger,
+          );
+          continue;
+        }
         targetTaskId = found.id;
         const conversation = await pool.query<{ title: string | null }>(
           `select title from conversations where id = $1`,
@@ -296,6 +330,22 @@ export async function handoffRoutedOnce(
       continue;
     }
 
+    if (!(await tasksShareOwner(pool, source.id, targetTaskId))) {
+      worked = true;
+      await saveRouting(
+        pool,
+        repository,
+        source,
+        {
+          routingState: 'failed',
+          routingError: '目标工单不属于当前账号，无法交接。',
+          routingAttempts: attemptsOf(source) + 1,
+          routingAttemptedAt: new Date().toISOString(),
+        },
+        logger,
+      );
+      continue;
+    }
     const target = await loadTarget(pool, repository.id, targetTaskId);
     if (!target) {
       await saveRouting(
