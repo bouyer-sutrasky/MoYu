@@ -166,13 +166,17 @@ describe('fixed account seed and legacy migration on real PostgreSQL', () => {
       expect(mapped?.id).toBe(chosen.id);
       const rows = await selected.db.select().from(owners);
       expect(rows).toHaveLength(6);
-      expect(rows.find((row) => row.id === preserved.id)?.loginNameNormalized).toBeNull();
+      const preservedRow = rows.find((row) => row.id === preserved.id);
+      expect(preservedRow?.loginNameNormalized).toBeNull();
+      expect(preservedRow?.status).toBe('disabled');
 
       const repeat = await migrateAccounts(selected.db, { adminOwnerId: chosen.id });
       expect(repeat.created).toEqual([]);
       expect(repeat.mappedLegacyOwnerId).toBeNull();
       expect(repeat.unmappedLegacyOwnerIds).toEqual([preserved.id]);
-      expect(await selected.db.select().from(owners)).toHaveLength(6);
+      const repeatedRows = await selected.db.select().from(owners);
+      expect(repeatedRows).toHaveLength(6);
+      expect(repeatedRows.find((row) => row.id === preserved.id)?.status).toBe('disabled');
     } finally {
       await selected.drop();
     }

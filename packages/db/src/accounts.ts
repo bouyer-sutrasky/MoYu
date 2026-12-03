@@ -1,4 +1,4 @@
-import { asc, eq, sql } from 'drizzle-orm';
+import { asc, eq, inArray, sql } from 'drizzle-orm';
 
 import type { Database } from './client';
 import { passkeyCredentials } from './schema/credentials';
@@ -167,13 +167,24 @@ export async function migrateAccounts(
       created.push(account.loginName);
     }
 
+    const unmappedLegacyOwnerIds = unmapped
+      .filter((row) => row.id !== mappedLegacyOwnerId)
+      .map((row) => row.id);
+    if (unmappedLegacyOwnerIds.length > 0) {
+      // Preserve UUIDs, credentials, repositories and history, but close the
+      // rows that no fixed login name represents. Session resolution and SSE
+      // liveness require an active, mapped account.
+      await transaction
+        .update(owners)
+        .set({ status: 'disabled', updatedAt: sql`now()` })
+        .where(inArray(owners.id, unmappedLegacyOwnerIds));
+    }
+
     return {
       created,
       existing,
       mappedLegacyOwnerId,
-      unmappedLegacyOwnerIds: unmapped
-        .filter((row) => row.id !== mappedLegacyOwnerId)
-        .map((row) => row.id),
+      unmappedLegacyOwnerIds,
     };
   });
 }

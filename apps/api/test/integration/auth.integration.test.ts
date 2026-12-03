@@ -3,7 +3,7 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 
-import { and, eq, sql } from 'drizzle-orm';
+import { and, eq, isNull, sql } from 'drizzle-orm';
 import type { FastifyInstance } from 'fastify';
 import { Client } from 'pg';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
@@ -14,6 +14,7 @@ import {
   findAccountByLoginName,
   migrateAccounts,
   owners,
+  passkeyCredentials,
   repositories,
   sessions as sessionRows,
   type Owner,
@@ -22,10 +23,17 @@ import {
 
 import { buildApp } from '../../src/app';
 import { createBootstrapCode, recoverAccountAccess } from '../../src/auth/bootstrap';
+import { hashSecret } from '../../src/auth/crypto';
 import { AUTH_STATE_LOCK_KEY } from '../../src/auth/locks';
 import { loadConfig, type ApiConfig } from '../../src/config';
 import { cookiePair, createTestDatabase, type TestDatabase } from './helpers';
-import { seedPasskey, signAssertion, type SeededPasskey } from './webauthn';
+import {
+  buildRegistrationResponse,
+  generatePasskeyMaterial,
+  seedPasskey,
+  signAssertion,
+  type SeededPasskey,
+} from './webauthn';
 
 interface LoginResult {
   status: number;
@@ -398,6 +406,70 @@ describe('stage 1 fixed accounts, login policy and administrator unlock', () => 
     expect(memberUnlock.statusCode).toBe(403);
   });
 
+  it('rejects a credential revocation whose administrator unlock was cleared in flight', async () => {
+    const extra = await seedPasskey(testDatabase.db, admin.id, 'In-flight revocation key');
+    const login = await loginByName('sutrasky');
+    const current = await me(login.cookie);
+    const sessionId = current.json().data.session.id as string;
+
+    const options = await app.inject({
+      method: 'POST',
+      url: '/api/v1/auth/admin/unlock/options',
+      headers: { cookie: login.cookie },
+      payload: {},
+    });
+    const ceremonyId = options.json().data.ceremonyId as string;
+    const ceremony = await challengeRow(ceremonyId);
+    const unlocked = await app.inject({
+      method: 'POST',
+      url: '/api/v1/auth/admin/unlock/verify',
+      headers: { cookie: login.cookie },
+      payload: {
+        ceremonyId,
+        response: signAssertion(config, { challenge: ceremony.challenge, passkey: adminPasskey }),
+      },
+    });
+    expect(unlocked.statusCode).toBe(200);
+
+    const control = new Client({ connectionString: testDatabase.url });
+    await control.connect();
+    try {
+      await control.query('begin');
+      await control.query('select pg_advisory_xact_lock($1::bigint)', [AUTH_STATE_LOCK_KEY]);
+
+      // The route's pre-handler sees an unlocked session, then blocks on the
+      // same lock used by credential writes. Clearing the unlock while it waits
+      // must make the final in-transaction check reject the write.
+      const pending = app.inject({
+        method: 'DELETE',
+        url: `/api/v1/auth/credentials/${extra.credential.id}`,
+        headers: { cookie: login.cookie },
+      });
+      await waitForAdvisoryWaiter(control);
+      await control.query('update sessions set admin_unlocked_at = null where id = $1', [
+        sessionId,
+      ]);
+      await control.query('commit');
+
+      const response = await pending;
+      expect(response.statusCode).toBe(403);
+    } finally {
+      await control.query('rollback').catch(() => undefined);
+      await control.end();
+    }
+
+    const [stored] = await testDatabase.db
+      .select()
+      .from(passkeyCredentials)
+      .where(eq(passkeyCredentials.id, extra.credential.id));
+    expect(stored?.revokedAt).toBeNull();
+    const activeSessions = await testDatabase.db
+      .select()
+      .from(sessionRows)
+      .where(and(eq(sessionRows.ownerId, admin.id), isNull(sessionRows.revokedAt)));
+    expect(activeSessions.some((row) => row.id === sessionId)).toBe(true);
+  });
+
   it('unlocks administrator settings with the administrator passkey only for that session', async () => {
     const login = await loginByName('sutrasky');
     const options = await app.inject({
@@ -702,6 +774,125 @@ describe('stage 1 fixed accounts, login policy and administrator unlock', () => 
       purpose: 'recovery',
       account: { loginName: 'Rikkanary' },
     });
+  });
+
+  it('rejects a binding registration whose token was reissued while verification ran', async () => {
+    const target = await findAccountByLoginName(testDatabase.db, 'IceLindesy666');
+    if (!target) {
+      throw new Error('IceLindesy666 account missing');
+    }
+    const before = await testDatabase.db
+      .select()
+      .from(passkeyCredentials)
+      .where(eq(passkeyCredentials.ownerId, target.id));
+    expect(before).toHaveLength(0);
+
+    const firstCode = await createBootstrapCode(testDatabase.db, config.bootstrapTtlMs, {
+      loginName: 'IceLindesy666',
+    });
+    const exchange = await app.inject({
+      method: 'POST',
+      url: '/api/v1/auth/bootstrap/exchange',
+      payload: { code: firstCode.code },
+    });
+    expect(exchange.statusCode).toBe(200);
+    const bootstrapCookie = cookiePair(exchange.headers['set-cookie']);
+    const options = await app.inject({
+      method: 'POST',
+      url: '/api/v1/auth/registration/options',
+      headers: { cookie: bootstrapCookie },
+      payload: { label: 'Stale token key' },
+    });
+    expect(options.statusCode).toBe(200);
+    const staleChallenge = await challengeRow(options.json().data.ceremonyId as string);
+    const staleMaterial = generatePasskeyMaterial();
+
+    // Hold the auth-state lock so the request passes its pre-check and WebAuthn
+    // verification, then blocks before the write transaction. Invalidating the
+    // token while it waits must make the final transactional check reject.
+    const rawBootstrapToken = bootstrapCookie.slice(bootstrapCookie.indexOf('=') + 1);
+    const control = new Client({ connectionString: testDatabase.url });
+    await control.connect();
+    let staleVerify: Awaited<ReturnType<typeof app.inject>>;
+    try {
+      await control.query('begin');
+      await control.query('select pg_advisory_xact_lock($1::bigint)', [AUTH_STATE_LOCK_KEY]);
+
+      const pending = app.inject({
+        method: 'POST',
+        url: '/api/v1/auth/registration/verify',
+        headers: { cookie: bootstrapCookie },
+        payload: {
+          ceremonyId: staleChallenge.id,
+          response: buildRegistrationResponse(config, {
+            challenge: staleChallenge.challenge,
+            cosePublicKey: staleMaterial.cosePublicKey,
+            credentialId: staleMaterial.credentialId,
+          }),
+        },
+      });
+      await waitForAdvisoryWaiter(control);
+      await control.query(
+        'update bootstrap_codes set token_expires_at = now() where token_hash = $1',
+        [hashSecret(rawBootstrapToken)],
+      );
+      await control.query('commit');
+      staleVerify = await pending;
+    } finally {
+      await control.query('rollback').catch(() => undefined);
+      await control.end();
+    }
+    expect(staleVerify.statusCode).toBe(401);
+    expect(staleVerify.json().error.message).toContain('no longer valid');
+    const afterStale = await testDatabase.db
+      .select()
+      .from(passkeyCredentials)
+      .where(eq(passkeyCredentials.ownerId, target.id));
+    expect(afterStale).toHaveLength(0);
+
+    // A genuinely reissued code still works, proving the stale rejection came
+    // from the transactional token check rather than broken WebAuthn verification.
+    const replacement = await createBootstrapCode(testDatabase.db, config.bootstrapTtlMs, {
+      loginName: 'IceLindesy666',
+    });
+    expect(replacement.code).not.toBe(firstCode.code);
+    const replacementExchange = await app.inject({
+      method: 'POST',
+      url: '/api/v1/auth/bootstrap/exchange',
+      payload: { code: replacement.code },
+    });
+    expect(replacementExchange.statusCode).toBe(200);
+    const replacementCookie = cookiePair(replacementExchange.headers['set-cookie']);
+    const replacementOptions = await app.inject({
+      method: 'POST',
+      url: '/api/v1/auth/registration/options',
+      headers: { cookie: replacementCookie },
+      payload: { label: 'Replacement key' },
+    });
+    expect(replacementOptions.statusCode).toBe(200);
+    const replacementChallenge = await challengeRow(
+      replacementOptions.json().data.ceremonyId as string,
+    );
+    const material = generatePasskeyMaterial();
+    const success = await app.inject({
+      method: 'POST',
+      url: '/api/v1/auth/registration/verify',
+      headers: { cookie: replacementCookie },
+      payload: {
+        ceremonyId: replacementChallenge.id,
+        response: buildRegistrationResponse(config, {
+          challenge: replacementChallenge.challenge,
+          cosePublicKey: material.cosePublicKey,
+          credentialId: material.credentialId,
+        }),
+      },
+    });
+    expect(success.statusCode).toBe(200);
+    const afterSuccess = await testDatabase.db
+      .select()
+      .from(passkeyCredentials)
+      .where(eq(passkeyCredentials.ownerId, target.id));
+    expect(afterSuccess).toHaveLength(1);
   });
 
   it('revokes sessions and closes protected attachment access immediately', async () => {

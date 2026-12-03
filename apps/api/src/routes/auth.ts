@@ -104,7 +104,7 @@ function toAccountChoice(owner: Owner) {
   };
 }
 
-async function activeCredentials(database: Database, ownerId: string) {
+async function activeCredentials(database: Pick<Database, 'select'>, ownerId: string) {
   return database
     .select()
     .from(passkeyCredentials)
@@ -584,10 +584,19 @@ export function registerAuthRoutes(
     if (auth.owner.role !== 'admin') {
       throw ApiProblem.forbidden('Administrator access is required');
     }
-    await database
-      .update(sessions)
-      .set({ adminUnlockedAt: null })
-      .where(eq(sessions.id, auth.session.id));
+    await database.transaction(async (transaction) => {
+      // Relock shares the auth-state lock with credential writes, so a write
+      // that already passed its pre-check observes the cleared unlock.
+      await lockAuthState(transaction);
+      const [updated] = await transaction
+        .update(sessions)
+        .set({ adminUnlockedAt: null })
+        .where(and(eq(sessions.id, auth.session.id), isNull(sessions.revokedAt)))
+        .returning({ id: sessions.id });
+      if (!updated) {
+        throw ApiProblem.unauthorized('Session is no longer active');
+      }
+    });
     return sendData(reply, request, { unlocked: false as const, unlockedAt: null });
   });
 
@@ -749,16 +758,15 @@ export function registerAuthRoutes(
     const label = typeof context.label === 'string' ? context.label : null;
 
     let bootstrapCompletionId: string | null = null;
+    let ceremonySessionId: string | null = null;
     let account: Owner | null = null;
     let signedIn = false;
+    const bootstrapTokenValue = request.cookies[bootstrapCookieName(config)] ?? '';
 
     if (kind === 'bootstrap') {
       const bootstrapId =
         typeof context.bootstrapCodeId === 'string' ? context.bootstrapCodeId : '';
-      const bootstrap = await resolveBootstrapToken(
-        database,
-        request.cookies[bootstrapCookieName(config)] ?? '',
-      );
+      const bootstrap = await resolveBootstrapToken(database, bootstrapTokenValue);
       if (!bootstrap || bootstrap.id !== bootstrapId) {
         throw ApiProblem.unauthorized('Binding registration token is missing or expired');
       }
@@ -785,6 +793,7 @@ export function registerAuthRoutes(
       signedIn = true;
     } else if (kind === 'session') {
       const sessionId = typeof context.sessionId === 'string' ? context.sessionId : '';
+      ceremonySessionId = sessionId;
       const sessionContext = await sessionService.resolve(
         request.cookies[sessionCookieName(config)] ?? '',
       );
@@ -835,6 +844,36 @@ export function registerAuthRoutes(
           .limit(1);
         if (!currentAccount || currentAccount.status !== 'active') {
           throw ApiProblem.conflict('Account is no longer active');
+        }
+
+        // Final authorization inside the write transaction. A reissued binding
+        // code, recovery, logout or administrator relock that committed while
+        // WebAuthn verification was running must invalidate this write.
+        if (bootstrapCompletionId) {
+          const stillValid = await resolveBootstrapToken(transaction, bootstrapTokenValue);
+          if (
+            !stillValid ||
+            stillValid.id !== bootstrapCompletionId ||
+            stillValid.ownerId !== currentAccount.id
+          ) {
+            throw ApiProblem.unauthorized('Binding registration token is no longer valid');
+          }
+          if (stillValid.purpose === 'initial' && currentAccount.role !== 'admin') {
+            throw ApiProblem.conflict('Only the administrator uses the initial binding entry');
+          }
+          if ((await activeCredentials(transaction, currentAccount.id)).length > 0) {
+            throw ApiProblem.conflict('This account already has an active passkey');
+          }
+        } else if (ceremonySessionId) {
+          const authorized = await sessionService.resolveActiveById(transaction, ceremonySessionId);
+          if (!authorized || authorized.owner.id !== currentAccount.id) {
+            throw ApiProblem.unauthorized('Signed-in session is no longer authorized');
+          }
+          if (authorized.owner.role === 'admin') {
+            requireAdminUnlocked(authorized);
+          }
+        } else {
+          throw ApiProblem.unauthorized('Ceremony context is invalid');
         }
 
         const [inserted] = await transaction
@@ -1026,7 +1065,18 @@ export function registerAuthRoutes(
         // credentials and then revoke one each, leaving the owner with none.
         await lockAuthState(transaction);
 
-        const count = await sessionService.countActiveCredentials(auth.owner.id, transaction);
+        // The pre-handler read is not the final authorization: a logout or
+        // administrator relock that committed while this request was in flight
+        // must reject the write.
+        const authorized = await sessionService.resolveActiveById(transaction, auth.session.id);
+        if (!authorized) {
+          throw ApiProblem.unauthorized('Signed-in session is no longer authorized');
+        }
+        if (authorized.owner.role === 'admin') {
+          requireAdminUnlocked(authorized);
+        }
+
+        const count = await sessionService.countActiveCredentials(authorized.owner.id, transaction);
         if (count <= 1) {
           throw ApiProblem.conflict(
             'Cannot revoke the last active passkey; add another passkey before revoking this one',
@@ -1039,7 +1089,7 @@ export function registerAuthRoutes(
           .where(
             and(
               eq(passkeyCredentials.id, credentialId),
-              eq(passkeyCredentials.ownerId, auth.owner.id),
+              eq(passkeyCredentials.ownerId, authorized.owner.id),
               isNull(passkeyCredentials.revokedAt),
             ),
           )
@@ -1050,17 +1100,17 @@ export function registerAuthRoutes(
 
         const revokedSessionIds = await sessionService.markSessionsRevokedForCredential(
           transaction,
-          auth.owner.id,
+          authorized.owner.id,
           row.id,
         );
 
         // Revoking the credential that proved the administrator unlock must not
         // leave the remaining sessions unlocked.
-        if (auth.owner.role === 'admin') {
+        if (authorized.owner.role === 'admin') {
           await transaction
             .update(sessions)
             .set({ adminUnlockedAt: null })
-            .where(and(eq(sessions.ownerId, auth.owner.id), isNull(sessions.revokedAt)));
+            .where(and(eq(sessions.ownerId, authorized.owner.id), isNull(sessions.revokedAt)));
         }
 
         return { row, revokedSessionIds };

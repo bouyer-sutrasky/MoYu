@@ -111,6 +111,35 @@ export class SessionService {
     return { session, owner: row.owner, token };
   }
 
+  /**
+   * Re-reads a session and its account under the caller's transaction. Credential
+   * writes use this as their final authorization check so a logout, migration
+   * disablement or administrator relock that committed while the request was in
+   * flight cannot authorise the write.
+   */
+  async resolveActiveById(
+    executor: Pick<Database, 'select'>,
+    sessionId: string,
+  ): Promise<AuthContext | null> {
+    const [row] = await executor
+      .select({ session: sessions, owner: owners })
+      .from(sessions)
+      .innerJoin(owners, eq(sessions.ownerId, owners.id))
+      .where(
+        and(
+          eq(sessions.id, sessionId),
+          eq(owners.status, 'active'),
+          isNull(sessions.revokedAt),
+          sql`${sessions.expiresAt} > now()`,
+        ),
+      )
+      .limit(1);
+    if (!row) {
+      return null;
+    }
+    return { session: row.session, owner: row.owner, token: '' };
+  }
+
   async list(ownerId: string, currentSessionId: string) {
     const rows = await this.database
       .select()
@@ -216,9 +245,11 @@ export class SessionService {
     const [row] = await this.database
       .select({ id: sessions.id })
       .from(sessions)
+      .innerJoin(owners, eq(sessions.ownerId, owners.id))
       .where(
         and(
           eq(sessions.id, sessionId),
+          eq(owners.status, 'active'),
           isNull(sessions.revokedAt),
           sql`${sessions.expiresAt} > now()`,
         ),

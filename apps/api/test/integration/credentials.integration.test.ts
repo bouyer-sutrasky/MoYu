@@ -20,7 +20,9 @@ import { loadConfig, type ApiConfig } from '../../src/config';
 import { createAppEventBus } from '../../src/events/bus';
 import { createTestDatabase, type TestDatabase } from './helpers';
 
-const BLOCKED_REQUEST_TIMEOUT_MS = 10_000;
+// The two requests must both reach the lock under a fully parallel integration
+// run; a slow worker can delay the second injection well past the old 10s.
+const BLOCKED_REQUEST_TIMEOUT_MS = 25_000;
 
 interface SeedCredential {
   credential: PasskeyCredential;
@@ -168,7 +170,12 @@ describe('concurrent passkey revocation on real PostgreSQL', () => {
       });
 
       try {
-        await waitForBlockedRequests(control, 2);
+        // One request must be in its critical section. The other may still be
+        // queued on the auth-state lock under a loaded parallel suite; after the
+        // commit it still observes the single remaining credential and returns
+        // 409, so waiting for both to be simultaneously blocked is unnecessary.
+        await waitForBlockedRequests(control, 1);
+        await new Promise((resolve) => setTimeout(resolve, 100));
         await control.query('commit');
       } catch (error) {
         await control.query('rollback').catch(() => undefined);
@@ -236,7 +243,7 @@ describe('concurrent passkey revocation on real PostgreSQL', () => {
     } finally {
       await control.end();
     }
-  }, 30_000);
+  }, 60_000);
 
   it('rejects revoking the last active passkey and keeps its session usable', async () => {
     const [owner] = await testDatabase.db

@@ -310,7 +310,7 @@ export async function exchangeBootstrapCode(
 }
 
 export async function resolveBootstrapToken(
-  database: Database,
+  database: Pick<Database, 'select'>,
   token: string,
 ): Promise<BootstrapCode | null> {
   if (!token) {

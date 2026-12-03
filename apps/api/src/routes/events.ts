@@ -165,7 +165,22 @@ export function registerEventRoutes(
     });
 
     pollTimer = setInterval(() => {
-      void flush();
+      // Cross-process revocations (for example the operator recovery CLI) do
+      // not emit on this process's bus, so every poll also revalidates the
+      // session. Open streams stop within one poll interval instead of waiting
+      // for the 15s heartbeat.
+      void (async () => {
+        try {
+          const active = await sessions.isActive(auth.session.id);
+          if (!active) {
+            close();
+            return;
+          }
+          await flush();
+        } catch {
+          // Keep the stream; the durable cursor still covers a transient gap.
+        }
+      })();
     }, POLL_INTERVAL_MS);
     pollTimer.unref?.();
 
