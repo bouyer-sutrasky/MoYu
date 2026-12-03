@@ -316,11 +316,32 @@ describe('organisation workspace, binding and private-data isolation', () => {
     expect(response.statusCode).toBe(201);
     const conversation = (
       envelope(response.json()) as {
-        conversation: { id: string; executionMode: string; repositoryId: string };
+        conversation: {
+          id: string;
+          executionMode: string;
+          repositoryId: string;
+          task: { id: string } | null;
+        };
       }
     ).conversation;
     expect(conversation.executionMode).toBe('discuss');
     expect(conversation.repositoryId).toBe(harness.repositoryId);
+    if (!conversation.task) throw new Error('discussion task was not created');
+
+    // The task stays private to its owner, but the owner can read its review
+    // projection even though the repository row belongs to another account.
+    const review = await harness.app.inject({
+      method: 'GET',
+      url: `/api/v1/tasks/${conversation.task.id}/review`,
+      headers: { cookie: harness.cookiesByLogin.get('IceLindesy666')! },
+    });
+    expect(review.statusCode).toBe(200);
+    const foreignReview = await harness.app.inject({
+      method: 'GET',
+      url: `/api/v1/tasks/${conversation.task.id}/review`,
+      headers: { cookie: harness.cookiesByLogin.get('Rikkanary')! },
+    });
+    expect(foreignReview.statusCode).toBe(404);
 
     const listed = await harness.app.inject({
       method: 'GET',

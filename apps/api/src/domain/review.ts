@@ -344,7 +344,7 @@ export async function loadOwnedTask(
     .from(taskLinks)
     .innerJoin(conversations, eq(taskLinks.conversationId, conversations.id))
     .innerJoin(repositories, eq(repositories.id, conversations.repositoryId))
-    .where(and(eq(taskLinks.id, taskId), eq(repositories.ownerId, ownerId)))
+    .where(and(eq(taskLinks.id, taskId), eq(conversations.ownerId, ownerId)))
     .limit(1);
   if (!row) {
     throw ApiProblem.notFound('Task not found');
