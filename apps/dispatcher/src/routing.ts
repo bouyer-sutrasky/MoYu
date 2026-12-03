@@ -132,7 +132,12 @@ async function saveRouting(
         ? `update task_links
               set decision = (decision
                     - 'targetTicketId' - 'targetTaskId' - 'targetConversationId'
-                    - 'targetRepositoryId' - 'targetTitle' - 'targetAssignmentId')
+                    - 'targetRepositoryId' - 'targetTitle' - 'targetAssignmentId'
+                    - 'reason')
+                  || jsonb_build_object('reason', coalesce((
+                       select jsonb_agg(element #- '{values,ticket}')
+                         from jsonb_array_elements(decision->'reason') element
+                     ), '[]'::jsonb))
                   || $2::jsonb,
                   routing_target_ticket_id = null,
                   version = version + 1,

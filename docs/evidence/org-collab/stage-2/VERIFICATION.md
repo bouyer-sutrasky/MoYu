@@ -64,20 +64,26 @@ Playwright 1.56.1 Chromium + CDP 虚拟认证器。基线：
 
 第四轮复审回归（runtime 挂载与转交结果）：
 
-- 固定上游补丁 `0033-attach-owner-guard.patch` 在 `Engine.attach` 写入目标 input、订阅线程或
-  唤醒目标之前调用授权钩子；Bridge 比对源与目标 origin actor，跨账号或无法确认时抛
-  `attachOwnerMismatch`，不生成路由决定。真实 `core-engine` attach 回归（固定上游 + 0033）
-  证明跨账号 attach 前后目标 ticket 完全不变、无订阅/投递，同账号 attach 正常；
-  证据 `attach-owner-runtime.txt`。
+- 固定上游补丁 `0033-attach-owner-guard.patch` 覆盖共享实例的真实写入入口：`Engine.attach`
+  在目标 input/订阅/唤醒前调用 `authorizeAttach`；普通 intake 在订阅扇出和唤醒前调用
+  `authorizeTicket`；stop 决定在结束工单前也调用它；Bridge 的 `targetTicketId` 定向收件在
+  `receive` 前校验目标 origin actor，非 workspace origin 暂关闭。跨账号或无法确认时拒绝且不落
+  输入/订阅/停止，同账号保持可用。真实 Runtime 装配回归 `tests/runtime-accounts.spec.ts`
+  覆盖同仓两账号的收件 fanout 与 stop，`tests/bridge-control.spec.ts` 覆盖定向收件拒绝；
+  `core-engine` 覆盖 attach。证据 `attach-owner-runtime.txt`（0001..0033 全量应用、typecheck、
+  147 个上游测试）。
 - 转交决定把未解析目标放在不暴露的 `task_links.routing_target_ticket_id`（0028）。直接拒绝、
   迟到目标、已有旧投影三种情况都会清除 `targetTicketId`/`targetTaskId`/`targetTitle`/
   `reason.values.ticket` 并把结果改为 `not_accepted`；后续 runtime 回执 409、routed 通知因
   owner 不一致不发送，目标任务不被改写。
-- Chat 写接口验收：普通成员、未解锁管理员、取消解锁后的管理员 `POST /chat/messages` 均 403；
-  解锁管理员写入后用 `GET /chat/messages` 读回。桌面管理员 Chat 截图使用非空 avatar hash，
-  换号后不残留 Chat 页签或内容。替身范围：E2E 的 Chat 后端为本地 Unix socket 替身，返回
-  预置就绪消息、回显写入并提供 avatar 图片；它验证 API 代理、权限、页面渲染与换号隔离，
-  不验证真实 Chat 后端、头像上传或消息持久化。
+- Chat 写接口验收：普通成员、未解锁管理员 `POST /chat/messages` 均 403；解锁管理员写入后
+  用 `GET /chat/messages` 读回。随后从锁定的 Chat 入口发起真实 WebAuthn 解锁并在认证器
+  提示中取消；headless Chromium 没有可点击的浏览器认证弹窗，因此让本次
+  `navigator.credentials.get` 以 `NotAllowedError` 拒绝（与用户取消相同），页面留在当前
+  Work/My Tasks、不出现已解锁 Chat 页签。管理员 Chat 使用非空
+  avatar hash 截图；换号后直接断言 `img[alt="我的头像"]` 不存在且无 Chat 残留。替身范围：
+  E2E 的 Chat 后端为本地 Unix socket 替身，返回预置就绪消息、回显写入并提供 avatar 图片；
+  它验证 API 代理、权限、页面渲染与换号隔离，不验证真实 Chat 后端、头像上传或消息持久化。
 
 第三轮复审回归（归属证明与并发边界）：
 

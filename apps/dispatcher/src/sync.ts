@@ -1135,13 +1135,18 @@ async function applyIgnoredDecision(
       routingRejected = true;
     }
   }
-  const visibleReasons = routingRejected
-    ? reasons.map((reason) => {
-        if (reason.code !== 'routed' || !reason.values) return reason;
+  // Reasons are public until the target's owner is confirmed. A pending late
+  // target and a rejected target must not leak the nested ticket reference.
+  const targetConfirmed = Boolean(
+    resolvedTarget && resolvedTarget.id !== task.id && targetOwnerMatches,
+  );
+  const visibleReasons = targetConfirmed
+    ? reasons
+    : reasons.map((reason) => {
+        if (!reason.values || !('ticket' in reason.values)) return reason;
         const { ticket: _ticket, ...values } = reason.values;
         return { ...reason, values };
-      })
-    : reasons;
+      });
   const routed = Boolean(targetTicketId) && !routingRejected;
   const decision: Record<string, unknown> = {
     kind: 'ignore',

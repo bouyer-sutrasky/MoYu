@@ -1,5 +1,23 @@
+diff --git a/src/app/bridge.ts b/src/app/bridge.ts
+index 2029768..f77b41d 100644
+--- a/src/app/bridge.ts
++++ b/src/app/bridge.ts
+@@ -984,6 +984,13 @@ export class Bridge {
+     if (ticket.ended) return json(res, 409, { error: 'ticket_ended', code: 'ticketEnded' })
+     const origin = this.host.store.triggers.get(ticket.origin.triggerId)
+     if (!origin || !origin.threads.length) return json(res, 409, { error: 'ticket_origin_missing' })
++    // Reusing the target's origin thread fans the Trigger straight into intake,
++    // bypassing attach authorization. Only a workspace-origin ticket carries a
++    // trustworthy account actor; other origins stay closed until stage 3 maps
++    // published objects to accounts.
++    if (origin.actor.source !== 'workspace' || origin.actor.id !== request.actor.id) {
++      return json(res, 403, { error: 'owner_mismatch', code: 'attachOwnerMismatch' })
++    }
+     const spec = request.executionSpec
+     const base = ticket.base
+     if (base) {
 diff --git a/src/app/runtime.ts b/src/app/runtime.ts
-index f61bd71..b6d1882 100644
+index f61bd71..16ddec9 100644
 --- a/src/app/runtime.ts
 +++ b/src/app/runtime.ts
 @@ -13,7 +13,7 @@ import type {} from '@deepseek-ai/dsh-subprocess'
@@ -11,7 +29,7 @@ index f61bd71..b6d1882 100644
  import { allowedSender, settingsPolicy } from '../policy.ts'
  import { SourceRegistry } from '../sources/registry.ts'
  import { Commands } from '../infra/commands.ts'
-@@ -142,6 +142,15 @@ export class Runtime extends Service implements SourceHost {
+@@ -142,6 +142,17 @@ export class Runtime extends Service implements SourceHost {
        const policy = () => settingsPolicy(store.settings(), sources)
        const engine = this.engine = new Engine({ repo: store, scope: sources, policy, assessor, executor,
          outbox, prepareTicket: (ticket, outcome) => executor.prepare(ticket, outcome),
@@ -19,6 +37,8 @@ index f61bd71..b6d1882 100644
 +        // platform source carries the account id as the actor id, so refuse a
 +        // cross-actor attach before the target input or thread subscription is
 +        // written. Unattributable actors (different GitHub logins) fail closed.
++        authorizeTicket: (ticket, trigger, origin) => Boolean(origin
++          && trigger.actor.source === origin.actor.source && trigger.actor.id === origin.actor.id),
 +        authorizeAttach: (target, trigger, origin) => {
 +          if (!origin || trigger.actor.source !== origin.actor.source || trigger.actor.id !== origin.actor.id) {
 +            throw new UserError('attachOwnerMismatch', { ticket: target.id })
@@ -66,19 +86,134 @@ index 4ae8206..da7ae24 100644
    workerDecides: ['refused', 'This message reached ticket {tickets} on its thread: its worker decides whether it belongs there and hands back what does not, which then arrives as a candidate. Only a stop goes through orchestrator_route, with kind stop'],
    ackNoChannel: ['refused', 'Acknowledgement requires an assigned human source message'],
    ackNotPerson: ['refused', 'Use the original human trigger, not a bot, CI or worker report'],
+diff --git a/src/core/evals.ts b/src/core/evals.ts
+index 35de470..4ced4bd 100644
+--- a/src/core/evals.ts
++++ b/src/core/evals.ts
+@@ -296,6 +296,10 @@ export class Evals extends EnginePart {
+         ...audit })
+       if (evaluation.strength !== 'explicit') return this.finish(thread, evaluation, { kind: 'ignore',
+         reason: [{ code: 'stopNotExplicit' }], ...audit })
++      const trigger = this.repo.triggers.get(evaluation.triggerIds[0]!)
++      const origin = this.repo.triggers.get(ticket.origin.triggerId)
++      if (trigger && this.options.authorizeTicket?.(ticket, trigger, origin) === false) return this.finish(thread, evaluation, {
++        kind: 'ignore', reason: [{ code: 'stopOwnerMismatch' }], ...audit })
+       const decision = this.finish(thread, evaluation, { kind: 'stop', reason: reasonOf(outcome.reason), ticketId: ticket.id, ...audit })
+       this.tickets.end(ticket.id, 'human', 'stopped', this.now(), typeof outcome.reason === 'string' ? outcome.reason : undefined)
+       return decision
+diff --git a/src/core/intake.ts b/src/core/intake.ts
+index 145c721..d9d66e3 100644
+--- a/src/core/intake.ts
++++ b/src/core/intake.ts
+@@ -42,6 +42,11 @@ export class Intake extends EnginePart {
+         const followed = !!thread.context?.includes(ticketId)
+         const resumes = trigger.human && ticket?.ended?.by !== 'human' && !followed
+         if (!ticket || (!liveTicket(ticket) && !resumes)) continue
++        // A shared Runtime can hold tickets for several accounts. Check the
++        // account boundary before this Trigger becomes an input or wakes the
++        // ticket; an unattributable target is skipped, not guessed.
++        const origin = this.repo.triggers.get(ticket.origin.triggerId)
++        if (this.options.authorizeTicket?.(ticket, trigger, origin) === false) continue
+         reached.set(ticketId, { ticket, context: followed && (reached.get(ticketId)?.context ?? true) })
+       }
+       this.repo.threads.save(thread)
 diff --git a/src/core/part.ts b/src/core/part.ts
-index 3f4552d..218f2ae 100644
+index 3f4552d..7bdbed9 100644
 --- a/src/core/part.ts
 +++ b/src/core/part.ts
-@@ -13,6 +13,8 @@ export interface EngineOptions {
+@@ -13,6 +13,10 @@ export interface EngineOptions {
    executor: Executor
    outbox: Outbox
    prepareTicket?: (ticket: Ticket, outcome: Extract<AssessmentOutcome, { kind: 'accept' }>) => Ticket
 +  /** Refuses an attach before any ticket input, subscription, wake, or decision is written; the host uses it to keep accounts separate. */
 +  authorizeAttach?: (target: Ticket, trigger: Trigger, origin: Trigger | undefined) => void
++  /** Whether a Trigger may fan out to, wake, or stop a ticket; the host uses it before private input writes. */
++  authorizeTicket?: (ticket: Ticket, trigger: Trigger, origin: Trigger | undefined) => boolean
    /** When true, workspace triggers, start and retry require a lease admission, and GitHub tickets wait for admission. */
    requireAdmission?: boolean
    now?: () => string
+diff --git a/tests/bridge-control.spec.ts b/tests/bridge-control.spec.ts
+index 36e33b7..cd5b826 100644
+--- a/tests/bridge-control.spec.ts
++++ b/tests/bridge-control.spec.ts
+@@ -465,33 +465,55 @@ describe('POST /bridge/v1/triggers with targetTicketId', () => {
+     targetTicketId: 'g1',
+     executionSpec: { repository: 'acme/widgets', baseBranch: 'main', baseCommit: 'abc1234', model: MODEL, mode: 'execute' }, ...overrides,
+   })
+-  /** A GitHub-imported ticket with its origin Trigger and frozen execution fields. */
+-  function githubTicket(overrides: Partial<Ticket> = {}): Ticket {
+-    const origin = githubTrigger()
++  /** A workspace-origin ticket whose origin actor is the account allowed to continue it. */
++  function workspaceTicket(overrides: Partial<Ticket> = {}): Ticket {
++    const origin = workspaceTrigger()
+     return frozen(ticket('g1', { origin: { triggerId: origin.id, triggerIds: [origin.id] },
+       channels: [origin.channel as ChannelRef], mode: 'execute', base: { repository: 'acme/widgets', branch: 'main', commit: 'abc1234' },
+       ...overrides }))
+   }
+ 
+-  it('attaches to the existing ticket on its origin thread with the workspace Channel and frozen spec', async () => {
++  it('continues a workspace ticket on its origin thread with the workspace Channel and frozen spec', async () => {
+     const h = harness()
+-    h.repo.triggers.save(githubTrigger())
+-    h.repo.tickets.save(githubTicket())
++    h.repo.triggers.save(workspaceTrigger())
++    h.repo.tickets.save(workspaceTicket())
+     const { call } = await serve(h)
+     expect(await call('POST', '/bridge/v1/triggers', body())).toEqual({ status: 200,
+       body: { result: 'stored', triggerId: 'workspace:followup', baseCommit: 'abc1234', ticketId: 'g1' } })
+     const received = h.received[0]!
+     expect(received).toMatchObject({ id: 'workspace:followup', source: 'workspace', human: true, addressed: 'direct',
+-      threads: [{ source: 'github', id: '7' }],
++      threads: [{ source: 'workspace', id: 'workspace:c1' }],
+       channel: { source: 'workspace', thread: 'workspace:c9', address: { conversationId: 'c9', messageId: 'm9' } },
+       meta: { conversationId: 'c9', messageId: 'm9', targetTicketId: 'g1',
+         spec: { repository: 'acme/widgets', baseBranch: 'main', baseCommit: 'abc1234', model: MODEL, modelSource: 'spec', mode: 'execute' } } })
+   })
+ 
++  it('refuses an unconfirmable GitHub-origin target before receiving the trigger', async () => {
++    const h = harness()
++    const origin = githubTrigger()
++    h.repo.triggers.save(origin)
++    h.repo.tickets.save(frozen(ticket('g1', { origin: { triggerId: origin.id, triggerIds: [origin.id] },
++      channels: [origin.channel as ChannelRef], mode: 'execute', base: { repository: 'acme/widgets', branch: 'main', commit: 'abc1234' } })))
++    const { call } = await serve(h)
++    expect(await call('POST', '/bridge/v1/triggers', body())).toMatchObject({ status: 403,
++      body: { error: 'owner_mismatch', code: 'attachOwnerMismatch' } })
++    expect(h.received).toHaveLength(0)
++  })
++
++  it('refuses a target owned by a different workspace account', async () => {
++    const h = harness()
++    h.repo.triggers.save(workspaceTrigger())
++    h.repo.tickets.save(workspaceTicket())
++    const { call } = await serve(h)
++    expect(await call('POST', '/bridge/v1/triggers', body({ actor: { id: 'other-owner', name: 'Other' } })))
++      .toMatchObject({ status: 403, body: { code: 'attachOwnerMismatch' } })
++    expect(h.received).toHaveLength(0)
++  })
++
+   it('keeps a discuss ticket in discuss mode even when the platform sends execute', async () => {
+     const h = harness()
+-    h.repo.triggers.save(githubTrigger())
+-    h.repo.tickets.save(githubTicket({ mode: 'discuss' }))
++    h.repo.triggers.save(workspaceTrigger())
++    h.repo.tickets.save(workspaceTicket({ mode: 'discuss' }))
+     const { call } = await serve(h)
+     expect(await call('POST', '/bridge/v1/triggers', body())).toMatchObject({ status: 409, body: { error: expect.stringMatching(/discuss mode/) } })
+     // The same request with the ticket's mode is accepted and the frozen mode wins.
+@@ -502,9 +524,9 @@ describe('POST /bridge/v1/triggers with targetTicketId', () => {
+ 
+   it('refuses a conflicting model, branch, or commit, and a ticket that ended', async () => {
+     const h = harness()
+-    h.repo.triggers.save(githubTrigger())
+-    h.repo.tickets.save(githubTicket())
+-    h.repo.tickets.save(githubTicket({ id: 'g2', ended: { at: 'e', by: 'executor', outcome: 'completed' }, origin: { triggerId: githubTrigger().id, triggerIds: [githubTrigger().id] } }))
++    h.repo.triggers.save(workspaceTrigger())
++    h.repo.tickets.save(workspaceTicket())
++    h.repo.tickets.save(workspaceTicket({ id: 'g2', ended: { at: 'e', by: 'executor', outcome: 'completed' }, origin: { triggerId: workspaceTrigger().id, triggerIds: [workspaceTrigger().id] } }))
+     const { call } = await serve(h)
+     expect(await call('POST', '/bridge/v1/triggers', body({ executionSpec: { ...body().executionSpec as object, model: { provider: 'other', model: 'x' } } })))
+       .toMatchObject({ status: 409 })
 diff --git a/tests/core-engine.spec.ts b/tests/core-engine.spec.ts
 index 3d70615..db2c966 100644
 --- a/tests/core-engine.spec.ts
@@ -133,4 +268,79 @@ index 3d70615..db2c966 100644
 +    expect(h.repo.threads.get('chat:t3')!.subscriptions).toContain(ticketId)
 +    expect(h.repo.tickets.get(ticketId)!.inputs).toContainEqual(expect.objectContaining({ kind: 'trigger', triggerId: '3' }))
 +  })
++})
+diff --git a/tests/runtime-accounts.spec.ts b/tests/runtime-accounts.spec.ts
+new file mode 100644
+index 0000000..625702f
+--- /dev/null
++++ b/tests/runtime-accounts.spec.ts
+@@ -0,0 +1,69 @@
++import { afterEach, describe, expect, it } from 'vitest'
++import { threadKey, type Ticket, type Trigger } from '../src/core/index.ts'
++import { feishu, MEMBER, startRuntime, type Host } from './fixtures/host.ts'
++
++let host: Host | undefined
++afterEach(async () => { await host?.stop(); host = undefined })
++
++const at = '2026-09-09T00:00:00.000Z'
++function ticket(id: string, origin: Trigger): Ticket {
++  return { id, title: `Ticket ${id}`, decisionId: `decision-${id}`,
++    mandate: { strength: 'explicit', policyVersion: 'v1', basis: { via: 'listed' }, actor: origin.actor, scope: 'web' },
++    channels: [], assignments: [], inputs: [], undelivered: [], createdAt: at, updatedAt: at,
++    origin: { triggerId: origin.id, triggerIds: [origin.id] } }
++}
++
++describe('production Runtime account boundary', () => {
++  it('fans private inputs out and stops tickets only within the trigger account', async () => {
++    const aliceOrigin = feishu('1', '@bot Alice work')
++    const bobOrigin = feishu('2', '@bot Bob work', { sender_id: 'ou_bob' })
++    host = await startRuntime(store => {
++      store.triggers.save(aliceOrigin)
++      store.triggers.save(bobOrigin)
++      store.tickets.save(ticket('alice-ticket', aliceOrigin))
++      store.tickets.save(ticket('bob-ticket', bobOrigin))
++    })
++    const settings = host.runtime.store.settings()
++    host.runtime.store.saveSettings({ ...settings, policy: { ...settings.policy, sources: {
++      ...settings.policy.sources,
++      feishu: { ...settings.policy.sources.feishu, allowed: [
++        { id: MEMBER, name: 'Alice' }, { id: 'ou_bob', name: 'Bob' },
++      ] },
++    } } })
++
++    const subscribeBoth = (trigger: Trigger) => {
++      const key = threadKey(trigger.threads[0]!)
++      const thread = host!.runtime.store.threads.get(key) ?? {
++        key, ref: { ...trigger.threads[0]! }, createdAt: at, subscriptions: [], correlated: [], pending: [], meta: {},
++      }
++      host!.runtime.store.threads.save({ ...thread, subscriptions: ['alice-ticket', 'bob-ticket'] })
++    }
++    const aliceBefore = host.runtime.store.tickets.get('alice-ticket')!
++    const bobBefore = host.runtime.store.tickets.get('bob-ticket')!
++    const bobFollow = feishu('3', 'Bob follow-up', { sender_id: 'ou_bob' })
++    subscribeBoth(bobFollow)
++    host.runtime.engine.receive(bobFollow)
++    const aliceAfter = host.runtime.store.tickets.get('alice-ticket')!
++    const bobAfter = host.runtime.store.tickets.get('bob-ticket')!
++    expect(aliceAfter.inputs).toEqual(aliceBefore.inputs)
++    expect(aliceAfter.updatedAt).toBe(aliceBefore.updatedAt)
++    expect(bobAfter.inputs.length).toBe(bobBefore.inputs.length + 1)
++    expect(host.runtime.store.triggers.disposition(bobFollow.id)?.fanout).toEqual(['bob-ticket'])
++
++    // Bob's follow-up cannot stop Alice's ticket.
++    const crossStop = feishu('4', 'stop Alice', { sender_id: 'ou_bob' })
++    subscribeBoth(crossStop)
++    host.runtime.engine.receive(crossStop)
++    expect(host.runtime.engine.decide(crossStop.id, { kind: 'stop', ticketId: 'alice-ticket', reason: 'cross' }))
++      .toMatchObject({ kind: 'ignore', reason: [{ code: 'stopOwnerMismatch' }] })
++    expect(host.runtime.store.tickets.get('alice-ticket')?.ended).toBeUndefined()
++
++    // Bob may stop his own ticket.
++    const ownStop = feishu('5', 'stop Bob', { sender_id: 'ou_bob' })
++    subscribeBoth(ownStop)
++    host.runtime.engine.receive(ownStop)
++    expect(host.runtime.engine.decide(ownStop.id, { kind: 'stop', ticketId: 'bob-ticket', reason: 'own' }).kind).toBe('stop')
++    expect(host.runtime.store.tickets.get('bob-ticket')?.ended).toMatchObject({ by: 'human', outcome: 'stopped' })
++    expect(host.runtime.store.tickets.get('alice-ticket')?.ended).toBeUndefined()
++  }, 30_000)
 +})

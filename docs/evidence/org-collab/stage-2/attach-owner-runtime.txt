@@ -1,14 +1,22 @@
-# Fixed-upstream runtime attach-owner regression
+# Fixed-upstream runtime account-boundary regression
 # Source: pinned dsh-superagent 6337fc823ce2 + patches 0001..0033
-# Command: pnpm exec vitest run tests/core-engine.spec.ts -t "attach ownership guard"
+# Contract before 0033: only explicit Engine.attach had an owner hook; targetTicketId receive, intake fan-out and stop decisions had no account check.
+# Command 1: for p in patches/*.patch; do git apply --check "$p" && git apply "$p"; done
+ALL_APPLIED
 
+# Command 2: pnpm typecheck
+TYPECHECK:0
+
+# Command 3: pnpm exec vitest run tests/core-engine.spec.ts tests/bridge-control.spec.ts tests/runtime-accounts.spec.ts
 
  RUN  v4.1.8 /tmp/sa-patch
 
- ✓ tests/core-engine.spec.ts (114 tests | 113 skipped) 14ms
+ ✓ tests/core-engine.spec.ts (114 tests) 289ms
+ ✓ tests/runtime-accounts.spec.ts (1 test) 168ms
+ ✓ tests/bridge-control.spec.ts (32 tests) 458ms
 
- Test Files  1 passed (1)
-      Tests  1 passed | 113 skipped (114)
-   Start at  23:42:27
-   Duration  519ms (transform 276ms, setup 0ms, import 337ms, tests 14ms, environment 0ms)
+ Test Files  3 passed (3)
+      Tests  147 passed (147)
+   Start at  00:23:35
+   Duration  1.57s (transform 1.74s, setup 0ms, import 2.48s, tests 915ms, environment 0ms)
 

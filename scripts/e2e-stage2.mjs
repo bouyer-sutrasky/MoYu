@@ -95,7 +95,7 @@ async function waitForHealth(url, timeoutMs = 30_000) {
 async function attachVirtualAuthenticator(context, page) {
   const client = await context.newCDPSession(page);
   await client.send('WebAuthn.enable');
-  await client.send('WebAuthn.addVirtualAuthenticator', {
+  const { authenticatorId } = await client.send('WebAuthn.addVirtualAuthenticator', {
     options: {
       protocol: 'ctap2',
       transport: 'internal',
@@ -105,6 +105,7 @@ async function attachVirtualAuthenticator(context, page) {
       automaticPresenceSimulation: true,
     },
   });
+  return { client, authenticatorId };
 }
 
 async function login(page, baseUrl, loginName) {
@@ -501,6 +502,10 @@ async function main() {
       }),
     });
     assert(memberChatWrite.status === 403, 'member Chat write was not refused');
+    assert(
+      (await adminPage.locator('img[alt="我的头像"]').count()) === 0,
+      "the previous account's non-empty avatar survived the switch",
+    );
     await screenshot(adminPage, 'after-switch-member-desktop-light.png');
 
     // A locked administrator session is still rejected before the agent.
@@ -520,6 +525,31 @@ async function main() {
     });
     assert(lockedChatWrite.status === 403, 'locked admin Chat write was not refused');
     checks.lockedAdminChatRejected = true;
+    // A locked Chat entry starts the WebAuthn ceremony. Headless Chromium has
+    // no user-visible prompt to dismiss, so the browser's credential call
+    // rejects with NotAllowedError (the same cancellation the app handles) once.
+    await adminLockedPage.evaluate(() => {
+      const credentials = globalThis.navigator.credentials;
+      const original = credentials.get.bind(credentials);
+      let cancelled = false;
+      credentials.get = async (...args) => {
+        if (!cancelled) {
+          cancelled = true;
+          throw new globalThis.DOMException(
+            'The operation either timed out or was not allowed.',
+            'NotAllowedError',
+          );
+        }
+        return original(...args);
+      };
+    });
+    await adminLockedPage.getByRole('tab', { name: /Chat（需要管理员 Passkey 解锁）/ }).click();
+    await adminLockedPage.getByText(/本次未解锁，已取消/).waitFor({ timeout: 15_000 });
+    await adminLockedPage.getByRole('heading', { name: '我的任务' }).waitFor();
+    assert(
+      (await adminLockedPage.getByRole('tab', { name: 'Chat', exact: true }).count()) === 0,
+      'cancelled unlock still opened Chat',
+    );
 
     // A normal member lands on My Tasks with no Chat or SuperAgent entry.
     const memberLight = await browser.newContext({

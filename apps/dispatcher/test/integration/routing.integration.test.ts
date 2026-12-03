@@ -498,7 +498,8 @@ describe('routed admission handoff on real PostgreSQL', () => {
                 'routingState', 'pending',
                 'targetTicketId', $2::text,
                 'targetTaskId', $3::text,
-                'targetTitle', '旧工单'),
+                'targetTitle', '旧工单',
+                'reason', jsonb_build_array(jsonb_build_object('code', 'routed', 'values', jsonb_build_object('ticket', $2::text)))),
               routing_target_ticket_id = $2
         where id = $1`,
       [fixture.source.taskId, fixture.target.ticketId, fixture.target.taskId],
@@ -523,6 +524,7 @@ describe('routed admission handoff on real PostgreSQL', () => {
     for (const key of ['targetTicketId', 'targetTaskId', 'targetTitle']) {
       expect(cleared.decision).not.toHaveProperty(key);
     }
+    expect(JSON.stringify(cleared.decision.reason)).not.toContain(fixture.target.ticketId);
     const internal = await testDatabase.pool.query<{ target: string | null }>(
       `select routing_target_ticket_id as target from task_links where id = $1`,
       [fixture.source.taskId],
@@ -541,6 +543,7 @@ describe('routed admission handoff on real PostgreSQL', () => {
     const pending = await readDecision(fixture.source.taskId);
     expect(pending.decision).toMatchObject({ outcome: 'routed', routingState: 'pending' });
     expect(pending.decision).not.toHaveProperty('targetTicketId');
+    expect(JSON.stringify(pending.decision.reason)).not.toContain(fixture.target.ticketId);
     const internal = await testDatabase.pool.query<{ target: string | null }>(
       `select routing_target_ticket_id as target from task_links where id = $1`,
       [fixture.source.taskId],

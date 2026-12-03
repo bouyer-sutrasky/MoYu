@@ -133,6 +133,18 @@ external_key)`；`0028` 增加不暴露给客户端的 `task_links.routing_targe
 仍拒绝 → 授权清退 → 0028 → 0027 → 0026 成功 → 重新迁移恢复，并确认 0025 的
 `owners.login_name` 仍存在。
 
+## 启用成员入口前置条件
+
+- 共享实例必须运行包含 `0033-attach-owner-guard.patch` 的构建：`Engine.attach`、普通 intake
+  扇出、stop 决定和 Bridge `targetTicketId` 定向收件都在写入前校验同一 actor。验证方法：
+  在固定 pristine 上游依次应用 `0001..0033`，运行
+  `tests/core-engine.spec.ts`、`tests/bridge-control.spec.ts`、`tests/runtime-accounts.spec.ts`，
+  并确认 `authorizeTicket`/`authorizeAttach` 已传入 `Runtime` 的 `Engine` 装配。
+- 当前 `targetTicketId` 只接受 workspace origin（actor 即 MoYu owner）；GitHub-origin 的
+  Web 续接在阶段 3 建立远端对象→账号映射前保持关闭，不能以成员可访问仓库作为归属证明。
+- 完成上述构建与回归、真实 PostgreSQL 迁移/恢复演练和五账号浏览器验收后，才允许打开生产
+  `AUTH_ACCOUNTS_ENABLED`。
+
 ## 阶段 3 复用接口与查询范围
 
 | 能力 | 复用点 |
@@ -159,7 +171,7 @@ external_key)`；`0028` 增加不暴露给客户端的 `task_links.routing_targe
 | `pnpm test:e2e`（阶段 1 回归） | 通过：首次绑定、五账号登录、Passkey、管理员解锁、会话撤销关闭 SSE、附件失效与定向恢复 |
 
 细节见 `docs/evidence/org-collab/stage-2/README.md` 与 `VERIFICATION.md`，运行制品位于
-`docs/evidence/org-collab/stage-2/run-20261203T154627/`。Before 使用阶段 1 基线真实构建，
+`docs/evidence/org-collab/stage-2/run-20261203T163139/`。Before 使用阶段 1 基线真实构建，
 After 使用本阶段构建；两者都连接隔离数据库。
 
 ## 未验证项
