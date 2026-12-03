@@ -3,7 +3,7 @@ import { chmodSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import { eq } from 'drizzle-orm';
+import { and, eq, sql } from 'drizzle-orm';
 import type { FastifyInstance } from 'fastify';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 
@@ -680,6 +680,40 @@ describe('organisation workspace, binding and private-data isolation', () => {
     ownerAController.abort();
     expect(replayForA).toContain(privateEvent.id);
   }, 20_000);
+
+  it('does not let restoring a removed repository recreate a second shared target', async () => {
+    await harness.database
+      .update(repositories)
+      .set({ deletionState: 'removed', removedAt: new Date() })
+      .where(eq(repositories.id, harness.repositoryId));
+    const rebound = await bind('sutrasky', 'acme/second');
+    expect(rebound.statusCode).toBe(200);
+    const [second] = await harness.database
+      .select()
+      .from(repositories)
+      .where(eq(repositories.fullName, 'acme/second'));
+    expect(second?.organizationId).toBe(harness.organizationId);
+
+    const restore = await harness.app.inject({
+      method: 'POST',
+      url: '/api/v1/repositories',
+      headers: { cookie: harness.cookiesByLogin.get('sutrasky')! },
+      payload: { fullName: 'acme/widgets' },
+    });
+    expect(restore.statusCode).toBe(409);
+    expect(restore.json().error.message).toContain('第二个共享目标');
+
+    const activeTargets = await harness.database
+      .select({ id: repositories.id, fullName: repositories.fullName })
+      .from(repositories)
+      .where(
+        and(
+          eq(repositories.organizationId, harness.organizationId),
+          sql`${repositories.deletionState} <> 'removed'`,
+        ),
+      );
+    expect(activeTargets).toEqual([{ id: second!.id, fullName: 'acme/second' }]);
+  });
 
   it('rejects every Chat and Superagent management call before the backend without admin unlock', async () => {
     const member = await harness.app.inject({

@@ -27,7 +27,11 @@ function AppInner() {
   }, []);
 
   const navigate = useCallback((next: string, replace = false) => {
-    if (window.location.pathname === next) {
+    // Compare the whole address, not only the path: an explicit logout from
+    // `/` with a task/settings query must still clear that previous account's
+    // target. Anonymous deep links keep their query until the first sign-in
+    // because they use the path captured at load, not this navigation.
+    if (`${window.location.pathname}${window.location.search}` === next) {
       return;
     }
     if (replace) {

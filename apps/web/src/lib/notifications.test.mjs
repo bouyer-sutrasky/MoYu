@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 
 import {
+  activateOwnerNotifications,
   deliverWebNotification,
   ensureNotificationServiceWorker,
   notificationPermission,
@@ -111,6 +112,15 @@ function reset() {
   globalThis.__moyuNotifyDebug = { attempts: [], delivered: [] };
   installWindow();
   installNavigator({ locks: undefined });
+  activateOwnerNotifications(OWNER);
+}
+
+function deferred() {
+  let resolve;
+  const promise = new Promise((done) => {
+    resolve = done;
+  });
+  return { promise, resolve };
 }
 
 test('an unsupported browser reports unsupported before any delivery attempt', async () => {
@@ -385,6 +395,7 @@ test('stopping an owner closes its visible notifications before the next account
 
   stopOwnerNotifications(OWNER);
   assert.equal(created[0].closed, true);
+  activateOwnerNotifications(OWNER);
 
   // A later event for the same account is a new generation and is delivered
   // normally; only the previous account's notifications were abandoned.
@@ -397,4 +408,101 @@ test('stopping an owner closes its visible notifications before the next account
   });
   assert.deepEqual(after, { delivered: true, reason: 'delivered' });
   assert.equal(created.length, 2);
+});
+
+test('a logout while waiting for the dedupe lock makes the delivery fail closed', async () => {
+  reset();
+  const lockGate = deferred();
+  const created = [];
+  class Visible {
+    static permission = 'granted';
+    constructor(title, options) {
+      this.title = title;
+      this.options = options;
+      created.push(this);
+    }
+    close() {}
+  }
+  installNotification(Visible);
+  installNavigator({
+    locks: {
+      async request(_name, callback) {
+        await lockGate.promise;
+        return callback();
+      },
+    },
+  });
+
+  const delivery = deliverWebNotification({
+    ownerId: OWNER,
+    event: event('e-lock-wait'),
+    settings,
+    repositories,
+    onOpen() {},
+  });
+  // The lock is still held; logout completes before the claim can run.
+  stopOwnerNotifications(OWNER);
+  lockGate.resolve();
+  const result = await delivery;
+  assert.deepEqual(result, { delivered: false, reason: 'stale-owner' });
+  assert.equal(created.length, 0);
+});
+
+test('a logout while the Service Worker is displaying closes the late notification', async () => {
+  reset();
+  const isolated = await import(`./notifications.ts?sw-display=${Date.now()}`);
+  const displayGate = deferred();
+  const shown = [];
+  const lateNotification = {
+    close() {
+      this.closed = true;
+    },
+    closed: false,
+  };
+  const registration = {
+    scope: 'https://moyu.example/',
+    active: {},
+    async showNotification(title, options) {
+      await displayGate.promise;
+      shown.push({ title, options });
+    },
+    async getNotifications() {
+      return [lateNotification];
+    },
+  };
+  installNavigator({
+    locks: undefined,
+    serviceWorker: {
+      async register() {
+        return registration;
+      },
+      ready: Promise.resolve(registration),
+      async getRegistrations() {
+        return [registration];
+      },
+    },
+  });
+  class RejectedConstructor {
+    static permission = 'granted';
+    constructor() {
+      throw new TypeError('Illegal constructor');
+    }
+  }
+  installNotification(RejectedConstructor);
+
+  const delivery = isolated.deliverWebNotification({
+    ownerId: OWNER,
+    event: event('e-display-wait'),
+    settings,
+    repositories,
+    onOpen() {},
+  });
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  isolated.stopOwnerNotifications(OWNER);
+  displayGate.resolve();
+  const result = await delivery;
+  assert.deepEqual(result, { delivered: false, reason: 'stale-owner' });
+  assert.equal(shown.length, 1);
+  assert.equal(lateNotification.closed, true);
+  assert.equal(debug().attempts.at(-1).result, 'stale-owner');
 });

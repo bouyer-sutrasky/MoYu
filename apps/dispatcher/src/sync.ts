@@ -1275,8 +1275,75 @@ async function applyImportedEvent(
   const number = asNumber(data.number);
   const isPr = data.isPr === true;
 
+  // A shared repository can contain private conversations for several accounts.
+  // The import event has no MoYu owner today, so an unconfirmed event must skip
+  // instead of claiming a row by repository + external key. Personal
+  // repositories keep their existing single-owner semantics.
+  const repositoryScope = await client.query<{
+    owner_id: string;
+    organization_id: string | null;
+  }>(`select owner_id, organization_id from repositories where id = $1`, [repository.id]);
+  const repositoryOwnerId = repositoryScope.rows[0]?.owner_id;
+  const sharedRepository = repositoryScope.rows[0]?.organization_id != null;
+  if (!repositoryOwnerId) {
+    return undefined;
+  }
+  let importOwnerId = repositoryOwnerId;
+  if (sharedRepository) {
+    const claimedOwner = asString(data.ownerId) ?? asString(data.actorOwnerId);
+    if (!claimedOwner) {
+      logger.info(
+        {
+          event: 'bridge.import_unattributed_shared',
+          bridgeEvent: event.id,
+          ticketId,
+          repositoryId: repository.id,
+        },
+        'skipped a shared-repository import without a confirmed MoYu owner',
+      );
+      return undefined;
+    }
+    const membership = await client.query(
+      `select 1 from organization_members om
+        join repositories r on r.organization_id = om.organization_id
+       where r.id = $1 and om.owner_id = $2`,
+      [repository.id, claimedOwner],
+    );
+    if (membership.rowCount === 0) {
+      logger.warn(
+        {
+          event: 'bridge.import_unconfirmed_owner',
+          bridgeEvent: event.id,
+          ticketId,
+          repositoryId: repository.id,
+        },
+        'skipped a shared-repository import for an account outside the organisation',
+      );
+      return undefined;
+    }
+    importOwnerId = claimedOwner;
+  }
+
   const existingTask = await taskByTicket(client, ticketId, repository.id);
   if (existingTask) {
+    if (sharedRepository) {
+      const owner = await client.query<{ owner_id: string }>(
+        `select owner_id from conversations where id = $1`,
+        [existingTask.conversationId],
+      );
+      if (owner.rows[0]?.owner_id !== importOwnerId) {
+        logger.info(
+          {
+            event: 'bridge.import_ticket_owned_elsewhere',
+            bridgeEvent: event.id,
+            ticketId,
+            repositoryId: repository.id,
+          },
+          'skipped a shared ticket whose task belongs to another account',
+        );
+        return undefined;
+      }
+    }
     // A Web-first requirement already has a task before the GitHub thread is
     // linked. Claim that exact conversation only when one of its messages names
     // this repository and number; never guess from recent activity.
@@ -1319,20 +1386,12 @@ async function applyImportedEvent(
     return undefined;
   }
 
-  const ownerResult = await client.query<{ owner_id: string }>(
-    `select owner_id from repositories where id = $1`,
-    [repository.id],
-  );
-  const ownerId = ownerResult.rows[0]?.owner_id;
-  if (!ownerId) {
-    return undefined;
-  }
-
   let conversation = (
     await client.query<{ id: string; title: string | null }>(
       `select id, title from conversations
-        where repository_id = $1 and source = 'github' and external_key = $2 limit 1`,
-      [repository.id, externalId],
+        where repository_id = $1 and owner_id = $3 and source = 'github' and external_key = $2
+        limit 1`,
+      [repository.id, externalId, importOwnerId],
     )
   ).rows[0];
   // A requirement first started in Work can be linked from a GitHub mention: claim
@@ -1342,11 +1401,11 @@ async function applyImportedEvent(
     const candidates = await client.query<{ id: string; title: string | null; body: string }>(
       `select c.id, c.title, m.body from conversations c
          join messages m on m.conversation_id = c.id
-        where c.repository_id = $1 and c.source = 'web' and c.external_key is null
-          and m.body like '%github.com/%'
+        where c.repository_id = $1 and c.owner_id = $2 and c.source = 'web'
+          and c.external_key is null and m.body like '%github.com/%'
         order by c.updated_at desc, m.created_at desc
         limit 50`,
-      [repository.id],
+      [repository.id, importOwnerId],
     );
     const web = candidates.rows.find((row) =>
       githubRequirementUrl(row.body, repository.fullName, isPr, number),
@@ -1369,7 +1428,7 @@ async function applyImportedEvent(
             base_branch, base_commit, model_id, title)
          values ($1, $2, 'work', 'execute', 'github', $3, $4, $5, $6, $7, $8)
          returning id, title`,
-        [ownerId, repository.id, externalId, url, baseBranch, baseCommit, modelId, title],
+        [importOwnerId, repository.id, externalId, url, baseBranch, baseCommit, modelId, title],
       )
     ).rows[0];
   }

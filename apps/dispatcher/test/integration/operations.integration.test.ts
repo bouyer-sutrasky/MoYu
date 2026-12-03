@@ -1547,6 +1547,183 @@ describe('M4 task operations, reconciliation and GitHub import on real PostgreSQ
     expect(tasks.rows[0]?.count).toBe(1);
   }, 30_000);
 
+  it('leaves both members’ private imports untouched when a shared import has no confirmed owner', async () => {
+    const suffix = `${process.pid}-${Date.now()}-shared`;
+    const owners = await testDatabase.pool.query<{ id: string }>(
+      `insert into owners (display_name) values ($1), ($2) returning id`,
+      [`Shared A ${suffix}`, `Shared B ${suffix}`],
+    );
+    const [ownerA, ownerB] = owners.rows;
+    const organisation = await testDatabase.pool.query<{ id: string }>(
+      `insert into organizations (display_name) values ($1) returning id`,
+      [`Shared org ${suffix}`],
+    );
+    const organizationId = organisation.rows[0]!.id;
+    await testDatabase.pool.query(
+      `insert into organization_members (organization_id, owner_id) values ($1, $2), ($1, $3)`,
+      [organizationId, ownerA!.id, ownerB!.id],
+    );
+    const repository = await testDatabase.pool.query<{ id: string; full_name: string }>(
+      `insert into repositories (owner_id, organization_id, full_name, default_branch, status, bridge_url)
+       values ($1, $2, $3, 'main', 'active', $4) returning id, full_name`,
+      [ownerA!.id, organizationId, `Bouyer12/m4-shared-${suffix}`, fakeBridge.url],
+    );
+    const repositoryId = repository.rows[0]!.id;
+    const fullName = repository.rows[0]!.full_name;
+    const created = [];
+    for (const [index, owner] of [ownerA!, ownerB!].entries()) {
+      const conversation = await testDatabase.pool.query<{ id: string }>(
+        `insert into conversations
+           (owner_id, repository_id, mode, execution_mode, source, external_key, base_branch, title)
+         values ($1, $2, 'work', 'execute', 'github', 'github:42', 'main', $3)
+         returning id`,
+        [owner.id, repositoryId, `Member import ${index}`],
+      );
+      const conversationId = conversation.rows[0]!.id;
+      const ticketId = `shared-ticket-${suffix}-${index}`;
+      await testDatabase.pool.query(
+        `insert into task_links
+           (conversation_id, repository_id, upstream_ticket_id, upstream_thread_id, state,
+            base_branch, execution_mode)
+         values ($1, $2, $3, $4, 'running', 'main', 'execute')`,
+        [conversationId, repositoryId, ticketId, `workspace:${conversationId}`],
+      );
+      created.push({ conversationId, ticketId, ownerId: owner.id });
+    }
+
+    fakeBridge.events = [
+      {
+        seq: 1,
+        id: 'ticket-imported:shared-unattributed',
+        type: 'ticket.imported',
+        at: '2026-12-03T00:00:00.000Z',
+        data: {
+          ticketId: 'shared-unattributed-ticket',
+          source: 'github',
+          externalId: 'github:42',
+          number: 42,
+          isPr: false,
+          url: `https://github.com/${fullName}/issues/42`,
+          title: 'Shared import',
+          state: 'running',
+          triggerId: 'github-comment:shared',
+          text: 'Shared entry',
+          base: { branch: 'main', commit: 'b'.repeat(40) },
+          at: '2026-12-03T00:00:00.000Z',
+        },
+      },
+    ];
+    expect(
+      await syncOnce(
+        testDatabase.pool,
+        {
+          id: repositoryId,
+          fullName,
+          defaultBranch: 'main',
+          bridgeUrl: fakeBridge.url,
+          bridgeCredentialRef: null,
+        },
+        client,
+        createConsoleLogger('test'),
+      ),
+    ).toBe(true);
+
+    const tasks = await testDatabase.pool.query(
+      `select conversation_id as "conversationId", upstream_ticket_id as "ticketId", state
+         from task_links where repository_id = $1 order by created_at`,
+      [repositoryId],
+    );
+    expect(tasks.rows).toEqual(
+      created.map((item) => ({
+        conversationId: item.conversationId,
+        ticketId: item.ticketId,
+        state: 'running',
+      })),
+    );
+    const conversations = await testDatabase.pool.query(
+      `select id, owner_id as "ownerId", source, external_key as "externalKey"
+         from conversations where repository_id = $1 order by created_at`,
+      [repositoryId],
+    );
+    expect(conversations.rows).toEqual(
+      created.map((item) => ({
+        id: item.conversationId,
+        ownerId: item.ownerId,
+        source: 'github',
+        externalKey: 'github:42',
+      })),
+    );
+    const extraConversations = await testDatabase.pool.query(
+      `select count(*)::int as count from conversations where repository_id = $1`,
+      [repositoryId],
+    );
+    expect(extraConversations.rows[0]?.count).toBe(2);
+
+    // A future event that does carry a confirmed MoYu owner is associated only
+    // with that owner's conversation/task; the other member stays untouched.
+    fakeBridge.events = [
+      {
+        seq: 2,
+        id: 'ticket-imported:shared-confirmed',
+        type: 'ticket.imported',
+        at: '2026-12-03T00:01:00.000Z',
+        data: {
+          ticketId: 'shared-confirmed-ticket',
+          ownerId: ownerA!.id,
+          source: 'github',
+          externalId: 'github:42',
+          number: 42,
+          isPr: false,
+          url: `https://github.com/${fullName}/issues/42`,
+          title: 'Shared import with owner',
+          state: 'running',
+          triggerId: 'github-comment:shared-confirmed',
+          text: 'Shared entry with owner',
+          base: { branch: 'main', commit: 'c'.repeat(40) },
+          at: '2026-12-03T00:01:00.000Z',
+        },
+      },
+    ];
+    expect(
+      await syncOnce(
+        testDatabase.pool,
+        {
+          id: repositoryId,
+          fullName,
+          defaultBranch: 'main',
+          bridgeUrl: fakeBridge.url,
+          bridgeCredentialRef: null,
+        },
+        client,
+        createConsoleLogger('test'),
+      ),
+    ).toBe(true);
+    const afterConfirmed = await testDatabase.pool.query(
+      `select conversation_id as "conversationId", upstream_ticket_id as "ticketId"
+         from task_links where repository_id = $1 order by created_at`,
+      [repositoryId],
+    );
+    expect(afterConfirmed.rows).toEqual(
+      created.map((item) => ({
+        conversationId: item.conversationId,
+        ticketId: item.ticketId,
+      })),
+    );
+    const duplicate = await testDatabase.pool.query(
+      `select task_id as "taskId", ticket_id as "ticketId" from duplicate_tickets
+        where repository_id = $1 order by created_at`,
+      [repositoryId],
+    );
+    expect(duplicate.rows).toEqual([
+      { taskId: expect.any(String), ticketId: 'shared-confirmed-ticket' },
+    ]);
+    const duplicateTask = await testDatabase.pool.query(
+      `select conversation_id as "conversationId" from task_links where id = $1`,
+      [duplicate.rows[0]!.taskId],
+    );
+    expect(duplicateTask.rows[0]?.conversationId).toBe(created[0]!.conversationId);
+  }, 30_000);
+
   it('returns the duplicate ticket id and persists a pause even when the first pause fails', async () => {
     const fixture = await seed({ state: 'running', source: 'github', externalKey: 'github:42' });
     const event: BridgeEvent = {

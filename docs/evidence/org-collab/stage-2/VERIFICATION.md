@@ -9,7 +9,7 @@ Playwright 1.56.1 Chromium + CDP 虚拟认证器。基线：
 | --- | --- |
 | `pnpm check` | 通过：ESLint（仅 1 条既有 warning）、Prettier、全仓 typecheck、包内单元测试与脚本测试（Web 35、API 28、dispatcher 7、contracts 26、runtime-client 13、supervisor 153、脚本 66） |
 | `pnpm build` | 通过：Web、API、dispatcher、supervisor 全部构建 |
-| `pnpm test:integration` | 通过：db 68、API 177、dispatcher 125（1 skip）、supervisor 4，全部在真实 PostgreSQL |
+| `pnpm test:integration` | 通过：db 68、API 178、dispatcher 126（1 skip）、supervisor 4，全部在真实 PostgreSQL |
 | `node scripts/e2e-stage2.mjs` | 通过：见 `docs/evidence/org-collab/stage-2/`，19 张桌面/手机、浅色/深色 Before/After 截图与 `e2e-result.json` |
 | `pnpm test:e2e`（阶段 1 回归，隔离数据库与本地回环） | 通过：首次绑定、五账号登录、Passkey 开启与登录、管理员解锁、会话撤销关闭 SSE、撤销后附件 401、登出与定向恢复等检查全部为 true |
 
@@ -46,6 +46,20 @@ Playwright 1.56.1 Chromium + CDP 虚拟认证器。基线：
 - 0026 在存在绑定/发布行时拒绝回退；按停写、备份、导出、授权清退后成功，逆序 0027 后
   重新迁移恢复。
 
+第二轮复审回归（dispatcher 与边界）：
+
+- 共享仓库 `ticket.imported` 无已确认 owner 时跳过；两名成员各自的同 Issue 导入会话、
+  任务与 ticket 均不被改动。带 `ownerId` 且为组织成员的事件只关联该 owner 的任务，
+  重复 ticket 只给该 owner 排队暂停；个人仓库导入语义不变。
+- 移除旧共享目标后可绑定新目标；恢复旧仓库因会出现第二个共享目标被 409 拒绝，活动目标
+  仍只有新仓库。
+- 通知投递在去重锁等待和 Service Worker 异步显示两个边界上，退出/换号后均返回
+  `stale-owner`，迟到的通知被关闭；重新登录后可正常投递。
+- 从设置/任务地址显式换号后回到 `/`「我的任务」，旧账号查询串不保留；匿名打开合法深链接
+  首次登录仍恢复目标。
+- 回退测试按手册实际顺序：先检查 0027 重复导入前置条件（拒绝时绑定/发布数据仍在），
+  再授权清退 0026 数据，然后 0027 → 0026；阶段 1 停点保留 0025。
+
 `packages/db` 测试同步更新：迁移表清单包含三个新表；0025 回退测试先逆序回退 0026 再回退 0025，
 并验证重新迁移恢复。
 
@@ -60,7 +74,7 @@ Playwright 1.56.1 Chromium + CDP 虚拟认证器。基线：
 - 普通成员发起私人讨论成功；另一个普通成员读详情 404、历史搜索为空。
 - 发布投影写入后，普通成员与深色主题页面都能看到该 Issue/PR 行，页面文本不含私人讨论内容。
 - 团队动态行有站内深链接：未登录打开地址、登录后恢复并高亮目标行、刷新保留位置。
-- 同一浏览器从已解锁管理员点「换号」登录普通成员：Chat 页签与管理员聊天内容均不残留。
+- 同一浏览器从已解锁管理员点「换号」登录普通成员：Chat 页签与管理员聊天内容均不残留，地址回到 `/`，旧设置/任务查询串被清除。
 - 手机 390×844 浅色/深色：我的任务页、打开导航抽屉后的当前账号与「换号」；深色 Before/After 为同一管理员账号与场景。
 - Before 使用阶段 1 基线的真实构建和独立数据库；桌面浅色/深色与手机浅色均抓取同一账号、
   同一视口、同一主题的界面。

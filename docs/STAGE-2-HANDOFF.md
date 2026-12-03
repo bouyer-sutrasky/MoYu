@@ -78,35 +78,45 @@ pnpm auth:migrate
 `owner_id`（按会话/任务回填）并把导入会话唯一键改为 `(repository_id, owner_id, source,
 external_key)`。两者都不重写业务历史；`auth:migrate` 负责组织与成员 seed。
 
-回退必须按 0027 → 0026 → 0025 逆序。0027/0026 都保留数据保护：0027 在发现同一仓库同一导入键
-属于多个 owner 时拒绝，0026 在仍有共享绑定或已发布动态时拒绝。可执行步骤：
+回退与恢复的**实际顺序**是：先检查 0027 前置条件，再导出/清退 0026 数据，最后逆序执行
+0027 → 0026。回到阶段 1 应停在 0026 回退之后；阶段 1 仍依赖 0025，不要为了回阶段 1 再反向
+0025。0027/0026 都保留数据保护，必须在删除任何数据前先确认约束。
 
 1. **停写与备份**：停止 API、dispatcher、supervisor（或进入维护页），
-   `pg_dump -Fc "$DATABASE_URL" > moyu-before-rollback.dump`，记录 `sha256sum` 并用
+   `pg_dump -Fc "$DATABASE_URL" > moyu-before-rollback.dump`，记录 `sha256sum`，用
    `pg_restore --list` 校验可读。
-2. **导出与授权清退**：导出 `organizations`、`organization_members`、
+2. **0027 前置检查（在清退前）**：查询同仓同 `source/external_key` 是否被多个 owner 持有：
+
+   ```sql
+   select repository_id, source, external_key, count(*)
+     from conversations where external_key is not null
+    group by repository_id, source, external_key having count(*) > 1;
+   ```
+
+   有重复时先导出并解决归属，否则 0027 会拒绝；此时不删除发布行、不解绑仓库，数据保持原样。
+3. **导出与授权清退 0026 数据**：导出 `organizations`、`organization_members`、
    `organization_publications` 和带 `organization_id` 的 `repositories`；由所有者确认后，
    删除 `organization_publications`，并执行
    `update repositories set organization_id = null where organization_id is not null;`。
-   交接脚本在步骤完成后才允许 0026 回退。
-3. **逆序回退**：
+4. **逆序回退到阶段 1 停点**：
 
-```bash
-psql "$DATABASE_URL" -v ON_ERROR_STOP=1 \
-  -v hash="$(sha256sum packages/db/migrations/0027_broken_naoko.sql | cut -d' ' -f1)" \
-  -f packages/db/migrations/rollback/0027_broken_naoko.down.sql
-psql "$DATABASE_URL" -v ON_ERROR_STOP=1 \
-  -v hash="$(sha256sum packages/db/migrations/0026_brief_ink.sql | cut -d' ' -f1)" \
-  -f packages/db/migrations/rollback/0026_brief_ink.down.sql
-# 需要回到阶段 1 时再按 0025 原有步骤回退
-```
-
-4. **恢复**：优先把备份 `pg_restore` 到新数据库，运行 `db:migrate`、`auth:migrate` 后切换；
+   ```bash
+   psql "$DATABASE_URL" -v ON_ERROR_STOP=1 \
+     -v hash="$(sha256sum packages/db/migrations/0027_broken_naoko.sql | cut -d' ' -f1)" \
+     -f packages/db/migrations/rollback/0027_broken_naoko.down.sql
+   psql "$DATABASE_URL" -v ON_ERROR_STOP=1 \
+     -v hash="$(sha256sum packages/db/migrations/0026_brief_ink.sql | cut -d' ' -f1)" \
+     -f packages/db/migrations/rollback/0026_brief_ink.down.sql
+   # 阶段 1 停点：保留 0025 的账号/登录结构，不要再执行 0025 回退；
+   # 只有完整退回阶段 0 时才按 0025 原有步骤继续。
+   ```
+5. **恢复**：优先把备份 `pg_restore` 到新数据库，运行 `db:migrate`、`auth:migrate` 后切换；
    或在同一库重新 `db:migrate` 重建 0026/0027。0027 回退会丢失事件 owner，回退前必须导出事件
    并确认旧版本不会再向共享仓库广播历史私人事件。
 
-`packages/db/test/integration/rollback-0026.integration.test.ts` 覆盖“有绑定/发布行时拒绝 →
-按上述清退后成功 → 逆序 0027 后重新迁移恢复”。
+`packages/db/test/integration/rollback-0026.integration.test.ts` 覆盖与手册一致的顺序：
+有重复导入键时 0027 先拒绝且绑定/发布数据仍在 → 解决后 0026 仍拒绝 → 授权清退 →
+0027 → 0026 成功 → 重新迁移恢复，并确认 0025 的 `owners.login_name` 仍存在。
 
 ## 阶段 3 复用接口与查询范围
 
@@ -115,7 +125,7 @@ psql "$DATABASE_URL" -v ON_ERROR_STOP=1 \
 | 目标仓库 | `organizations.repository`（id/fullName/githubRepositoryId/defaultBranch/status）即发布目标；写入时仍只按服务端解析的仓库与绑定关系 |
 | 发起账号 | 发布事务记录当前 `ownerId`；PR 正文署名只作展示，不能反推权限 |
 | 私人任务 | `GET /api/v1/conversations`（可按 `repositoryId`/`pending`）、会话详情/消息均按 `conversations.owner_id` 过滤；成员可继续在 Work 讨论 |
-| 导入会话 | 同一公开 Issue 的导入唯一键已按 `(repository, owner)` 分开；阶段 3 的机器人导入必须按远端对象 ID 关联已知任务，不能跨 owner 合并私人会话 |
+| 导入会话 | 同一公开 Issue 的导入唯一键已按 `(repository, owner)` 分开。dispatcher 对共享仓库的 `ticket.imported` 只接受事件中已确认的 MoYu owner（且必须是组织成员）；当前事件没有 owner 时**跳过**，不会按仓库+外部键认领任何人的私人会话。阶段 3 应通过已发布对象映射补上归属后重新导入，并继续保留个人仓库的既有单 owner 语义 |
 | 已发布动态 | 阶段 3 在 Issue/PR 成功发布后写 `organization_publications`（Issue 数字编号、URL、标题、发起账号；PR 编号/URL/head SHA/状态/检查）。`GET /api/v1/organizations/:id/activity` 负责排序、分页和空状态，不读取私人任务 |
 | 团队动态 | 按 Issue 聚合一行；`pr_state=open` 展示为待审查并优先；关闭/合并分别展示；阶段 4 可在同一契约上扩展 diff/审批字段 |
 | 桌面/手机 | `MyTasksPage`、`TeamActivityPage`、`Sidebar` 已提供入口、空状态、未绑定状态与账号切换 |
@@ -129,12 +139,12 @@ psql "$DATABASE_URL" -v ON_ERROR_STOP=1 \
 | --- | --- |
 | `pnpm check` | 通过（lint、Prettier、全仓 typecheck、单元与脚本测试） |
 | `pnpm build` | 通过（Web、API、dispatcher、supervisor） |
-| `pnpm test:integration` | 通过：db 68、API 177、dispatcher 125（1 skip）、supervisor 4 |
+| `pnpm test:integration` | 通过：db 68、API 178、dispatcher 126（1 skip）、supervisor 4 |
 | `node scripts/e2e-stage2.mjs` | 通过：19 张 Before/After 桌面/手机、浅色/深色截图；五账号、深链接与同浏览器换号检查全部通过 |
 | `pnpm test:e2e`（阶段 1 回归） | 通过：首次绑定、五账号登录、Passkey、管理员解锁、会话撤销关闭 SSE、附件失效与定向恢复 |
 
 细节见 `docs/evidence/org-collab/stage-2/README.md` 与 `VERIFICATION.md`，运行制品位于
-`docs/evidence/org-collab/stage-2/run-20261203T125258/`。Before 使用阶段 1 基线真实构建，
+`docs/evidence/org-collab/stage-2/run-20261203T145751/`。Before 使用阶段 1 基线真实构建，
 After 使用本阶段构建；两者都连接隔离数据库。
 
 ## 未验证项

@@ -22,7 +22,11 @@ import {
   saveNotificationSettings,
   type NotificationSettings,
 } from '../lib/activity';
-import { deliverWebNotification, stopOwnerNotifications } from '../lib/notifications';
+import {
+  activateOwnerNotifications,
+  deliverWebNotification,
+  stopOwnerNotifications,
+} from '../lib/notifications';
 import { clearOwnerDrafts, moveDraftToAlias } from '../lib/drafts';
 import { clearOwnerDraftFiles } from '../lib/attachmentDrafts';
 import { describeApiError } from '../lib/errors';
@@ -274,6 +278,12 @@ export function WorkspaceShell({
   messagesNextCursorRef.current = messagesNextCursor;
   messagesNewerCursorRef.current = messagesNewerCursor;
   conversationsNextCursorRef.current = conversationsNextCursor;
+
+  // A new sign-in reactivates this owner's deliveries; logout had marked the
+  // previous owner stopped so late async work could not notify for them.
+  useEffect(() => {
+    activateOwnerNotifications(me.owner.id);
+  }, [me.owner.id]);
 
   const isAdmin = me.owner.role === 'admin';
   // Chat and the chat avatar settings are both administrator + Passkey surfaces.

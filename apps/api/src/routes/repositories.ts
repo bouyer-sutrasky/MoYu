@@ -1,4 +1,4 @@
-import { eq } from 'drizzle-orm';
+import { and, eq, ne } from 'drizzle-orm';
 import type { FastifyInstance } from 'fastify';
 
 import {
@@ -169,6 +169,26 @@ export function registerRepositoryRoutes(
                 ? 'The repository is still being removed; retry after it finishes'
                 : 'The repository is no longer in a removable state',
             );
+          }
+          // Restoring a removed shared repository must not resurrect a second
+          // organisation target after another repository was bound meanwhile.
+          if (current.organizationId) {
+            const [otherTarget] = await transaction
+              .select({ id: repositories.id, fullName: repositories.fullName })
+              .from(repositories)
+              .where(
+                and(
+                  eq(repositories.organizationId, current.organizationId),
+                  ne(repositories.id, current.id),
+                  ne(repositories.deletionState, 'removed'),
+                ),
+              )
+              .limit(1);
+            if (otherTarget) {
+              throw ApiProblem.conflict(
+                `该组织当前已绑定共享仓库 ${otherTarget.fullName}；恢复 ${current.fullName} 会出现第二个共享目标，请先解绑或改为个人仓库`,
+              );
+            }
           }
           if (repositoryHistoryExpired(current)) {
             await deleteRepositoryHistory(transaction, current.id);

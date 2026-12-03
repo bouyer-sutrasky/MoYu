@@ -417,12 +417,22 @@ async function main() {
     checks.adminChat = true;
     await screenshot(adminPage, 'after-admin-chat-desktop-light.png');
 
-    // Same browser, 换号: the administrator leaves, a member signs in, and no
-    // administrator Chat content or tab survives the switch.
+    // Same browser, 换号 from a settings address: the administrator leaves, a
+    // member signs in, and the old account's target query is cleared.
+    await adminPage.getByRole('button', { name: '设置', exact: true }).click();
+    await adminPage.getByRole('heading', { name: '设置', exact: true }).waitFor();
+    assert(
+      adminPage.url().includes('settings='),
+      'settings entry did not put an addressable target in the URL',
+    );
     await adminPage.getByRole('button', { name: '换号' }).click();
     await adminPage.locator('#login-name').waitFor({ state: 'visible', timeout: 20_000 });
     await login(adminPage, afterBase, 'Xero-Blip');
     await adminPage.getByRole('heading', { name: '我的任务' }).waitFor();
+    assert(
+      new URL(adminPage.url()).search === '',
+      `account switch kept the previous account's address: ${adminPage.url()}`,
+    );
     assert(
       (await adminPage.getByRole('tab').count()) === 1,
       'Chat tab survived an account switch to a member',

@@ -57,6 +57,7 @@ const DEBUG_CAP = 100;
  * remain clickable after the next account signs in.
  */
 const ownerGeneration = new Map<string, number>();
+const stoppedOwners = new Set<string>();
 const liveNotifications = new Map<string, Set<Notification>>();
 
 function currentGeneration(ownerId: string): number {
@@ -89,7 +90,13 @@ function notificationTag(ownerId: string, eventId: string): string {
  * delivery that is already awaiting the notification API. Called on logout and
  * on an account/session change before the next account can render.
  */
+/** Marks the current owner active again after a new sign-in. */
+export function activateOwnerNotifications(ownerId: string): void {
+  stoppedOwners.delete(ownerId);
+}
+
 export function stopOwnerNotifications(ownerId: string): void {
+  stoppedOwners.add(ownerId);
   const next = currentGeneration(ownerId) + 1;
   ownerGeneration.set(ownerId, next);
 
@@ -326,6 +333,14 @@ export async function deliverWebNotification(input: {
   repositories: Array<{ id: string; fullName: string }>;
   onOpen: (target: NotificationTarget) => void;
 }): Promise<DeliveryResult> {
+  // Fix the account generation before the first await. Waiting for the dedupe
+  // lock must not let a logout in between turn this delivery into a new-account
+  // notification.
+  const generation = currentGeneration(input.ownerId);
+  if (stoppedOwners.has(input.ownerId)) {
+    return { delivered: false, reason: 'stale-owner' };
+  }
+
   const category = categoryForEvent(input.event);
   const record = (
     result: DeliveryResult['reason'],
@@ -350,10 +365,14 @@ export async function deliverWebNotification(input: {
   }
   if (!permitted(input.settings)) return record('no-permission');
   if (!(await claimEvent(input.ownerId, input.event.id))) return record('duplicate');
+  if (!isCurrentGeneration(input.ownerId, generation) || stoppedOwners.has(input.ownerId)) {
+    return record('stale-owner');
+  }
 
   const title = titleFor(input.event, category, input.repositories);
-  const generation = currentGeneration(input.ownerId);
-  if (!isCurrentGeneration(input.ownerId, generation)) return record('stale-owner');
+  if (!isCurrentGeneration(input.ownerId, generation) || stoppedOwners.has(input.ownerId)) {
+    return record('stale-owner');
+  }
   const body = summaryForEvent(input.event) || '任务状态已更新';
   const tag = notificationTag(input.ownerId, input.event.id);
   const data = {
@@ -397,6 +416,19 @@ export async function deliverWebNotification(input: {
     try {
       if (!isCurrentGeneration(input.ownerId, generation)) return record('stale-owner');
       await registration.showNotification(title, { body, tag, data });
+      // The worker may show the notification after a logout completed. Close
+      // the late notification instead of leaving it clickable for the next
+      // account on this device.
+      if (!isCurrentGeneration(input.ownerId, generation) || stoppedOwners.has(input.ownerId)) {
+        try {
+          const shown = await registration.getNotifications({ tag });
+          for (const notification of shown) notification.close();
+        } catch {
+          // getNotifications is optional; the generation guard still stops the
+          // click from routing to the old account.
+        }
+        return record('stale-owner');
+      }
       pushBounded(debug().delivered, {
         id: input.event.id,
         title,
