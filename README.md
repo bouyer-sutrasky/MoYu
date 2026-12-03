@@ -88,6 +88,7 @@ API 使用 Fastify/pino 输出 JSON 日志，包含 `service`、`env`、`request
 | `AUTH_BOOTSTRAP_TTL_MINUTES` | API / CLI | 一次性绑定码有效期，默认 10 分钟。 |
 | `AUTH_CHALLENGE_TTL_SECONDS` | API | WebAuthn challenge 有效期，默认 300 秒。 |
 | `AUTH_COOKIE_SECURE` | API | 可选覆盖；默认按 origin 是否为 https 推断。 |
+| `AUTH_ACCOUNTS_ENABLED` | API | 阶段 1 安全开关，默认 `false`：只允许 `sutrasky` 建立会话。阶段 2 的按账号访问控制就绪后再显式开启五账号登录。 |
 | `ARTIFACT_STORAGE_DIR` | API | 受保护附件下载根目录；部署时放在仓库外。 |
 | `WEB_DIST_DIR` | API | 由 API 提供的 Web 构建目录，默认 `apps/web/dist`。 |
 | `VITE_API_BASE_URL` | Web 构建 | 留空时使用同源路径与开发/预览代理 |
@@ -98,11 +99,16 @@ API 使用 Fastify/pino 输出 JSON 日志，包含 `service`、`env`、`request
 | --- | --- | --- |
 | `pnpm check` | 否 | lint + 格式检查 + 类型检查 + 单元测试；不需要真实 PostgreSQL。 |
 | `pnpm test:integration` | **是** | 在真实 PostgreSQL 上创建空库、跑迁移，验证数据库迁移、API、dispatcher 和 supervisor 的集成行为。缺少 `TEST_DATABASE_ADMIN_URL` 时明确失败。 |
-| `pnpm test:e2e` | **是**（通过 HTTPS 域名） | 用 Playwright + CDP 虚拟认证器在真实浏览器中验证首次绑定、登录、刷新保持、challenge 重放拒绝、会话撤销关闭 SSE、撤销后附件 401，并生成截图。需要已构建产物、nginx 反代与隔离数据库。 |
-| `pnpm auth:bootstrap` | **是** | 服务器侧生成一次性绑定码；无 owner 时用于首次绑定，有 owner 且无可用凭据时用于恢复。明文码只打印到终端。 |
+| `pnpm test:e2e` | **是**（通过 HTTPS 或 localhost 安全上下文） | 用 Playwright + CDP 虚拟认证器在真实浏览器中验证首次绑定、五账号名字登录、开启验证后的 Passkey 登录、challenge 重放拒绝、会话撤销关闭 SSE、撤销后附件 401，并生成截图。需要已构建产物与隔离数据库。 |
+| `pnpm auth:migrate` | **是** | 可重复执行的账号种子与旧库迁移：创建五个固定账号；唯一旧 owner 原位映射为 `sutrasky`；多候选时停止并列出待确认项。停用状态在重跑后保留。 |
+| `pnpm auth:bootstrap` | **是** | 服务器侧为指定账号生成一次性绑定码（默认 `sutrasky`，`-- --account Xero-Blip` 为成员启用或恢复）。明文码只打印到终端。 |
 | `pnpm build` | 否 | 构建各工作区的产物。 |
 | `pnpm db:generate` | 否 | 按 `packages/db/src/schema` 生成新迁移。 |
 | `pnpm db:migrate` | 是 | 将已提交迁移应用到 `DATABASE_URL`。 |
+
+首次部署顺序：`pnpm db:migrate` → `pnpm auth:migrate` → `pnpm auth:bootstrap`（默认管理员，
+`-- --account Xero-Blip` 为成员启用/恢复），然后打开 `/setup` 输入一次性绑定码。
+五账号入口由 `AUTH_ACCOUNTS_ENABLED` 控制，阶段 2 验收通过前保持关闭。
 
 集成测试示例，使用一个隔离的 PostgreSQL 管理连接：
 

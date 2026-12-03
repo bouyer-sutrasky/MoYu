@@ -106,19 +106,12 @@ function AppInner() {
   }
 
   const { authState } = session;
-  const needsSetup = authState.setupOpen || authState.recoveryOpen || path === '/setup';
 
-  if (needsSetup) {
-    return (
-      <SetupPage
-        authState={authState}
-        onRegistered={refresh}
-        onGoLogin={() => {
-          navigate('/', true);
-          void refresh();
-        }}
-      />
-    );
+  // The setup page is reached explicitly with a server binding code. A seeded
+  // deployment must not force every account there just because the administrator
+  // has not registered a passkey yet.
+  if (path === '/setup') {
+    return <SetupPage authState={authState} onRegistered={refresh} />;
   }
 
   return <LoginPage authState={authState} onAuthenticated={refresh} />;

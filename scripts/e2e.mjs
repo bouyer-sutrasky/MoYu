@@ -10,12 +10,18 @@ import { chromium } from 'playwright';
 
 const { Client } = pg;
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const evidenceDir = path.join(repoRoot, 'docs/evidence/m2');
+const evidenceDir = process.env.E2E_EVIDENCE_DIR
+  ? path.resolve(process.env.E2E_EVIDENCE_DIR)
+  : path.join(repoRoot, 'docs/evidence/m2');
 const adminUrl = process.env.TEST_DATABASE_ADMIN_URL;
 const baseUrl = (process.env.E2E_BASE_URL ?? 'https://moyu.sutrasky.com').replace(/\/$/, '');
 const origin = new URL(baseUrl).origin;
 const rpId = process.env.E2E_RP_ID ?? new URL(baseUrl).hostname;
 const apiPort = Number(process.env.E2E_API_PORT ?? 4300);
+const secureCookie =
+  process.env.E2E_COOKIE_SECURE === undefined
+    ? origin.startsWith('https:')
+    : process.env.E2E_COOKIE_SECURE === 'true';
 
 function assert(condition, message) {
   if (!condition) {
@@ -128,25 +134,25 @@ async function openSettings(page, section) {
 }
 
 async function setTheme(page, label) {
+  const returnUrl = page.url();
   const settings = await openSettings(page);
   await settings.getByRole('group', { name: '主题' }).getByRole('button', { name: label }).click();
-  const sidebar = page.getByLabel('工作台导航');
-  if (!(await sidebar.isVisible())) {
-    await page.getByRole('button', { name: '打开导航' }).click();
-  }
-  await sidebar.getByRole('tab', { name: 'Work', exact: true }).click();
+  // Returning through the URL restores the work route without depending on the
+  // sidebar animation that Playwright can observe as an unstable element.
+  await page.goto(returnUrl, { waitUntil: 'domcontentloaded' });
   await settings.getByRole('heading', { name: '设置', exact: true }).waitFor({ state: 'hidden' });
 }
 
-async function signInWithPasskey(page, capture) {
+async function signInWithPasskey(page, capture, loginName = 'sutrasky') {
   await page.goto(baseUrl, { waitUntil: 'domcontentloaded' });
-  const loginButton = page.getByRole('button', { name: /使用 Passkey 登录/ });
-  await loginButton.waitFor({ state: 'visible', timeout: 20_000 });
+  const nameInput = page.locator('#login-name');
+  await nameInput.waitFor({ state: 'visible', timeout: 20_000 });
+  await nameInput.fill(loginName);
 
   const onRequest = (request) => {
     if (
       request.method() === 'POST' &&
-      new URL(request.url()).pathname === '/api/v1/auth/login/verify'
+      new URL(request.url()).pathname === '/api/v1/auth/accounts/login/verify'
     ) {
       try {
         capture.value = request.postDataJSON();
@@ -157,11 +163,16 @@ async function signInWithPasskey(page, capture) {
   };
   page.on('request', onRequest);
   try {
-    await loginButton.click();
+    await page.getByRole('button', { name: '进入工作台' }).click();
     await page.getByLabel('工作台导航').waitFor({ state: 'visible', timeout: 20_000 });
   } finally {
     page.off('request', onRequest);
   }
+}
+
+async function leaveSettings(page) {
+  await page.goto(baseUrl, { waitUntil: 'domcontentloaded' });
+  await page.getByLabel('工作台导航').waitFor({ state: 'visible', timeout: 20_000 });
 }
 
 async function takeScreenshot(page, fileName) {
@@ -186,6 +197,9 @@ async function main() {
     run('pnpm', ['--filter', '@moyu/db', 'db:migrate'], {
       DATABASE_URL: database.url,
     });
+    run('pnpm', ['--filter', '@moyu/api', 'auth:migrate'], {
+      DATABASE_URL: database.url,
+    });
 
     const bootstrapOutput = run('pnpm', ['--filter', '@moyu/api', 'auth:bootstrap'], {
       DATABASE_URL: database.url,
@@ -208,6 +222,8 @@ async function main() {
         WEBAUTHN_RP_ID: rpId,
         AUTH_CHALLENGE_TTL_SECONDS: '300',
         AUTH_BOOTSTRAP_TTL_MINUTES: '10',
+        AUTH_ACCOUNTS_ENABLED: 'true',
+        AUTH_COOKIE_SECURE: String(secureCookie),
         ARTIFACT_STORAGE_DIR: artifactDir,
         WEB_DIST_DIR: path.join(repoRoot, 'apps/web/dist'),
       },
@@ -226,9 +242,12 @@ async function main() {
       locale: 'zh-CN',
     });
     const pageA = await contextA.newPage();
+    pageA.on('pageerror', (error) => {
+      process.stderr.write(`pageerror(A): ${error?.stack ?? error}\n`);
+    });
     const authenticatorA = await attachVirtualAuthenticator(contextA, pageA);
 
-    await pageA.goto(baseUrl, { waitUntil: 'domcontentloaded' });
+    await pageA.goto(`${baseUrl}/setup`, { waitUntil: 'domcontentloaded' });
     await pageA.getByRole('heading', { name: '完成首次登记' }).waitFor({ timeout: 20_000 });
     checks.initialSetupPage = true;
 
@@ -237,7 +256,12 @@ async function main() {
     await pageA.getByRole('button', { name: '创建 Passkey' }).waitFor({ timeout: 20_000 });
     await pageA.locator('#passkey-label').fill('E2E virtual authenticator');
     await pageA.getByRole('button', { name: '创建 Passkey' }).click();
-    await pageA.getByLabel('工作台导航').waitFor({ state: 'visible', timeout: 25_000 });
+    try {
+      await pageA.getByLabel('工作台导航').waitFor({ state: 'visible', timeout: 25_000 });
+    } catch (error) {
+      process.stderr.write(`SETUP BODY: ${await pageA.locator('body').innerText()}\n`);
+      throw error;
+    }
     checks.firstBinding = true;
 
     const stateAfterBinding = await fetchJson(pageA, '/api/v1/auth/state');
@@ -249,7 +273,10 @@ async function main() {
     const sessionCookie = cookies.find((cookie) => cookie.name.includes('session'));
     assert(sessionCookie, 'No session cookie was set after registration.');
     assert(sessionCookie.httpOnly, 'Session cookie is not HttpOnly.');
-    assert(sessionCookie.secure, 'Session cookie is not Secure on the https origin.');
+    assert(
+      sessionCookie.secure === secureCookie,
+      `Session cookie Secure flag is ${sessionCookie.secure}, expected ${secureCookie}.`,
+    );
     assert(sessionCookie.sameSite === 'Lax', 'Session cookie SameSite is not Lax.');
     checks.sessionCookieAttributes = true;
 
@@ -264,7 +291,7 @@ async function main() {
     });
     const anonymousPage = await anonymousContext.newPage();
     await anonymousPage.goto(`${baseUrl}/setup`, { waitUntil: 'domcontentloaded' });
-    await anonymousPage.getByRole('heading', { name: '初始化已完成' }).waitFor({ timeout: 20_000 });
+    await anonymousPage.getByText('公开初始化入口已关闭').waitFor({ timeout: 20_000 });
     checks.setupEntryClosed = true;
     await anonymousContext.close();
 
@@ -274,7 +301,7 @@ async function main() {
     let repositoryId = '';
     let conversationId = '';
     try {
-      const ownerResult = await db.query('select id from owners order by created_at limit 1');
+      const ownerResult = await db.query("select id from owners where login_name = 'sutrasky'");
       assert(ownerResult.rows[0], 'No owner row exists after registration.');
       const repositoryResult = await db.query(
         `insert into repositories (owner_id, full_name, default_branch, status)
@@ -364,13 +391,24 @@ async function main() {
       });
     }
 
+    // Passkey login is the second step of name login once the account enables
+    // login verification. Enable it from the admin's passkey-authenticated
+    // session before opening the second browser.
+    const verificationSettings = await openSettings(pageA, '账号管理');
+    await verificationSettings.getByRole('button', { name: '开启登录验证' }).click();
+    await verificationSettings
+      .getByText('已开启登录验证；此前仅凭名字建立的会话已撤销。')
+      .waitFor({ state: 'visible', timeout: 15_000 });
+    checks.enableLoginVerification = true;
+    await leaveSettings(pageA);
+
     const capturedVerify = { value: null };
     await signInWithPasskey(pageB, capturedVerify);
     assert(capturedVerify.value, 'The login verify request body was not captured.');
     checks.passkeyLogin = true;
 
     const replay = await pageB.evaluate(async (body) => {
-      const response = await fetch('/api/v1/auth/login/verify', {
+      const response = await fetch('/api/v1/auth/accounts/login/verify', {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify(body),
@@ -430,8 +468,7 @@ async function main() {
     );
     checks.lastPasskeyProtected = true;
 
-    await settingsB.getByRole('button', { name: '关闭', exact: true }).last().click();
-    await settingsB.waitFor({ state: 'detached' });
+    await leaveSettings(pageB);
 
     await pageA.evaluate(() => {
       window.__moyuSse = { open: false, revoked: false, error: false };
@@ -470,8 +507,7 @@ async function main() {
       .getByText('浏览器会话已撤销；对应的 SSE 连接会立即关闭。')
       .waitFor({ state: 'visible', timeout: 15_000 });
     checks.revokeSession = true;
-    await settingsRevoke.getByRole('button', { name: '关闭', exact: true }).last().click();
-    await settingsRevoke.waitFor({ state: 'detached' });
+    await leaveSettings(pageB);
 
     await pageA.waitForFunction(
       () => window.__moyuSse?.revoked === true || window.__moyuSse?.error === true,
@@ -496,7 +532,7 @@ async function main() {
     );
 
     await pageA.reload({ waitUntil: 'domcontentloaded' });
-    await pageA.getByRole('button', { name: /使用 Passkey 登录/ }).waitFor({ timeout: 20_000 });
+    await pageA.locator('#login-name').waitFor({ timeout: 20_000 });
     checks.revokedSessionFallsBackToLogin = true;
     assert(sessionAId, 'First session id missing.');
 
@@ -505,7 +541,7 @@ async function main() {
 
     const settingsLogout = await openSettings(pageB, '账号管理');
     await settingsLogout.getByRole('button', { name: '退出登录' }).click();
-    await pageB.getByRole('button', { name: /使用 Passkey 登录/ }).waitFor({ timeout: 20_000 });
+    await pageB.locator('#login-name').waitFor({ timeout: 20_000 });
     checks.logout = true;
 
     const meAfterLogout = await fetchJson(pageB, '/api/v1/auth/me');
@@ -516,7 +552,7 @@ async function main() {
     try {
       await lossDb.query(
         `update passkey_credentials set revoked_at = now()
-         where owner_id = (select id from owners order by created_at limit 1)
+         where owner_id = (select id from owners where login_name = 'sutrasky')
            and revoked_at is null`,
       );
     } finally {
@@ -548,7 +584,7 @@ async function main() {
     });
     const pageC = await contextC.newPage();
     await attachVirtualAuthenticator(contextC, pageC);
-    await pageC.goto(baseUrl, { waitUntil: 'domcontentloaded' });
+    await pageC.goto(`${baseUrl}/setup`, { waitUntil: 'domcontentloaded' });
     await pageC.getByRole('heading', { name: '使用恢复码重新绑定' }).waitFor({ timeout: 20_000 });
     await pageC.locator('#bootstrap-code').fill(recoveryMatch[0]);
     await pageC.getByRole('button', { name: '验证绑定码' }).click();

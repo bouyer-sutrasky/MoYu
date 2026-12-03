@@ -2,16 +2,29 @@ import { z } from 'zod';
 
 import { isoTimestampSchema, uuidSchema } from './common';
 
+export const accountRoleSchema = z.enum(['admin', 'member']);
+export const accountStatusSchema = z.enum(['active', 'disabled']);
+export const accountAuthMethodSchema = z.enum(['name', 'passkey']);
+
+export type AccountRole = z.infer<typeof accountRoleSchema>;
+export type AccountStatus = z.infer<typeof accountStatusSchema>;
+export type AccountAuthMethod = z.infer<typeof accountAuthMethodSchema>;
+
 /**
  * Public bootstrap state. It deliberately contains no credential identifiers;
  * it only tells the client whether first registration is still open or whether
  * a server-generated recovery code is required.
+ *
+ * `accountsEnabled` is the stage-1 safety gate: multi-account login stays closed
+ * until the per-owner organisation surface exists. With it off only the
+ * administrator can start a session.
  */
 export const authStateDataSchema = z.object({
   initialized: z.boolean(),
   activeCredentialCount: z.number().int().nonnegative(),
   setupOpen: z.boolean(),
   recoveryOpen: z.boolean(),
+  accountsEnabled: z.boolean(),
   rpId: z.string().min(1),
   origin: z.string().url(),
 });
@@ -38,6 +51,7 @@ export type PasskeyCredentialSummary = z.infer<typeof passkeyCredentialSummarySc
 export const sessionSummarySchema = z.object({
   id: uuidSchema,
   userAgent: z.string().nullable(),
+  authMethod: accountAuthMethodSchema,
   createdAt: isoTimestampSchema,
   lastUsedAt: isoTimestampSchema,
   expiresAt: isoTimestampSchema,
@@ -46,13 +60,27 @@ export const sessionSummarySchema = z.object({
 
 export type SessionSummary = z.infer<typeof sessionSummarySchema>;
 
+export const accountSummarySchema = z.object({
+  id: uuidSchema,
+  loginName: z.string().nullable(),
+  displayName: z.string().min(1),
+  role: accountRoleSchema,
+  status: accountStatusSchema,
+});
+
+export type AccountSummary = z.infer<typeof accountSummarySchema>;
+
 export const authMeDataSchema = z.object({
-  owner: z.object({
-    id: uuidSchema,
-    displayName: z.string().min(1),
+  owner: accountSummarySchema.extend({
+    loginName: z.string().nullable(),
+    loginVerificationRequired: z.boolean(),
   }),
   session: sessionSummarySchema,
   credentials: z.array(passkeyCredentialSummarySchema),
+  /** Server-side administrator unlock state for the current session. */
+  adminUnlocked: z.boolean(),
+  /** True when this administrator session can still complete an unlock ceremony. */
+  adminUnlockable: z.boolean(),
 });
 
 export type AuthMeData = z.infer<typeof authMeDataSchema>;
@@ -74,7 +102,8 @@ export const bootstrapExchangeInputSchema = z.object({
 export type BootstrapExchangeInput = z.infer<typeof bootstrapExchangeInputSchema>;
 
 export const bootstrapExchangeDataSchema = z.object({
-  purpose: z.enum(['initial', 'recovery']),
+  purpose: z.enum(['initial', 'recovery', 'enrollment']),
+  account: accountSummarySchema.pick({ loginName: true, displayName: true, role: true }),
   expiresAt: isoTimestampSchema,
   registrationExpiresAt: isoTimestampSchema,
 });
@@ -108,7 +137,9 @@ export type RegistrationVerifyInput = z.infer<typeof registrationVerifyInputSche
 
 export const registrationVerifyDataSchema = z.object({
   credential: passkeyCredentialSummarySchema,
-  initialized: z.literal(true),
+  account: accountSummarySchema,
+  /** True when the bootstrap ceremony also created a signed-in session. */
+  signedIn: z.boolean(),
 });
 
 export type RegistrationVerifyData = z.infer<typeof registrationVerifyDataSchema>;
@@ -123,6 +154,63 @@ export const loginVerifyDataSchema = z.object({
 });
 
 export type LoginVerifyData = z.infer<typeof loginVerifyDataSchema>;
+
+/**
+ * Step one of name login. The server either creates a name-only session or, for
+ * an account that enabled login verification, returns that account's WebAuthn
+ * challenge. The response never lists accounts.
+ */
+export const accountLoginInputSchema = z.object({
+  loginName: z.string().trim().min(1).max(64),
+});
+
+export type AccountLoginInput = z.infer<typeof accountLoginInputSchema>;
+
+export const accountLoginDataSchema = z.discriminatedUnion('status', [
+  z.object({
+    status: z.literal('signed_in'),
+    me: authMeDataSchema,
+    expiresAt: isoTimestampSchema,
+  }),
+  z.object({
+    status: z.literal('passkey_required'),
+    ceremonyId: uuidSchema,
+    optionsJSON: z.record(z.string(), z.unknown()),
+    account: accountSummarySchema.pick({ loginName: true, displayName: true, role: true }),
+  }),
+]);
+
+export type AccountLoginData = z.infer<typeof accountLoginDataSchema>;
+
+export const adminUnlockDataSchema = z.object({
+  unlocked: z.boolean(),
+  unlockedAt: isoTimestampSchema.nullable(),
+});
+
+export type AdminUnlockData = z.infer<typeof adminUnlockDataSchema>;
+
+export const adminUnlockVerifyDataSchema = z.object({
+  unlocked: z.literal(true),
+  unlockedAt: isoTimestampSchema,
+  me: authMeDataSchema,
+});
+
+export type AdminUnlockVerifyData = z.infer<typeof adminUnlockVerifyDataSchema>;
+
+export const accountVerificationInputSchema = z.object({
+  required: z.boolean(),
+});
+
+export type AccountVerificationInput = z.infer<typeof accountVerificationInputSchema>;
+
+export const accountVerificationDataSchema = z.object({
+  loginVerificationRequired: z.boolean(),
+  sessionsRevoked: z.number().int().nonnegative(),
+  /** True when the toggle signed this browser out because it was name-only. */
+  signedOut: z.boolean(),
+});
+
+export type AccountVerificationData = z.infer<typeof accountVerificationDataSchema>;
 
 export const revokeSessionDataSchema = z.object({
   revoked: z.literal(true),

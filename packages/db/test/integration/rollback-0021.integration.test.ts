@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { afterEach, beforeAll, describe, expect, it } from 'vitest';
 
 import { migrateDatabase } from '../../src/migrate';
-import { createTestDatabase, type TestDatabase } from './helpers';
+import { createTestDatabaseUpTo, type TestDatabase } from './helpers';
 
 const ROOT = fileURLToPath(new URL('../../../../', import.meta.url));
 const FORWARD = path.join(ROOT, 'packages/db/migrations/0021_task_decision_routing.sql');
@@ -77,7 +77,7 @@ describe('0021 rollback script on real PostgreSQL', () => {
   it('drops only the decision and PR-order projections and can be re-applied', async () => {
     expect(hash).toBe('45072a4ec846a8417672a26379b823738cafce6bcbd854cad342f80dc375b768');
 
-    const database = await createTestDatabase();
+    const database = await createTestDatabaseUpTo(24);
     databases.push(database);
     const owner = await database.pool.query<{ id: string }>(
       `insert into owners (display_name) values ('0021 rollback') returning id`,

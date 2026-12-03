@@ -171,6 +171,7 @@ describe('passkey login racing credential revocation on real PostgreSQL', () => 
       WEBAUTHN_ORIGIN: 'https://moyu.sutrasky.com',
       WEBAUTHN_RP_ID: 'moyu.sutrasky.com',
       AUTH_COOKIE_SECURE: 'true',
+      AUTH_ACCOUNTS_ENABLED: 'true',
       WEB_DIST_DIR: '/nonexistent-web-build',
     });
     eventBus = createAppEventBus();
@@ -192,7 +193,7 @@ describe('passkey login racing credential revocation on real PostgreSQL', () => 
   async function seedOwner(label: string): Promise<Owner> {
     const [owner] = await testDatabase.db
       .insert(owners)
-      .values({ displayName: `Race ${label} ${randomUUID()}` })
+      .values({ displayName: `Race ${label} ${randomUUID()}`, role: 'admin' })
       .returning();
     if (!owner) {
       throw new Error('owner seed failed');
@@ -250,6 +251,7 @@ describe('passkey login racing credential revocation on real PostgreSQL', () => 
     const challenge = randomBytes(32).toString('base64url');
     const ceremony = await createChallenge(testDatabase.db, {
       kind: 'authentication',
+      purpose: 'login',
       ownerId: owner.id,
       options: { challenge },
       ttlMs: 60_000,

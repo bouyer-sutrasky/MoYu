@@ -1,0 +1,30 @@
+# 阶段 1 验证记录
+
+环境：Node.js `24.22.2`、pnpm `11.7.0`、隔离 PostgreSQL（本机 16.x，`TEST_DATABASE_ADMIN_URL`）。
+基线：`main@d30e86012f9d31dbee5eb59d0d7b1f2ade6acedd`。
+
+| 命令 | 结果 |
+| --- | --- |
+| `pnpm check` | 通过（lint、Prettier、typecheck、单元测试、构建） |
+| `pnpm build` | 通过（Web、API、dispatcher、supervisor） |
+| `pnpm test:integration` | 通过：db 64、API 152、dispatcher 125（1 skip）、supervisor 4 |
+| `pnpm test:e2e`（本机 `http://localhost:4300`） | 通过：首次绑定、开启登录验证、Passkey 登录、challenge 重放拒绝、会话撤销关闭 SSE、撤销后附件 401、恢复绑定 |
+
+补充验证：
+
+- 新增的 API 集成测试覆盖五个固定账号逐个名字登录、未知/停用拒绝、停用账号在线会话失效、
+  账号名归一、绑定码 enrollment/initial、首次 Passkey 必须走绑定码、登录验证开启后撤销
+  name 会话、错误用途/跨会话/他人凭据/重放 challenge 均不能解锁、管理员设置 403、
+  管理员 Passkey 解锁后进入依赖检查、登出清理解锁。
+- 旧库迁移测试证明：单个旧 owner 的 UUID、Passkey、仓库、会话历史消息在原位保留；
+  多个候选时迁移事务回滚并报告候选；空库重复运行不重复、不重启停用账号。
+- 浏览器证据：`docs/evidence/org-collab/stage-1/`。
+
+## 未验证项
+
+- 真实设备（硬件安全密钥/平台 Passkey）仍需所有者在最终 HTTPS 域名补验；自动化只使用
+  Playwright + CDP 虚拟认证器。
+- 本机 e2e 使用 `http://localhost` 安全上下文与非 Secure Cookie 覆盖；正式域名下的
+  Secure Cookie、nginx 与生产部署未在本次派单范围内验证。
+- 阶段 2 的组织页、私人数据隔离、管理员 Chat 权限和团队动态尚未实现，因此
+  `AUTH_ACCOUNTS_ENABLED` 保持默认关闭。

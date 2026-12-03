@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState, type ReactNode } from 'react';
-import { startRegistration } from '@simplewebauthn/browser';
+import { startAuthentication, startRegistration } from '@simplewebauthn/browser';
 
 import type {
   AuthMeData,
@@ -102,6 +102,10 @@ export function SettingsPage({
   const [notice, setNotice] = useState<string | null>(null);
   const [label, setLabel] = useState('');
   const [confirmKey, setConfirmKey] = useState<string | null>(null);
+  const [adminUnlocked, setAdminUnlocked] = useState(me.adminUnlocked);
+  const [verificationRequired, setVerificationRequired] = useState(
+    me.owner.loginVerificationRequired,
+  );
   const supported = isWebAuthnSupported();
   const isAccount = ACCOUNT_SECTIONS.includes(section);
   const handleError = useCallback(
@@ -211,6 +215,66 @@ export function SettingsPage({
     }
   }
 
+  async function unlockAdmin() {
+    setBusy('admin-unlock');
+    setError(null);
+    setNotice(null);
+    try {
+      const options = await api.adminUnlockOptions();
+      const response = await startAuthentication({ optionsJSON: options.optionsJSON as never });
+      const result = await api.verifyAdminUnlock(
+        options.ceremonyId,
+        response as unknown as Record<string, unknown>,
+      );
+      setAdminUnlocked(result.unlocked);
+      setNotice('管理员设置已解锁，仅对当前浏览器会话有效。');
+      await onRefreshMe();
+    } catch (caught) {
+      handleError(caught);
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function lockAdmin() {
+    setBusy('admin-lock');
+    setError(null);
+    try {
+      await api.lockAdmin();
+      setAdminUnlocked(false);
+      setNotice('管理员设置已重新锁定。');
+      await onRefreshMe();
+    } catch (caught) {
+      handleError(caught);
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function toggleVerification(next: boolean) {
+    setBusy('verification');
+    setError(null);
+    setNotice(null);
+    try {
+      const result = await api.setLoginVerification(next);
+      setVerificationRequired(result.loginVerificationRequired);
+      if (result.signedOut) {
+        onSessionLost();
+        return;
+      }
+      setNotice(
+        next
+          ? '已开启登录验证；此前仅凭名字建立的会话已撤销。'
+          : '已关闭登录验证；现在输入账号名即可登录。',
+      );
+      await onRefreshMe();
+    } catch (caught) {
+      handleError(caught);
+    } finally {
+      setBusy(null);
+    }
+  }
+
   const activeSection = SETTINGS_SECTIONS.find((row) => row.id === section)!;
 
   return (
@@ -262,25 +326,131 @@ export function SettingsPage({
         {children}
         {section === 'chat' ? <ChatAvatars onSessionLost={onSessionLost} /> : null}
         {section === 'account' ? (
-          <section className={styles.section}>
-            <dl className={styles.facts}>
-              <div>
-                <dt>所有者</dt>
-                <dd>{me.owner.displayName}</dd>
+          <>
+            <section className={styles.section} aria-labelledby="account-heading">
+              <div className={styles.sectionHeading}>
+                <h3 id="account-heading">账号信息</h3>
+                <p>团队动作以服务端会话解析出的 MoYu 账号为准。</p>
               </div>
-            </dl>
-            <div>
+              <dl className={styles.facts}>
+                <div>
+                  <dt>账号名</dt>
+                  <dd>{me.owner.loginName ?? me.owner.displayName}</dd>
+                </div>
+                <div>
+                  <dt>角色</dt>
+                  <dd>{me.owner.role === 'admin' ? '管理员（sutrasky）' : '开发成员'}</dd>
+                </div>
+                <div>
+                  <dt>当前登录方式</dt>
+                  <dd>{me.session.authMethod === 'passkey' ? 'Passkey' : '账号名'}</dd>
+                </div>
+              </dl>
+              <div>
+                <button
+                  type="button"
+                  className={styles.dangerButton}
+                  disabled={busy === 'logout'}
+                  onClick={() => void logout()}
+                >
+                  <Icon name="logout" size={15} />
+                  退出登录
+                </button>
+              </div>
+            </section>
+
+            <section className={styles.section} aria-labelledby="verification-heading">
+              <div className={styles.sectionHeading}>
+                <h3 id="verification-heading">登录验证</h3>
+                <p>
+                  未开启时，输入账号名即可进入工作台。开启后必须使用设备 Passkey
+                  登录，现有仅凭名字建立的会话会被撤销。
+                </p>
+              </div>
+              <dl className={styles.facts}>
+                <div>
+                  <dt>当前状态</dt>
+                  <dd>
+                    {verificationRequired ? '已开启：必须使用 Passkey' : '未开启：账号名直接登录'}
+                  </dd>
+                </div>
+              </dl>
               <button
                 type="button"
-                className={styles.dangerButton}
-                disabled={busy === 'logout'}
-                onClick={() => void logout()}
+                className={styles.secondaryButton}
+                disabled={
+                  busy === 'verification' ||
+                  (verificationRequired
+                    ? me.session.authMethod !== 'passkey'
+                    : credentials.length === 0)
+                }
+                title={
+                  verificationRequired && me.session.authMethod !== 'passkey'
+                    ? '请先用 Passkey 登录再关闭验证'
+                    : credentials.length === 0
+                      ? '先用服务器一次性绑定码登记一个 Passkey'
+                      : undefined
+                }
+                onClick={() => void toggleVerification(!verificationRequired)}
               >
-                <Icon name="logout" size={15} />
-                退出登录
+                <Icon name="key" size={15} />
+                {busy === 'verification'
+                  ? '正在更新…'
+                  : verificationRequired
+                    ? '关闭登录验证'
+                    : '开启登录验证'}
               </button>
-            </div>
-          </section>
+              {credentials.length === 0 ? (
+                <p className={styles.muted}>
+                  首次启用需要由服务器生成指向本账号的一次性绑定码，再打开绑定页面完成登记。
+                </p>
+              ) : null}
+            </section>
+
+            {me.owner.role === 'admin' ? (
+              <section className={styles.section} aria-labelledby="admin-unlock-heading">
+                <div className={styles.sectionHeading}>
+                  <h3 id="admin-unlock-heading">管理员解锁</h3>
+                  <p>
+                    Superagent 管理设置需要先用原管理员 Passkey
+                    解锁。解锁状态只属于当前浏览器会话，退出或换号后重新锁定。
+                  </p>
+                </div>
+                <dl className={styles.facts}>
+                  <div>
+                    <dt>当前状态</dt>
+                    <dd>{adminUnlocked ? '已解锁' : '已锁定'}</dd>
+                  </div>
+                </dl>
+                {adminUnlocked ? (
+                  <button
+                    type="button"
+                    className={styles.secondaryButton}
+                    disabled={busy === 'admin-lock'}
+                    onClick={() => void lockAdmin()}
+                  >
+                    <Icon name="key" size={15} />
+                    {busy === 'admin-lock' ? '正在锁定…' : '重新锁定管理员设置'}
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    className={styles.secondaryButton}
+                    disabled={!supported || busy === 'admin-unlock' || credentials.length === 0}
+                    title={
+                      credentials.length === 0
+                        ? '先用服务器绑定码登记管理员 Passkey'
+                        : '使用管理员 Passkey 解锁管理设置'
+                    }
+                    onClick={() => void unlockAdmin()}
+                  >
+                    <Icon name="key" size={15} />
+                    {busy === 'admin-unlock' ? '等待认证器…' : '用 Passkey 解锁管理员设置'}
+                  </button>
+                )}
+              </section>
+            ) : null}
+          </>
         ) : null}
         {section === 'appearance' ? (
           <section className={styles.section} aria-labelledby="theme-heading">
@@ -440,8 +610,8 @@ export function SettingsPage({
             </div>
             <dl className={styles.facts}>
               <div>
-                <dt>所有者</dt>
-                <dd>{me.owner.displayName}</dd>
+                <dt>当前账号</dt>
+                <dd>{me.owner.loginName ?? me.owner.displayName}</dd>
               </div>
               <div>
                 <dt>当前会话</dt>

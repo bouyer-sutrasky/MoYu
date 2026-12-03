@@ -16,12 +16,19 @@ import type { PasskeyCredential } from '@moyu/db';
 import type { ApiConfig } from '../config';
 
 /**
- * Single-owner WebAuthn user handle. It is stable across first registration and
- * recovery, so an authenticator replaces the same discoverable user instead of
- * accumulating orphaned handles. It is not a secret.
+ * Per-account WebAuthn user handle. It is derived from the durable owner UUID,
+ * so an authenticator keeps one discoverable user per MoYu account across
+ * registration and recovery. It is not a secret.
  */
-const OWNER_USER_HANDLE = new TextEncoder().encode('moyu-owner-v1');
-const OWNER_USER_NAME = 'moyu-owner';
+function accountUserHandle(ownerId: string) {
+  return new Uint8Array(new TextEncoder().encode(`moyu-account-v1:${ownerId}`));
+}
+
+export interface WebAuthnAccount {
+  id: string;
+  loginName: string | null;
+  displayName: string;
+}
 
 export interface CredentialDescriptor {
   id: string;
@@ -37,14 +44,15 @@ function descriptors(credentials: CredentialDescriptor[]) {
 
 export function generateRegistrationOptionsFor(
   config: ApiConfig,
+  account: WebAuthnAccount,
   activeCredentials: CredentialDescriptor[],
 ): Promise<PublicKeyCredentialCreationOptionsJSON> {
   return generateRegistrationOptions({
     rpName: config.webauthnRpName,
     rpID: config.webauthnRpId,
-    userName: OWNER_USER_NAME,
-    userID: OWNER_USER_HANDLE,
-    userDisplayName: 'MoYu Owner',
+    userName: account.loginName ?? account.displayName,
+    userID: accountUserHandle(account.id),
+    userDisplayName: account.displayName,
     attestationType: 'none',
     excludeCredentials: descriptors(activeCredentials),
     authenticatorSelection: {

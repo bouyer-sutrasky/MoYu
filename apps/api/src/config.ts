@@ -25,6 +25,10 @@ const environmentSchema = z
     AUTH_BOOTSTRAP_TTL_MINUTES: z.coerce.number().int().min(1).max(60).default(10),
     AUTH_CHALLENGE_TTL_SECONDS: z.coerce.number().int().min(30).max(900).default(300),
     AUTH_COOKIE_SECURE: booleanStringSchema,
+    // Stage 1 safety gate. Multi-account name login stays closed until the
+    // per-owner organisation surface (stage 2) is in place; with it off only the
+    // administrator can start a session.
+    AUTH_ACCOUNTS_ENABLED: booleanStringSchema,
 
     ARTIFACT_STORAGE_DIR: z.string().min(1).optional(),
     WEB_DIST_DIR: z.string().min(1).optional(),
@@ -101,6 +105,7 @@ export type ApiConfig = {
   bootstrapTtlMs: number;
   challengeTtlMs: number;
   cookieSecure: boolean;
+  accountsEnabled: boolean;
   artifactStorageDir?: string;
   webDistDir?: string;
   bridgeRepository?: string;
@@ -149,6 +154,7 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
     bootstrapTtlMs: data.AUTH_BOOTSTRAP_TTL_MINUTES * 60 * 1000,
     challengeTtlMs: data.AUTH_CHALLENGE_TTL_SECONDS * 1000,
     cookieSecure: data.AUTH_COOKIE_SECURE ?? originIsHttps,
+    accountsEnabled: data.AUTH_ACCOUNTS_ENABLED ?? false,
     artifactStorageDir: data.ARTIFACT_STORAGE_DIR,
     webDistDir: data.WEB_DIST_DIR ?? 'apps/web/dist',
     bridgeRepository: data.BRIDGE_REPOSITORY,

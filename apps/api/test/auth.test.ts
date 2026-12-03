@@ -1,5 +1,7 @@
 import { describe, expect, it } from 'vitest';
 
+import { FIXED_ACCOUNTS, findFixedAccount, normalizeLoginName } from '@moyu/db';
+
 import {
   generateBootstrapCode,
   hashSecret,
@@ -91,6 +93,38 @@ describe('authentication configuration', () => {
     );
     expect(() => loadConfig({ NODE_ENV: 'test', AUTH_SESSION_TTL_DAYS: '0' })).toThrow(
       /Invalid API configuration/,
+    );
+  });
+});
+
+describe('fixed organisation accounts', () => {
+  it('normalizes case and surrounding whitespace only', () => {
+    expect(normalizeLoginName('  SUTRASKY ')).toBe('sutrasky');
+    expect(normalizeLoginName('Xero-Blip')).toBe('xero-blip');
+    expect(normalizeLoginName('IceLindesy666')).toBe('icelindesy666');
+    expect(findFixedAccount(' xero-blip ')?.loginName).toBe('Xero-Blip');
+    expect(findFixedAccount('unknown')).toBeUndefined();
+  });
+
+  it('has exactly five accounts and one administrator', () => {
+    expect(FIXED_ACCOUNTS).toHaveLength(5);
+    expect(FIXED_ACCOUNTS.filter((account) => account.role === 'admin')).toEqual([
+      { loginName: 'sutrasky', role: 'admin' },
+    ]);
+    expect(FIXED_ACCOUNTS.map((account) => account.loginName)).toEqual([
+      'sutrasky',
+      'Xero-Blip',
+      'IceLindesy666',
+      'Rikkanary',
+      'okarinQAQ',
+    ]);
+  });
+
+  it('keeps multi-account login off by default', () => {
+    const config = loadConfig({ NODE_ENV: 'test' });
+    expect(config.accountsEnabled).toBe(false);
+    expect(loadConfig({ NODE_ENV: 'test', AUTH_ACCOUNTS_ENABLED: 'true' }).accountsEnabled).toBe(
+      true,
     );
   });
 });

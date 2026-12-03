@@ -10,6 +10,7 @@
     "test": "vitest run --exclude \"test/integration/**\"",
     "typecheck": "tsc --noEmit",
     "auth:bootstrap": "tsx src/cli/bootstrap.ts",
+    "auth:migrate": "tsx src/cli/migrate-accounts.ts",
     "test:integration": "vitest run test/integration"
   },
   "dependencies": {

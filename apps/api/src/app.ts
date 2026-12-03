@@ -11,7 +11,7 @@ import { sql } from 'drizzle-orm';
 import Fastify, { type FastifyError, type FastifyInstance } from 'fastify';
 import { z } from 'zod';
 
-import { createAuthenticate } from './auth/guards';
+import { createAdminAuthenticate, createAuthenticate } from './auth/guards';
 import { createMachineAuthenticate } from './auth/machine';
 import { SessionService } from './auth/sessions';
 import type { ApiConfig } from './config';
@@ -164,10 +164,16 @@ export function buildApp({
 
   if (database && sessionService) {
     const authenticate = createAuthenticate({ config, sessions: sessionService });
+    const authenticateAdmin = createAdminAuthenticate({ config, sessions: sessionService });
     const machineAuthenticate = createMachineAuthenticate(config);
     registerAuthRoutes(app, { config, database, sessions: sessionService });
     registerRepositoryRoutes(app, { config, database, authenticate });
-    registerSuperagentSettingsRoutes(app, { config, database, authenticate, events: eventBus });
+    registerSuperagentSettingsRoutes(app, {
+      config,
+      database,
+      authenticate: authenticateAdmin,
+      events: eventBus,
+    });
     registerChatRoutes(app, authenticate);
     registerPreferenceRoutes(app, { config, database, authenticate });
     registerEventRoutes(app, {

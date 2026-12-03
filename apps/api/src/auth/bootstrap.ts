@@ -2,6 +2,8 @@ import { and, eq, isNull, sql } from 'drizzle-orm';
 
 import {
   bootstrapCodes,
+  findAccountByLoginName,
+  findAdminOwner,
   owners,
   passkeyCredentials,
   type BootstrapCode,
@@ -13,6 +15,7 @@ import { ApiProblem } from '../lib/errors';
 import { generateBootstrapCode, hashSecret, normalizeBootstrapCode, randomToken } from './crypto';
 
 export interface OwnerAuthState {
+  /** Administrator row, or the oldest row for a pre-migration database. */
   owner: Owner | null;
   activeCredentialCount: number;
   initialized: boolean;
@@ -20,55 +23,90 @@ export interface OwnerAuthState {
   recoveryOpen: boolean;
 }
 
+async function activeCredentialCountFor(database: Database, ownerId: string): Promise<number> {
+  const [row] = await database
+    .select({ count: sql<number>`count(*)::int` })
+    .from(passkeyCredentials)
+    .where(and(eq(passkeyCredentials.ownerId, ownerId), isNull(passkeyCredentials.revokedAt)));
+  return row?.count ?? 0;
+}
+
+async function everRegisteredCredentialCount(database: Database, ownerId: string): Promise<number> {
+  const [row] = await database
+    .select({ count: sql<number>`count(*)::int` })
+    .from(passkeyCredentials)
+    .where(eq(passkeyCredentials.ownerId, ownerId));
+  return row?.count ?? 0;
+}
+
+/**
+ * Public administrator bootstrap state. The login page never uses this to list
+ * accounts; the setup page uses it only to decide whether the first admin
+ * credential or a recovery code is expected.
+ */
 export async function readOwnerAuthState(database: Database): Promise<OwnerAuthState> {
-  const [owner] = await database.select().from(owners).orderBy(owners.createdAt).limit(1);
-
-  let activeCredentialCount = 0;
-  if (owner) {
-    const [row] = await database
-      .select({ count: sql<number>`count(*)::int` })
-      .from(passkeyCredentials)
-      .where(and(eq(passkeyCredentials.ownerId, owner.id), isNull(passkeyCredentials.revokedAt)));
-    activeCredentialCount = row?.count ?? 0;
-  }
-
+  const owner = await findAdminOwner(database);
+  const activeCredentialCount = owner ? await activeCredentialCountFor(database, owner.id) : 0;
   const initialized = Boolean(owner);
+  const everRegistered = owner ? await everRegisteredCredentialCount(database, owner.id) : 0;
+
   return {
-    owner: owner ?? null,
+    owner,
     activeCredentialCount,
     initialized,
-    setupOpen: !initialized,
-    recoveryOpen: initialized && activeCredentialCount === 0,
+    setupOpen: !owner || activeCredentialCount === 0,
+    recoveryOpen: Boolean(owner) && activeCredentialCount === 0 && everRegistered > 0,
   };
 }
 
 export interface CreatedBootstrapCode {
   code: string;
-  purpose: 'initial' | 'recovery';
+  purpose: 'initial' | 'recovery' | 'enrollment';
   expiresAt: Date;
+  account: Owner;
 }
 
 /**
- * Server-side owner recovery entry point. It is only callable from the operator
+ * Server-side binding-code entry point. It is only callable from the operator
  * CLI with a database connection; the web process never mints codes.
  *
- * initial: no owner exists yet.
- * recovery: an owner exists but no active passkey remains.
+ * - initial: the administrator has never registered a passkey.
+ * - enrollment: a member voluntarily enables their first passkey.
+ * - recovery: every passkey for that account is revoked; re-register one.
  */
 export async function createBootstrapCode(
   database: Database,
   ttlMs: number,
+  options: { loginName?: string } = {},
 ): Promise<CreatedBootstrapCode> {
-  const state = await readOwnerAuthState(database);
-  let purpose: 'initial' | 'recovery';
-  if (!state.initialized) {
-    purpose = 'initial';
-  } else if (state.activeCredentialCount === 0) {
-    purpose = 'recovery';
-  } else {
+  const requestedName = options.loginName?.trim();
+  const loginName = requestedName || 'sutrasky';
+  const resolved = await findAccountByLoginName(database, loginName);
+  // Only the default lookup may fall back to the legacy primary owner. An
+  // explicit --account with a typo must not mint a code for the administrator.
+  const account = resolved ?? (requestedName ? null : await findAdminOwner(database));
+  if (!account) {
+    throw ApiProblem.notFound('No matching account exists; seed accounts before creating a code');
+  }
+  if (account.status !== 'active') {
+    throw ApiProblem.conflict('This account is disabled; enable it before creating a binding code');
+  }
+
+  const activeCredentialCount = await activeCredentialCountFor(database, account.id);
+  if (activeCredentialCount > 0) {
     throw ApiProblem.conflict(
-      'Initialization is already complete and an active passkey exists. Sign in and add a passkey from Settings.',
+      'This account already has an active passkey. Sign in and add another passkey from Settings.',
     );
+  }
+
+  const everRegistered = await everRegisteredCredentialCount(database, account.id);
+  let purpose: CreatedBootstrapCode['purpose'];
+  if (account.role === 'admin' && everRegistered === 0) {
+    purpose = 'initial';
+  } else if (account.role !== 'admin' && everRegistered === 0) {
+    purpose = 'enrollment';
+  } else {
+    purpose = 'recovery';
   }
 
   // A newly printed code supersedes older unused codes and outstanding
@@ -87,23 +125,24 @@ export async function createBootstrapCode(
   await database.insert(bootstrapCodes).values({
     purpose,
     codeHash: hashSecret(normalizeBootstrapCode(code)),
-    ownerId: purpose === 'recovery' ? (state.owner?.id ?? null) : null,
+    ownerId: account.id,
     expiresAt,
   });
 
-  return { code, purpose, expiresAt };
+  return { code, purpose, expiresAt, account };
 }
 
 export interface ExchangedBootstrapCode {
   row: BootstrapCode;
   token: string;
   registrationExpiresAt: Date;
+  account: Owner;
 }
 
 /**
  * Atomically consumes the printed code and issues a registration-only token.
  * The token cannot be used as a login session; it only authorises one
- * registration ceremony.
+ * registration ceremony for the account the code was minted for.
  */
 export async function exchangeBootstrapCode(
   database: Database,
@@ -130,12 +169,21 @@ export async function exchangeBootstrapCode(
     throw ApiProblem.unauthorized('Invalid or expired binding code');
   }
 
-  const state = await readOwnerAuthState(database);
-  if (row.purpose === 'initial' && (state.initialized || state.activeCredentialCount > 0)) {
-    throw ApiProblem.conflict('Initialization is already complete; the binding entry is closed');
+  // Legacy `initial` rows created before accounts existed had no owner id.
+  const account = row.ownerId
+    ? (await database.select().from(owners).where(eq(owners.id, row.ownerId)).limit(1)).at(0)
+    : await findAdminOwner(database);
+  if (!account) {
+    throw ApiProblem.unauthorized('Binding code is not bound to an account');
   }
-  if (row.purpose === 'recovery' && (!state.initialized || state.activeCredentialCount > 0)) {
-    throw ApiProblem.conflict('Recovery is only available when no active passkey remains');
+  if (account.status !== 'active') {
+    throw ApiProblem.unauthorized('This account is disabled');
+  }
+  if (row.purpose === 'initial' && account.role !== 'admin') {
+    throw ApiProblem.conflict('Only the administrator uses the initial binding entry');
+  }
+  if ((await activeCredentialCountFor(database, account.id)) > 0) {
+    throw ApiProblem.conflict('This account already has an active passkey');
   }
 
   const token = randomToken(32);
@@ -146,6 +194,7 @@ export async function exchangeBootstrapCode(
       tokenHash: hashSecret(token),
       tokenExpiresAt: registrationExpiresAt,
       requestIp: input.requestIp ?? null,
+      ownerId: account.id,
     })
     .where(and(eq(bootstrapCodes.id, row.id), isNull(bootstrapCodes.completedAt)))
     .returning();
@@ -154,7 +203,7 @@ export async function exchangeBootstrapCode(
     throw ApiProblem.conflict('Binding code was already completed');
   }
 
-  return { row: updated, token, registrationExpiresAt };
+  return { row: updated, token, registrationExpiresAt, account };
 }
 
 export async function resolveBootstrapToken(

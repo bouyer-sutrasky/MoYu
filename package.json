@@ -28,7 +28,8 @@
     "test:supervisor:integration": "pnpm --filter @moyu/supervisor test:integration",
     "test:e2e": "node scripts/e2e.mjs",
     "typecheck": "pnpm -r --if-present typecheck",
-    "auth:bootstrap": "pnpm --filter @moyu/api auth:bootstrap"
+    "auth:bootstrap": "pnpm --filter @moyu/api auth:bootstrap",
+    "auth:migrate": "pnpm --filter @moyu/api auth:migrate"
   },
   "devDependencies": {
     "@eslint/js": "9.39.5",

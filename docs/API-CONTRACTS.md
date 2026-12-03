@@ -10,34 +10,41 @@
 
 时间用UTC ISO字符串；事件seq采用十进制字符串，避免JS整数精度问题。每个事件拥有稳定id与来源去重键。日志屏蔽凭据、绑定码和完整附件。
 
-## Passkey
+## 账号与 Passkey
+
+阶段 1 固定账号为 `sutrasky`（唯一管理员）、`Xero-Blip`、`IceLindesy666`、`Rikkanary`、`okarinQAQ`。登录名大小写与首尾空白归一，界面保留指定拼写。账号状态为 `active`/`disabled`；停用账号不能建立会话，已有会话在下一次请求被拒绝。`AUTH_ACCOUNTS_ENABLED` 默认 `false`，只允许管理员登录；阶段 2 的按账号访问控制就绪后再开启五账号入口。
 
 | 接口 | 请求 | 响应/约束 |
 | --- | --- | --- |
-| GET /api/v1/auth/state | 无 | 公开初始化状态：`initialized`、可用凭据数、`setupOpen`、`recoveryOpen`、RP ID/origin；不含凭据标识 |
-| POST /api/v1/auth/bootstrap/exchange | `{code}` | 原子消费短期码，发仅限注册的短期Cookie；不是完整登录 |
-| POST /api/v1/auth/registration/options | `{label?}` | `{ceremonyId,optionsJSON}`；需要有效bootstrap或被允许的凭据管理会话 |
-| POST /api/v1/auth/registration/verify | `{ceremonyId,response}` | 校验用户验证结果及challenge，原子登记凭据并完成首个owner初始化；bootstrap路径同时建立登录会话 |
-| POST /api/v1/auth/login/options | `{}` | `{ceremonyId,optionsJSON}`，限流，不泄露凭据秘密 |
-| POST /api/v1/auth/login/verify | `{ceremonyId,response}` | 创建随机会话，Set-Cookie；原子消费challenge |
-| GET /api/v1/auth/me | 无 | 所有者、当前会话摘要与可用凭据摘要 |
-| POST /api/v1/auth/logout | 无 | 撤销当前session并清Cookie |
-| GET /api/v1/auth/sessions | 无 | 会话列表，不返回原始令牌 |
+| GET /api/v1/auth/state | 无 | 公开状态：`initialized`、管理员可用凭据数、`setupOpen`、`recoveryOpen`、`accountsEnabled`、RP ID/origin；不含凭据标识或账号清单 |
+| POST /api/v1/auth/accounts/login | `{loginName}` | 归一后解析固定账号。未开启登录验证时直接建立 `authMethod=name` 会话；已开启时返回该账号的 `{status:'passkey_required',ceremonyId,optionsJSON,account}`。未知、停用或未开放的账号 401；无可用凭据但要求验证时 409 |
+| POST /api/v1/auth/accounts/login/verify | `{ceremonyId,response}` | 消费 `purpose=login` 的挑战，校验该账号自己的凭据并建立 `authMethod=passkey` 会话；`/api/v1/auth/login/verify` 保留为同一处理器的兼容别名 |
+| POST /api/v1/auth/bootstrap/exchange | `{code}` | 原子消费短期码，发仅限注册的短期Cookie；账号来自绑定行，不再取首个 owner |
+| POST /api/v1/auth/registration/options | `{label?}` | 需要有效绑定码，或已登录且该账号已有至少一个 Passkey（从设置追加）。首次启用必须走服务器绑定码。挑战固定 `purpose=registration` |
+| POST /api/v1/auth/registration/verify | `{ceremonyId,response}` | 校验用户验证并原子登记该账号的凭据；绑定码路径同时完成绑定、建立 `authMethod=passkey` 会话并返回账号 |
+| POST /api/v1/auth/admin/unlock/options | `{}` | 仅 `role=admin`；`{ceremonyId,optionsJSON}`，挑战固定 `purpose=admin_unlock` 并绑定当前 session id |
+| POST /api/v1/auth/admin/unlock/verify | `{ceremonyId,response}` | 仅管理员；挑战的账号、用途与 session id 必须全部匹配。成功后仅把 `sessions.admin_unlocked_at` 写入当前会话 |
+| POST /api/v1/auth/admin/lock | `{}` | 清除当前会话的管理员解锁状态 |
+| PUT /api/v1/auth/account/verification | `{required}` | 开启需要至少一个可用 Passkey，并撤销该账号全部 `authMethod=name` 会话（当前会话若是名字会话则同时登出）；关闭要求当前会话为 `authMethod=passkey` 且账号有可用凭据 |
+| GET /api/v1/auth/me | 无 | 账号（`loginName`/`displayName`/`role`/`status`/`loginVerificationRequired`）、当前会话（含 `authMethod`）、凭据摘要、`adminUnlocked`、`adminUnlockable` |
+| POST /api/v1/auth/logout | 无 | 撤销当前session、清Cookie并清除管理员解锁 |
+| GET /api/v1/auth/sessions | 无 | 会话列表（含 `authMethod`），不返回原始令牌 |
 | DELETE /api/v1/auth/sessions/:id | 无 | 撤销并主动关闭关联SSE |
 | GET /api/v1/auth/credentials | 无 | 当前可用 Passkey 摘要 |
-| GET/DELETE /api/v1/auth/credentials/:id | 无 | 查询/撤销Passkey，防止无恢复路径误删最后凭据；撤销时同时撤销绑定会话 |
+| GET/DELETE /api/v1/auth/credentials/:id | 无 | 查询/撤销本账号 Passkey，防止无恢复路径误删最后凭据；撤销时同时撤销绑定会话，并清除该账号的管理员解锁 |
 
-SimpleWebAuthn server使用 `generateRegistrationOptions`、`verifyRegistrationResponse`、`generateAuthenticationOptions`、`verifyAuthenticationResponse`；browser使用 `startRegistration({optionsJSON})` / `startAuthentication({optionsJSON})`。保存credential ID/publicKey/counter/transports，校验参数包含expectedChallenge、expectedOrigin、expectedRPID；认证传数据库取出的credential。具体TS形态以锁定版本为准。
+SimpleWebAuthn server使用 `generateRegistrationOptions`、`verifyRegistrationResponse`、`generateAuthenticationOptions`、`verifyAuthenticationResponse`；browser使用 `startRegistration({optionsJSON})` / `startAuthentication({optionsJSON})`。注册 user handle 由账号 UUID 派生，每个固定账号一个可发现用户。保存credential ID/publicKey/counter/transports，校验参数包含expectedChallenge、expectedOrigin、expectedRPID；认证传数据库取出的credential。具体TS形态以锁定版本为准。
 
-M2 实际 Cookie：https origin 使用 `__Host-moyu_session` 与 `__Host-moyu_bootstrap`，非 https 的显式开发覆盖使用 `moyu_session` / `moyu_bootstrap`；均 Secure（开发覆盖除外）、HttpOnly、Path=/、无 Domain、SameSite=Lax。服务端只保存随机令牌的 SHA-256 摘要。会话无固定短周期强制过期，`sessions.expires_at` 随活动滚动延长；支持撤销，撤销会立即关闭该会话的 SSE。实际浏览器可能清理Cookie；不能承诺永不重登。新增Passkey必然有一次登记动作，但不因定时器强制普通使用重验。
+Cookie：https origin 使用 `__Host-moyu_session` 与 `__Host-moyu_bootstrap`，非 https 的显式开发覆盖使用 `moyu_session` / `moyu_bootstrap`；均 Secure（开发覆盖除外）、HttpOnly、Path=/、无 Domain、SameSite=Lax。服务端只保存随机令牌的 SHA-256 摘要。会话无固定短周期强制过期，`sessions.expires_at` 随活动滚动延长；支持撤销，撤销会立即关闭该会话的 SSE。实际浏览器可能清理Cookie；不能承诺永不重登。
 
-## M2 实现边界
+## 阶段 1 实现边界
 
-- 绑定码只由服务器 CLI 生成；网页进程没有生成绑定码的接口。绑定码与注册 token 都只存摘要，完成登记后 `bootstrap_codes.completed_at` 关闭该次绑定。
-- `auth_challenges.context` 在服务端绑定本次 ceremony 到 bootstrap 行或登录会话，不返回给浏览器；challenge 在验证前原子消费，失败或重放都不会得到第二次成功。
+- 固定名单由服务端维护；登录页只有账号名输入框，不返回或渲染名单、联想。种子/迁移见 `pnpm auth:migrate`，只由服务器 CLI 生成绑定码（`auth:bootstrap -- --account <loginName>`，默认 `sutrasky`）。
+- 绑定码与注册 token 都只存摘要，完成登记后 `bootstrap_codes.completed_at` 关闭该次绑定。用途为 `initial`（管理员首次）、`enrollment`（成员首次自愿启用）或 `recovery`（凭据全部撤销后的定向恢复），每行绑定一个 owner。
+- `auth_challenges` 的 `owner_id`、`purpose`（`login`/`admin_unlock`/`registration`）与 `context` 在服务端绑定账号、用途和会话，不返回给浏览器；challenge 在验证前原子消费，用途不符、失败或重放都不会得到第二次成功。
 - WebAuthn 校验固定使用 `expectedChallenge`、`expectedOrigin`、`expectedRPID` 与 `requireUserVerification: true`。
-- 初始化入口在首个凭据登记后由 `/auth/state` 返回关闭；只有服务器 CLI 在无可用凭据时能生成恢复码。
-- 仓库、任务、消息、附件上传与 Bridge 仍按后续阶段实现；界面中对应按钮禁用并标注阶段。
+- 管理员管理接口（当前为 `/api/v1/repositories/:id/superagent/*`）要求 `role=admin` 且当前会话已有管理员 Passkey 解锁；普通成员即使知道地址也返回 403。管理员可用名字登录开发、合并和查看，但读设置前必须单独解锁。
+- 旧库只有一个无登录名的 owner 时，`auth:migrate` 原位映射为 `sutrasky`，保留 UUID、Passkey、个人仓库和历史；多个候选时停止且不写入，由部署者选择后再迁移。阶段 2 完成前保持多账号入口默认关闭，旧单 owner 特权路径不会被成员会话使用。
 
 ## 仓库、任务与消息
 

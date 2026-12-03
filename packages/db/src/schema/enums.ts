@@ -2,7 +2,31 @@ import { pgEnum } from 'drizzle-orm/pg-core';
 
 export const authChallengeKind = pgEnum('auth_challenge_kind', ['registration', 'authentication']);
 
-export const bootstrapCodePurpose = pgEnum('bootstrap_code_purpose', ['initial', 'recovery']);
+/**
+ * What a WebAuthn challenge is allowed to authorise. A challenge is bound to an
+ * account and a purpose, so a login ceremony can never unlock the administrator
+ * surface and an admin-unlock ceremony can never mint a login session.
+ */
+export const authChallengePurpose = pgEnum('auth_challenge_purpose', [
+  'login',
+  'admin_unlock',
+  'registration',
+]);
+
+export const bootstrapCodePurpose = pgEnum('bootstrap_code_purpose', [
+  'initial',
+  'recovery',
+  'enrollment',
+]);
+
+/** Fixed organisation roles. Only `sutrasky` is the administrator. */
+export const accountRole = pgEnum('account_role', ['admin', 'member']);
+
+/** A disabled account keeps its UUID, credentials and history but cannot sign in. */
+export const accountStatus = pgEnum('account_status', ['active', 'disabled']);
+
+/** How the current session proved the account: typed login name or a passkey. */
+export const sessionAuthMethod = pgEnum('session_auth_method', ['name', 'passkey']);
 
 export const repositoryStatus = pgEnum('repository_status', [
   'provisioning',

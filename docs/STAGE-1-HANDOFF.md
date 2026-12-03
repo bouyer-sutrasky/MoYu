@@ -1,0 +1,112 @@
+# 阶段 1 交接：五个固定账号、登录与迁移
+
+起始基线：`main@d30e86012f9d31dbee5eb59d0d7b1f2ade6acedd`（2026-12-03）。
+本阶段只实现账号、登录策略、可选 Passkey、管理员解锁与历史迁移；组织页、私人数据隔离、
+Chat 权限、Issue/PR 发布、合并与回滚分别属于阶段 2–5。
+
+## 交付物
+
+| 项目 | 位置 |
+| --- | --- |
+| 固定账号种子与旧 owner 迁移 | `packages/db/src/accounts.ts`、`apps/api/src/cli/migrate-accounts.ts` |
+| 数据库迁移 | `packages/db/migrations/0025_colossal_star_brand.sql` |
+| 迁移回退 | `packages/db/migrations/rollback/0025_colossal_star_brand.down.sql` |
+| 登录、绑定码、验证器与管理员解锁 | `apps/api/src/auth/`、`apps/api/src/routes/auth.ts` |
+| 共享契约 | `packages/contracts/src/auth.ts` |
+| 登录页与账号设置 | `apps/web/src/auth/`、`apps/web/src/shell/SettingsDialog.tsx` |
+| 契约与验收 | `docs/API-CONTRACTS.md`、`apps/api/test/integration/{auth,accounts}.integration.test.ts` |
+| 视觉证据 | `docs/evidence/org-collab/stage-1/` |
+
+## 账号与登录策略
+
+固定名单由服务端维护：`sutrasky`（唯一管理员）、`Xero-Blip`、`IceLindesy666`、
+`Rikkanary`、`okarinQAQ`。登录名按 `trim().toLowerCase()` 归一，界面保留指定拼写。
+未列入名单或 `status=disabled` 的账号不能建立会话；停用账号的已有会话在下一次请求被拒绝。
+
+- 未开启登录验证：输入账号名直接建立 `authMethod=name` 会话。
+- 已开启登录验证：名字只用于解析账号，服务端返回该账号的 `purpose=login` challenge，
+  浏览器完成 Passkey 后建立 `authMethod=passkey` 会话。
+- 首次启用 Passkey、成员自愿启用、凭据全部丢失后的恢复，都由服务器 CLI 生成指向该账号的
+  一次性绑定码；网页不能生成绑定码。首次登记必须走绑定码，之后可从已登录会话追加凭据。
+- 管理员设置（当前为 `/api/v1/repositories/:id/superagent/*`）要求 `role=admin` 且当前
+  会话已用管理员 Passkey 解锁。解锁写入 `sessions.admin_unlocked_at`；退出、撤销凭据或
+  换号后不保留。普通成员直接调用返回 403。
+- `AUTH_ACCOUNTS_ENABLED` 默认 `false`：阶段 2 的按账号访问控制就绪前，仅 `sutrasky`
+  可以建立会话。阶段 2 验收通过后再显式开启五账号入口。
+
+状态样例（`GET /api/v1/auth/me` 摘要）：
+
+```json
+{
+  "owner": {
+    "loginName": "sutrasky",
+    "displayName": "sutrasky",
+    "role": "admin",
+    "status": "active",
+    "loginVerificationRequired": false
+  },
+  "session": { "authMethod": "name" },
+  "adminUnlocked": false,
+  "adminUnlockable": true
+}
+```
+
+开启登录验证后，名字登录返回：
+
+```json
+{ "status": "passkey_required", "ceremonyId": "…", "optionsJSON": { "challenge": "…" } }
+```
+
+## 数据库迁移
+
+`0025_colossal_star_brand` 增加：
+
+- `owners.login_name`、`owners.login_name_normalized`（部分唯一索引，空值仅存在于迁移前）、
+  `owners.role`、`owners.status`、`owners.login_verification_required`；
+- `sessions.auth_method`、`sessions.admin_unlocked_at`；
+- `auth_challenges.purpose`（`login` / `admin_unlock` / `registration`）；
+- `bootstrap_code_purpose` 新增 `enrollment`。
+
+数据迁移由 `pnpm auth:migrate` 执行，可重复运行：
+
+1. 空库：创建五个固定账号。
+2. 旧库只有一个无登录名的 owner：原位映射为 `sutrasky`，保留 UUID、Passkey、个人仓库、
+   会话和历史数据。
+3. 旧库有多个无登录名候选：事务回滚，打印每个候选的 `id`、`displayName`、`createdAt`，
+   退出码非 0；部署者明确选择后再运行。
+4. 重复运行不新增重复账号、不重启已停用账号；已存在的账号保留当前状态与显示名。
+
+部署顺序：
+
+```bash
+pnpm db:migrate
+pnpm auth:migrate
+pnpm auth:bootstrap -- --account sutrasky   # 首次管理员凭据
+# 打开 https://<域名>/setup 输入一次性绑定码
+```
+
+成员首次启用或恢复：
+
+```bash
+pnpm auth:bootstrap -- --account Xero-Blip
+# 该成员打开 https://<域名>/setup 输入绑定码
+```
+
+`auth:bootstrap` 拒绝为仍有有效 Passkey 的账号生成绑定码；此时应在设置中追加凭据。
+绑定码与注册 token 只存 SHA-256 摘要，明文只打印到终端。
+
+## 回退
+
+1. 先停止新的发布、登录验证开关与凭据变更，导出一份账号表（`owners`）和绑定关系。
+2. 使用兼容多账号数据的应用版本；不要直接把旧单 owner 程序指向已写入多用户数据的库。
+3. 必要时按 `packages/db/migrations/rollback/0025_colossal_star_brand.down.sql` 回退：
+   脚本在 owner 行超过 1 条时拒绝执行，避免把成员历史归给首个 owner；PostgreSQL 不能删除
+   枚举值，`bootstrap_code_purpose` 会保留未使用的 `enrollment`。
+4. 需要恢复旧数据时，用发布前的一致备份还原数据库与制品；重新运行 `db:migrate` 和
+   `auth:migrate` 后，已停用账号仍保持停用。
+
+## 验证记录
+
+见本阶段 PR 描述与 `docs/evidence/org-collab/stage-1/`。真实设备 Passkey、正式目标仓库和
+生产部署不属于本阶段派单，需由所有者在最终域名上补验；自动化使用 Playwright + CDP
+虚拟认证器，仅作为自动化证据。

@@ -1,5 +1,9 @@
 import {
+  accountLoginDataSchema,
+  accountVerificationDataSchema,
   activityDataSchema,
+  adminUnlockDataSchema,
+  adminUnlockVerifyDataSchema,
   apiSuccessResponseSchema,
   attachmentUploadDataSchema,
   cleanupExecuteDataSchema,
@@ -32,7 +36,11 @@ import {
   sessionListDataSchema,
   taskCommandDataSchema,
   taskReviewDataSchema,
+  type AccountLoginData,
+  type AccountVerificationData,
   type ActivityData,
+  type AdminUnlockData,
+  type AdminUnlockVerifyData,
   type AttachmentUploadData,
   type AuthMeData,
   type CleanupExecuteData,
@@ -143,7 +151,14 @@ async function request<T>(
 
 export interface VerifyRegistrationResult {
   credential: PasskeyCredentialSummary;
-  initialized: true;
+  account: {
+    id: string;
+    loginName: string | null;
+    displayName: string;
+    role: 'admin' | 'member';
+    status: 'active' | 'disabled';
+  };
+  signedIn: boolean;
 }
 
 export interface VerifyLoginResult {
@@ -238,16 +253,43 @@ export const api = {
       body: { ceremonyId, response },
     });
   },
-  loginOptions(): Promise<CeremonyOptions> {
-    return request('/api/v1/auth/login/options', ceremonyOptionsSchema, {
+  accountLogin(loginName: string): Promise<AccountLoginData> {
+    return request('/api/v1/auth/accounts/login', accountLoginDataSchema, {
+      method: 'POST',
+      body: { loginName },
+    });
+  },
+  verifyAccountLogin(
+    ceremonyId: string,
+    response: Record<string, unknown>,
+  ): Promise<VerifyLoginResult> {
+    return request('/api/v1/auth/accounts/login/verify', loginVerifyDataSchema, {
+      method: 'POST',
+      body: { ceremonyId, response },
+    });
+  },
+  adminUnlockOptions(): Promise<CeremonyOptions> {
+    return request('/api/v1/auth/admin/unlock/options', ceremonyOptionsSchema, {
       method: 'POST',
       body: {},
     });
   },
-  verifyLogin(ceremonyId: string, response: Record<string, unknown>): Promise<VerifyLoginResult> {
-    return request('/api/v1/auth/login/verify', loginVerifyDataSchema, {
+  verifyAdminUnlock(
+    ceremonyId: string,
+    response: Record<string, unknown>,
+  ): Promise<AdminUnlockVerifyData> {
+    return request('/api/v1/auth/admin/unlock/verify', adminUnlockVerifyDataSchema, {
       method: 'POST',
       body: { ceremonyId, response },
+    });
+  },
+  lockAdmin(): Promise<AdminUnlockData> {
+    return request('/api/v1/auth/admin/lock', adminUnlockDataSchema, { method: 'POST' });
+  },
+  setLoginVerification(required: boolean): Promise<AccountVerificationData> {
+    return request('/api/v1/auth/account/verification', accountVerificationDataSchema, {
+      method: 'PUT',
+      body: { required },
     });
   },
   logout(): Promise<{ revoked: true }> {

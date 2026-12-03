@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { afterEach, beforeAll, describe, expect, it } from 'vitest';
 
 import { migrateDatabase } from '../../src/migrate';
-import { createTestDatabase, type TestDatabase } from './helpers';
+import { createTestDatabaseUpTo, type TestDatabase } from './helpers';
 
 const ROOT = fileURLToPath(new URL('../../../../', import.meta.url));
 const FORWARD = path.join(ROOT, 'packages/db/migrations/0019_event_dedupe_per_repository.sql');
@@ -115,7 +115,7 @@ describe('0019 rollback script on real PostgreSQL', () => {
   it('pins the deployed 0019 forward hash and restores the old global index', async () => {
     expect(hash).toBe('e26aa1a486c36303d69dbae6b5f125187738d1c3460184f119e009a95fda7453');
 
-    const database = await createTestDatabase();
+    const database = await createTestDatabaseUpTo(24);
     databases.push(database);
     const first = await seedRepository(database, 'roundtrip-a');
     const second = await seedRepository(database, 'roundtrip-b');
@@ -164,7 +164,7 @@ describe('0019 rollback script on real PostgreSQL', () => {
   }, 30_000);
 
   it('refuses when the 0019 ledger row is absent and leaves schema and data untouched', async () => {
-    const database = await createTestDatabase();
+    const database = await createTestDatabaseUpTo(24);
     databases.push(database);
     await insertEvent(database, await seedRepository(database, 'missing-ledger'), 'event-missing');
     await database.pool.query('delete from drizzle.__drizzle_migrations where hash = $1', [hash]);
@@ -177,7 +177,7 @@ describe('0019 rollback script on real PostgreSQL', () => {
   }, 30_000);
 
   it('refuses duplicate 0019 ledger rows and leaves schema and data untouched', async () => {
-    const database = await createTestDatabase();
+    const database = await createTestDatabaseUpTo(24);
     databases.push(database);
     await insertEvent(database, await seedRepository(database, 'duplicate-ledger'), 'event-ledger');
     await database.pool.query(
@@ -193,7 +193,7 @@ describe('0019 rollback script on real PostgreSQL', () => {
   }, 30_000);
 
   it('refuses to roll back underneath a later migration and keeps the 0019 index', async () => {
-    const database = await createTestDatabase();
+    const database = await createTestDatabaseUpTo(24);
     databases.push(database);
     await insertEvent(database, await seedRepository(database, 'later'), 'event-later');
     await database.pool.query(
@@ -206,7 +206,7 @@ describe('0019 rollback script on real PostgreSQL', () => {
   }, 30_000);
 
   it('refuses a cross-repository duplicate that the old global index cannot represent', async () => {
-    const database = await createTestDatabase();
+    const database = await createTestDatabaseUpTo(24);
     databases.push(database);
     const first = await seedRepository(database, 'conflict-a');
     const second = await seedRepository(database, 'conflict-b');
@@ -232,7 +232,7 @@ describe('0019 rollback script on real PostgreSQL', () => {
   }, 30_000);
 
   it('refuses a drifted index definition instead of guessing at the replacement', async () => {
-    const database = await createTestDatabase();
+    const database = await createTestDatabaseUpTo(24);
     databases.push(database);
     await database.pool.query('drop index events_source_event_uq');
     await database.pool.query(

@@ -33,8 +33,11 @@ const EXPECTED_TABLES = [
 ];
 
 const EXPECTED_ENUMS = [
+  'account_role',
+  'account_status',
   'artifact_type',
   'auth_challenge_kind',
+  'auth_challenge_purpose',
   'bootstrap_code_purpose',
   'cleanup_item_state',
   'cleanup_run_mode',
@@ -48,6 +51,7 @@ const EXPECTED_ENUMS = [
   'runtime_desired_state',
   'runtime_instance_state',
   'runtime_lease_state',
+  'session_auth_method',
   'task_operation_kind',
   'task_operation_state',
   'task_state',
@@ -65,6 +69,7 @@ const EXPECTED_INDEXES = [
   'messages_conversation_created_id_idx',
   'messages_id_conversation_uq',
   'messages_conversation_source_event_uq',
+  'owners_login_name_normalized_uq',
   'passkey_credentials_credential_id_uq',
   'runtime_leases_active_repository_uq',
   'runtime_leases_fencing_token_uq',

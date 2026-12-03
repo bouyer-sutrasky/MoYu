@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { afterEach, beforeAll, describe, expect, it } from 'vitest';
 
 import { MIGRATION_LEDGER_LOCK_KEY, migrateDatabase } from '../../src/migrate';
-import { createTestDatabase, createTestDatabaseUpTo, type TestDatabase } from './helpers';
+import { createTestDatabaseUpTo, expectedMigrationCount, type TestDatabase } from './helpers';
 
 const ROOT = fileURLToPath(new URL('../../../../', import.meta.url));
 const FOREIGN_KEYS = [
@@ -17,6 +17,7 @@ const FOREIGN_KEYS = [
 
 let hash = '';
 let downSql = '';
+let latestLedgerTotal = 0;
 const laterDownSql: string[] = [];
 const databases: TestDatabase[] = [];
 
@@ -106,6 +107,7 @@ afterEach(async () => {
 
 describe('0014 rollback script on real PostgreSQL', () => {
   beforeAll(async () => {
+    latestLedgerTotal = await expectedMigrationCount();
     hash = createHash('sha256')
       .update(
         await readFile(path.join(ROOT, 'packages/db/migrations/0014_execution_reservations.sql')),
@@ -138,7 +140,7 @@ describe('0014 rollback script on real PostgreSQL', () => {
   });
 
   it('refuses to roll back underneath later applied migrations', async () => {
-    const database = await createTestDatabase();
+    const database = await createTestDatabaseUpTo(24);
     databases.push(database);
     const before = await snapshot(database);
 
@@ -148,7 +150,7 @@ describe('0014 rollback script on real PostgreSQL', () => {
   }, 30_000);
 
   it('refuses a ledger row without created_at instead of guessing its order', async () => {
-    const database = await createTestDatabase();
+    const database = await createTestDatabaseUpTo(24);
     databases.push(database);
     // Drizzle's ledger allows created_at to be NULL, and PostgreSQL sorts NULL
     // first under ORDER BY created_at DESC, so the migrator would see this row
@@ -165,7 +167,7 @@ describe('0014 rollback script on real PostgreSQL', () => {
   }, 30_000);
 
   it('refuses when the applied 0014 ledger row has no created_at', async () => {
-    const database = await createTestDatabase();
+    const database = await createTestDatabaseUpTo(24);
     databases.push(database);
     await database.pool.query(
       'update drizzle.__drizzle_migrations set created_at = null where hash = $1',
@@ -179,7 +181,7 @@ describe('0014 rollback script on real PostgreSQL', () => {
   }, 30_000);
 
   it('refuses a drifted 0014 ledger hash without dropping the table', async () => {
-    const database = await createTestDatabase();
+    const database = await createTestDatabaseUpTo(24);
     databases.push(database);
     await database.pool.query(
       "update drizzle.__drizzle_migrations set hash = repeat('0', 64) where hash = $1",
@@ -195,7 +197,7 @@ describe('0014 rollback script on real PostgreSQL', () => {
   }, 30_000);
 
   it('refuses a missing 0014 ledger row without dropping the table', async () => {
-    const database = await createTestDatabase();
+    const database = await createTestDatabaseUpTo(24);
     databases.push(database);
     await database.pool.query('delete from drizzle.__drizzle_migrations where hash = $1', [hash]);
     const missing = await snapshot(database);
@@ -208,7 +210,7 @@ describe('0014 rollback script on real PostgreSQL', () => {
   }, 30_000);
 
   it('refuses a duplicated 0014 ledger row without dropping the table', async () => {
-    const database = await createTestDatabase();
+    const database = await createTestDatabaseUpTo(24);
     databases.push(database);
     await database.pool.query(
       'insert into drizzle.__drizzle_migrations (hash, created_at) values ($1, 1)',
@@ -236,7 +238,7 @@ describe('0014 rollback script on real PostgreSQL', () => {
   }, 30_000);
 
   it('rolls the whole transaction back when a later statement fails', async () => {
-    const database = await createTestDatabase();
+    const database = await createTestDatabaseUpTo(24);
     databases.push(database);
     // Make 0014 the latest migration so the guard passes and the DDL really
     // runs; the injected delete failure must then undo the dropped table.
@@ -259,7 +261,7 @@ describe('0014 rollback script on real PostgreSQL', () => {
   }, 30_000);
 
   it('rolls back legally, refuses a second rollback and re-applies cleanly', async () => {
-    const database = await createTestDatabase();
+    const database = await createTestDatabaseUpTo(24);
     databases.push(database);
     const applied = await snapshot(database);
     const rolledBackCount = laterDownSql.length + 1;
@@ -283,11 +285,11 @@ describe('0014 rollback script on real PostgreSQL', () => {
     });
 
     await migrateDatabase(database.db);
-    expect(await snapshot(database)).toEqual(applied);
+    expect(await snapshot(database)).toEqual({ ...applied, ledgerTotal: latestLedgerTotal });
   }, 30_000);
 
   it('waits for the migration ledger lock before refusing', async () => {
-    const database = await createTestDatabase();
+    const database = await createTestDatabaseUpTo(24);
     databases.push(database);
     const blocker = await database.pool.connect();
     try {
@@ -305,7 +307,7 @@ describe('0014 rollback script on real PostgreSQL', () => {
   }, 30_000);
 
   it('makes migrateDatabase wait for the same ledger lock', async () => {
-    const database = await createTestDatabase();
+    const database = await createTestDatabaseUpTo(24);
     databases.push(database);
     const before = await snapshot(database);
     const blocker = await database.pool.connect();
@@ -317,7 +319,7 @@ describe('0014 rollback script on real PostgreSQL', () => {
       expect(await waitForAdvisoryWaiter(database)).toBe(true);
       await blocker.query('commit');
       await expect(migrated).resolves.toBeUndefined();
-      expect(await snapshot(database)).toEqual(before);
+      expect(await snapshot(database)).toEqual({ ...before, ledgerTotal: latestLedgerTotal });
     } finally {
       await blocker.query('rollback').catch(() => undefined);
       blocker.release();
