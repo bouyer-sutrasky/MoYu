@@ -31,17 +31,21 @@ function bridgeErrorDetail(error: unknown): string {
 }
 
 interface RoutingPatch {
+  outcome?: 'routed' | 'not_accepted';
   routingState?: 'pending' | 'handed_off' | 'deferred' | 'failed';
   routingDetail?: string;
   routingError?: string | null;
   routingAttempts?: number;
   routingAttemptedAt?: string;
   handedOffAt?: string;
+  targetTicketId?: string;
   targetTaskId?: string;
   targetConversationId?: string;
   targetRepositoryId?: string;
   targetTitle?: string | null;
   targetAssignmentId?: string;
+  /** Removes every client-visible target reference after an owner mismatch. */
+  clearTarget?: boolean;
 }
 
 interface TargetIdentity {
@@ -116,18 +120,35 @@ async function saveRouting(
     (patch.routingState !== undefined && patch.routingState !== before?.routingState) ||
     (patch.routingDetail !== undefined && patch.routingDetail !== before?.routingDetail) ||
     (patch.routingError !== undefined && patch.routingError !== before?.routingError) ||
-    (patch.targetTaskId !== undefined && patch.targetTaskId !== before?.targetTaskId);
-  const { targetAssignmentId, ...decisionPatch } = patch;
+    (patch.targetTaskId !== undefined && patch.targetTaskId !== before?.targetTaskId) ||
+    (patch.outcome !== undefined && patch.outcome !== before?.outcome) ||
+    (patch.clearTarget === true && before?.targetTicketId !== undefined);
+  const { targetAssignmentId, clearTarget, ...decisionPatch } = patch;
   const client = await pool.connect();
   try {
     await client.query('begin');
     const updated = await client.query<TaskRow>(
-      `update task_links
-          set decision = decision || $2::jsonb,
-              version = version + 1,
-              updated_at = now()
-        where id = $1
-        returning ${TASK_COLUMNS.replaceAll('t.', 'task_links.')}`,
+      clearTarget
+        ? `update task_links
+              set decision = (decision
+                    - 'targetTicketId' - 'targetTaskId' - 'targetConversationId'
+                    - 'targetRepositoryId' - 'targetTitle' - 'targetAssignmentId')
+                  || $2::jsonb,
+                  routing_target_ticket_id = null,
+                  version = version + 1,
+                  updated_at = now()
+            where id = $1
+            returning ${TASK_COLUMNS.replaceAll('t.', 'task_links.')}`
+        : `update task_links
+              set decision = decision || $2::jsonb,
+                  routing_target_ticket_id = case
+                    when $2::jsonb ? 'targetTicketId' then null
+                    else routing_target_ticket_id
+                  end,
+                  version = version + 1,
+                  updated_at = now()
+            where id = $1
+            returning ${TASK_COLUMNS.replaceAll('t.', 'task_links.')}`,
       [source.id, JSON.stringify(decisionPatch)],
     );
     let task = updated.rows[0];
@@ -271,7 +292,7 @@ export async function handoffRoutedOnce(
     if (!decision || decision.outcome !== 'routed') continue;
     // A target link that arrived after the decision is filled in once.
     let targetTaskId = typeof decision.targetTaskId === 'string' ? decision.targetTaskId : null;
-    const targetTicketId = decision.targetTicketId ?? null;
+    const targetTicketId = decision.targetTicketId ?? source.routingTargetTicketId ?? null;
     if (!targetTaskId && targetTicketId) {
       const found = await loadTargetByTicket(pool, repository.id, targetTicketId);
       if (found) {
@@ -282,10 +303,12 @@ export async function handoffRoutedOnce(
             repository,
             source,
             {
+              outcome: 'not_accepted',
               routingState: 'failed',
               routingError: '目标工单不属于当前账号，无法交接。',
               routingAttempts: attemptsOf(source) + 1,
               routingAttemptedAt: new Date().toISOString(),
+              clearTarget: true,
             },
             logger,
           );
@@ -301,6 +324,8 @@ export async function handoffRoutedOnce(
           repository,
           source,
           {
+            outcome: 'routed',
+            targetTicketId,
             targetTaskId: found.id,
             targetConversationId: found.conversationId,
             targetRepositoryId: found.repositoryId,
@@ -337,10 +362,12 @@ export async function handoffRoutedOnce(
         repository,
         source,
         {
+          outcome: 'not_accepted',
           routingState: 'failed',
           routingError: '目标工单不属于当前账号，无法交接。',
           routingAttempts: attemptsOf(source) + 1,
           routingAttemptedAt: new Date().toISOString(),
+          clearTarget: true,
         },
         logger,
       );

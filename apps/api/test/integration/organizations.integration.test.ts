@@ -735,7 +735,9 @@ describe('organisation workspace, binding and private-data isolation', () => {
         payload: { fullName: 'acme/admin-new' },
       }),
     ]);
-    expect([restore.statusCode, bindNew.statusCode].sort()).toEqual([200, 409]);
+    const statuses = [restore.statusCode, bindNew.statusCode];
+    expect(statuses.filter((status) => status >= 200 && status < 300)).toHaveLength(1);
+    expect(statuses.filter((status) => status === 409)).toHaveLength(1);
     const activeTargets = await harness.database
       .select({ id: repositories.id, fullName: repositories.fullName })
       .from(repositories)

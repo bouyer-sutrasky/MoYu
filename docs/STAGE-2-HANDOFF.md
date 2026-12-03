@@ -7,7 +7,7 @@
 
 | 项目 | 位置 |
 | --- | --- |
-| 数据库迁移与回退 | `0026_brief_ink`（组织/绑定/公开投影）、`0027_broken_naoko`（事件 owner、按 owner 的导入唯一键）及各自 rollback |
+| 数据库迁移与回退 | `0026_brief_ink`（组织/绑定/公开投影）、`0027_broken_naoko`（事件 owner、按 owner 的导入唯一键）、`0028_routing_target`（转交内部目标引用）及各自 rollback |
 | 组织、成员、已发布动态 schema | `packages/db/src/schema/organizations.ts`、`packages/db/src/schema/organization-publications.ts` |
 | 组织 seed 与查询 | `packages/db/src/organizations.ts`、`apps/api/src/cli/migrate-accounts.ts` |
 | 绑定、团队动态、访问域 | `apps/api/src/domain/organizations.ts`、`apps/api/src/domain/repositories.ts` |
@@ -76,16 +76,24 @@ pnpm auth:migrate
 
 `0026` 新增组织、成员、公开投影和 `repositories.organization_id`；`0027` 为事件增加持久化
 `owner_id`（按会话/任务回填）并把导入会话唯一键改为 `(repository_id, owner_id, source,
-external_key)`。两者都不重写业务历史；`auth:migrate` 负责组织与成员 seed。
+external_key)`；`0028` 增加不暴露给客户端的 `task_links.routing_target_ticket_id`，用于目标
+尚未投影时暂存内部引用。三者都不重写业务历史；`auth:migrate` 负责组织与成员 seed。
 
-回退与恢复的**实际顺序**是：先检查 0027 前置条件，再导出/清退 0026 数据，最后逆序执行
-0027 → 0026。回到阶段 1 应停在 0026 回退之后；阶段 1 仍依赖 0025，不要为了回阶段 1 再反向
-0025。0027/0026 都保留数据保护，必须在删除任何数据前先确认约束。
+回退与恢复的**实际顺序**是：先检查 0028/0027 前置条件，再导出/清退 0026 数据，最后逆序
+执行 0028 → 0027 → 0026。回到阶段 1 应停在 0026 回退之后；阶段 1 仍依赖 0025，不要为了
+回阶段 1 再反向 0025。0028/0027/0026 都保留数据保护，必须在删除任何数据前先确认约束。
 
 1. **停写与备份**：停止 API、dispatcher、supervisor（或进入维护页），
    `pg_dump -Fc "$DATABASE_URL" > moyu-before-rollback.dump`，记录 `sha256sum`，用
    `pg_restore --list` 校验可读。
-2. **0027 前置检查（在清退前）**：查询同仓同 `source/external_key` 是否被多个 owner 持有：
+2. **0028/0027 前置检查（在清退前）**：先确认没有待解析的转交内部引用：
+
+   ```sql
+   select count(*) from task_links where routing_target_ticket_id is not null;
+   ```
+
+   有值时先让 dispatcher 解析或由操作者清空；0028 回退会拒绝。再查询同仓同
+   `source/external_key` 是否被多个 owner 持有：
 
    ```sql
    select repository_id, source, external_key, count(*)
@@ -103,6 +111,9 @@ external_key)`。两者都不重写业务历史；`auth:migrate` 负责组织与
    ```bash
    set -euo pipefail
    psql "$DATABASE_URL" -v ON_ERROR_STOP=1 \
+     -v hash="$(sha256sum packages/db/migrations/0028_routing_target.sql | cut -d' ' -f1)" \
+     -f packages/db/migrations/rollback/0028_routing_target.down.sql \
+   && psql "$DATABASE_URL" -v ON_ERROR_STOP=1 \
      -v hash="$(sha256sum packages/db/migrations/0027_broken_naoko.sql | cut -d' ' -f1)" \
      -f packages/db/migrations/rollback/0027_broken_naoko.down.sql \
    && psql "$DATABASE_URL" -v ON_ERROR_STOP=1 \
@@ -112,14 +123,15 @@ external_key)`。两者都不重写业务历史；`auth:migrate` 负责组织与
    # 只有完整退回阶段 0 时才按 0025 原有步骤继续。
    ```
 
-   命令块使用 `set -euo pipefail` 和 `&&`：0027 回退失败时不会继续执行 0026。
+   命令块使用 `set -euo pipefail` 和 `&&`：0028 或 0027 回退失败时不会继续执行下一步。
 5. **恢复**：优先把备份 `pg_restore` 到新数据库，运行 `db:migrate`、`auth:migrate` 后切换；
    或在同一库重新 `db:migrate` 重建 0026/0027。0027 回退会丢失事件 owner，回退前必须导出事件
    并确认旧版本不会再向共享仓库广播历史私人事件。
 
 `packages/db/test/integration/rollback-0026.integration.test.ts` 覆盖与手册一致的顺序：
-有重复导入键时 0027 先拒绝且绑定/发布数据仍在 → 解决后 0026 仍拒绝 → 授权清退 →
-0027 → 0026 成功 → 重新迁移恢复，并确认 0025 的 `owners.login_name` 仍存在。
+有重复导入键时 0027 先拒绝且绑定/发布数据仍在、有内部转交引用时 0028 拒绝 → 解决后 0026
+仍拒绝 → 授权清退 → 0028 → 0027 → 0026 成功 → 重新迁移恢复，并确认 0025 的
+`owners.login_name` 仍存在。
 
 ## 阶段 3 复用接口与查询范围
 
@@ -142,12 +154,12 @@ external_key)`。两者都不重写业务历史；`auth:migrate` 负责组织与
 | --- | --- |
 | `pnpm check` | 通过（lint、Prettier、全仓 typecheck、单元与脚本测试） |
 | `pnpm build` | 通过（Web、API、dispatcher、supervisor） |
-| `pnpm test:integration` | 通过：db 68、API 179、dispatcher 127（1 skip）、supervisor 4 |
+| `pnpm test:integration` | 通过：db 68、API 180、dispatcher 128（1 skip）、supervisor 4 |
 | `node scripts/e2e-stage2.mjs` | 通过：19 张 Before/After 桌面/手机、浅色/深色截图；五账号、深链接与同浏览器换号检查全部通过 |
 | `pnpm test:e2e`（阶段 1 回归） | 通过：首次绑定、五账号登录、Passkey、管理员解锁、会话撤销关闭 SSE、附件失效与定向恢复 |
 
 细节见 `docs/evidence/org-collab/stage-2/README.md` 与 `VERIFICATION.md`，运行制品位于
-`docs/evidence/org-collab/stage-2/run-20261203T151758/`。Before 使用阶段 1 基线真实构建，
+`docs/evidence/org-collab/stage-2/run-20261203T154627/`。Before 使用阶段 1 基线真实构建，
 After 使用本阶段构建；两者都连接隔离数据库。
 
 ## 未验证项

@@ -11,6 +11,7 @@ import type { DispatcherLogger } from '../../src/logger';
 import type { RepositoryBinding } from '../../src/runtime';
 import { handoffRoutedOnce } from '../../src/routing';
 import { captureReportsOnce } from '../../src/reports';
+import { sendRoutedNotice } from '../../src/routed-notices';
 import { syncOnce } from '../../src/sync';
 import { createTestDatabase, type TestDatabase } from './helpers';
 
@@ -470,33 +471,109 @@ describe('routed admission handoff on real PostgreSQL', () => {
     expect(await syncOnce(testDatabase.pool, fixture.repository, client, logger)).toBe(true);
     const source = await readDecision(fixture.source.taskId);
     expect(source.decision).toMatchObject({
-      outcome: 'routed',
+      outcome: 'not_accepted',
       routingState: 'failed',
       routingError: '目标工单不属于当前账号，无法转交',
     });
-    expect(source.decision).not.toHaveProperty('targetTaskId');
-    expect(source.decision).not.toHaveProperty('targetConversationId');
-    expect(source.decision).not.toHaveProperty('targetTitle');
+    for (const key of [
+      'targetTicketId',
+      'targetTaskId',
+      'targetConversationId',
+      'targetRepositoryId',
+      'targetTitle',
+    ]) {
+      expect(source.decision).not.toHaveProperty(key);
+    }
+    expect(JSON.stringify(source.decision.reason)).not.toContain(fixture.target.ticketId);
+    expect(
+      await handoffRoutedOnce(testDatabase.pool, config, fixture.repository, client, true, logger),
+    ).toBe(false);
+    expect(bridge.admissions).toHaveLength(0);
 
-    // A stale/pre-version decision that only names the runtime ticket must not
-    // resolve the target after the fact either.
+    // An existing projection from before the owner guard must be cleared too.
     await testDatabase.pool.query(
       `update task_links
-          set decision = jsonb_set(decision, '{routingState}', '"pending"')
+          set decision = decision || jsonb_build_object(
+                'outcome', 'routed',
+                'routingState', 'pending',
+                'targetTicketId', $2::text,
+                'targetTaskId', $3::text,
+                'targetTitle', '旧工单'),
+              routing_target_ticket_id = $2
         where id = $1`,
+      [fixture.source.taskId, fixture.target.ticketId, fixture.target.taskId],
+    );
+    const noticeClient = await testDatabase.pool.connect();
+    const sent = await sendRoutedNotice(
+      noticeClient,
+      fixture.repository,
+      { id: fixture.target.taskId, prNumber: null, prUrl: null },
+      { body: '不该送达的跨账号通知', eventKey: 'cross-owner' },
+    ).finally(() => noticeClient.release());
+    expect(sent).toBe(0);
+    expect(
+      await handoffRoutedOnce(testDatabase.pool, config, fixture.repository, client, true, logger),
+    ).toBe(true);
+    const cleared = await readDecision(fixture.source.taskId);
+    expect(cleared.decision).toMatchObject({
+      outcome: 'not_accepted',
+      routingState: 'failed',
+      routingError: '目标工单不属于当前账号，无法交接。',
+    });
+    for (const key of ['targetTicketId', 'targetTaskId', 'targetTitle']) {
+      expect(cleared.decision).not.toHaveProperty(key);
+    }
+    const internal = await testDatabase.pool.query<{ target: string | null }>(
+      `select routing_target_ticket_id as target from task_links where id = $1`,
       [fixture.source.taskId],
+    );
+    expect(internal.rows[0]?.target).toBeNull();
+    expect(bridge.admissions).toHaveLength(0);
+    const target = await readTaskRow(fixture.target.taskId);
+    expect(target.state).toBe('awaiting_review');
+  });
+
+  it('resolves a late target and refuses it without exposing its id when the owner differs', async () => {
+    const fixture = await seed();
+    // The target task is not projected yet when the decision arrives.
+    await testDatabase.pool.query('delete from task_links where id = $1', [fixture.target.taskId]);
+    expect(await syncOnce(testDatabase.pool, fixture.repository, client, logger)).toBe(true);
+    const pending = await readDecision(fixture.source.taskId);
+    expect(pending.decision).toMatchObject({ outcome: 'routed', routingState: 'pending' });
+    expect(pending.decision).not.toHaveProperty('targetTicketId');
+    const internal = await testDatabase.pool.query<{ target: string | null }>(
+      `select routing_target_ticket_id as target from task_links where id = $1`,
+      [fixture.source.taskId],
+    );
+    expect(internal.rows[0]?.target).toBe(fixture.target.ticketId);
+
+    // A different account's project for the same ticket arrives later.
+    const otherOwner = await testDatabase.pool.query<{ id: string }>(
+      `insert into owners (display_name) values ('Late Routing Owner') returning id`,
+    );
+    const conversation = await testDatabase.pool.query<{ id: string }>(
+      `insert into conversations (owner_id, repository_id, mode, execution_mode, base_branch)
+       values ($1, $2, 'work', 'execute', 'main') returning id`,
+      [otherOwner.rows[0]!.id, fixture.repository.id],
+    );
+    await testDatabase.pool.query(
+      `insert into task_links
+         (conversation_id, repository_id, state, base_branch, upstream_ticket_id)
+       values ($1, $2, 'awaiting_review', 'main', $3)`,
+      [conversation.rows[0]!.id, fixture.repository.id, fixture.target.ticketId],
     );
     expect(
       await handoffRoutedOnce(testDatabase.pool, config, fixture.repository, client, true, logger),
     ).toBe(true);
-    expect(bridge.admissions).toHaveLength(0);
-    const retried = await readDecision(fixture.source.taskId);
-    expect(retried.decision).toMatchObject({
+    const cleared = await readDecision(fixture.source.taskId);
+    expect(cleared.decision).toMatchObject({
+      outcome: 'not_accepted',
       routingState: 'failed',
       routingError: '目标工单不属于当前账号，无法交接。',
     });
-    const target = await readTaskRow(fixture.target.taskId);
-    expect(target.state).toBe('awaiting_review');
+    expect(cleared.decision).not.toHaveProperty('targetTicketId');
+    expect(cleared.decision).not.toHaveProperty('targetTaskId');
+    expect(bridge.admissions).toHaveLength(0);
   });
 
   it('persists a routed decision, releases the source slot and admits the target', async () => {

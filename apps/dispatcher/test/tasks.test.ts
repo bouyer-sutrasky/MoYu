@@ -25,6 +25,7 @@ function row(overrides: Partial<TaskRow>): TaskRow {
     stoppedAt: null,
     stopEvidence: {},
     decision: {},
+    routingTargetTicketId: null,
     runtimeLeaseId: null,
     version: 0,
     createdAt: new Date(0),

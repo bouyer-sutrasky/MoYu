@@ -1,0 +1,14 @@
+# Fixed-upstream runtime attach-owner regression
+# Source: pinned dsh-superagent 6337fc823ce2 + patches 0001..0033
+# Command: pnpm exec vitest run tests/core-engine.spec.ts -t "attach ownership guard"
+
+
+ RUN  v4.1.8 /tmp/sa-patch
+
+ ✓ tests/core-engine.spec.ts (114 tests | 113 skipped) 14ms
+
+ Test Files  1 passed (1)
+      Tests  1 passed | 113 skipped (114)
+   Start at  23:42:27
+   Duration  519ms (transform 276ms, setup 0ms, import 337ms, tests 14ms, environment 0ms)
+

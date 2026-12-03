@@ -30,6 +30,7 @@ export interface TaskRow {
   stoppedAt: Date | null;
   stopEvidence: Record<string, unknown>;
   decision: Record<string, unknown>;
+  routingTargetTicketId: string | null;
   runtimeLeaseId: string | null;
   version: number;
   createdAt: Date;
@@ -44,7 +45,8 @@ export const TASK_COLUMNS = `
   t.question, t.question_message_id as "questionMessageId", t.pr_url as "prUrl", t.pr_number as "prNumber",
   t.pr_updated_at as "prUpdatedAt",
   t.plan_revision as "planRevision", t.stop_requested_at as "stopRequestedAt", t.stopped_at as "stoppedAt",
-  t.stop_evidence as "stopEvidence", t.decision as "decision", t.runtime_lease_id as "runtimeLeaseId",
+  t.stop_evidence as "stopEvidence", t.decision as "decision",
+  t.routing_target_ticket_id as "routingTargetTicketId", t.runtime_lease_id as "runtimeLeaseId",
   t.version, t.created_at as "createdAt", t.updated_at as "updatedAt"
 `;
 

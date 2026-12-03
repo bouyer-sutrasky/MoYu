@@ -9,8 +9,9 @@ Playwright 1.56.1 Chromium + CDP 虚拟认证器。基线：
 | --- | --- |
 | `pnpm check` | 通过：ESLint（仅 1 条既有 warning）、Prettier、全仓 typecheck、包内单元测试与脚本测试（Web 35、API 28、dispatcher 7、contracts 26、runtime-client 13、supervisor 153、脚本 66） |
 | `pnpm build` | 通过：Web、API、dispatcher、supervisor 全部构建 |
-| `pnpm test:integration` | 通过：db 68、API 179、dispatcher 127（1 skip）、supervisor 4，全部在真实 PostgreSQL |
+| `pnpm test:integration` | 通过：db 68、API 180、dispatcher 128（1 skip）、supervisor 4，全部在真实 PostgreSQL |
 | `node scripts/e2e-stage2.mjs` | 通过：见 `docs/evidence/org-collab/stage-2/`，19 张桌面/手机、浅色/深色 Before/After 截图与 `e2e-result.json` |
+| 固定上游 attach 回归 | 通过：`pnpm exec vitest run tests/core-engine.spec.ts -t "attach ownership guard"`，见 `attach-owner-runtime.txt` |
 | `pnpm test:e2e`（阶段 1 回归，隔离数据库与本地回环） | 通过：首次绑定、五账号登录、Passkey 开启与登录、管理员解锁、会话撤销关闭 SSE、撤销后附件 401、登出与定向恢复等检查全部为 true |
 
 ## 新增/修改测试覆盖
@@ -60,6 +61,23 @@ Playwright 1.56.1 Chromium + CDP 虚拟认证器。基线：
 - 回退测试按手册实际顺序：先检查 0027 重复导入前置条件（拒绝时绑定/发布数据仍在），
   再授权清退 0026 数据，然后 0027 → 0026；阶段 1 停点保留 0025。回退命令块用
   `set -euo pipefail` + `&&`，0027 失败不会继续 0026。
+
+第四轮复审回归（runtime 挂载与转交结果）：
+
+- 固定上游补丁 `0033-attach-owner-guard.patch` 在 `Engine.attach` 写入目标 input、订阅线程或
+  唤醒目标之前调用授权钩子；Bridge 比对源与目标 origin actor，跨账号或无法确认时抛
+  `attachOwnerMismatch`，不生成路由决定。真实 `core-engine` attach 回归（固定上游 + 0033）
+  证明跨账号 attach 前后目标 ticket 完全不变、无订阅/投递，同账号 attach 正常；
+  证据 `attach-owner-runtime.txt`。
+- 转交决定把未解析目标放在不暴露的 `task_links.routing_target_ticket_id`（0028）。直接拒绝、
+  迟到目标、已有旧投影三种情况都会清除 `targetTicketId`/`targetTaskId`/`targetTitle`/
+  `reason.values.ticket` 并把结果改为 `not_accepted`；后续 runtime 回执 409、routed 通知因
+  owner 不一致不发送，目标任务不被改写。
+- Chat 写接口验收：普通成员、未解锁管理员、取消解锁后的管理员 `POST /chat/messages` 均 403；
+  解锁管理员写入后用 `GET /chat/messages` 读回。桌面管理员 Chat 截图使用非空 avatar hash，
+  换号后不残留 Chat 页签或内容。替身范围：E2E 的 Chat 后端为本地 Unix socket 替身，返回
+  预置就绪消息、回显写入并提供 avatar 图片；它验证 API 代理、权限、页面渲染与换号隔离，
+  不验证真实 Chat 后端、头像上传或消息持久化。
 
 第三轮复审回归（归属证明与并发边界）：
 

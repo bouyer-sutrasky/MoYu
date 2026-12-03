@@ -1,0 +1,1 @@
+ALTER TABLE "task_links" ADD COLUMN "routing_target_ticket_id" text;

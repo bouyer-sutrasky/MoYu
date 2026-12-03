@@ -54,7 +54,16 @@ export async function sendRoutedNotice(
        from task_links
       where repository_id = $1
         and decision->>'outcome' = 'routed'
-        and decision->>'targetTaskId' = $2`,
+        and decision->>'targetTaskId' = $2
+        and exists (
+          select 1
+            from task_links target
+            join conversations target_conversation on target_conversation.id = target.conversation_id
+            join conversations source_conversation on source_conversation.id = task_links.conversation_id
+           where target.id = $2::uuid
+             and target.repository_id = task_links.repository_id
+             and target_conversation.owner_id = source_conversation.owner_id
+        )`,
     [repository.id, target.id],
   );
   let sent = 0;

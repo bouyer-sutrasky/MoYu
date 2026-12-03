@@ -408,6 +408,68 @@ describe('work loop API on real PostgreSQL', () => {
     );
   });
 
+  it('refuses a callback for a refused routed target without binding it', async () => {
+    const conversation = await createConversation(harness);
+    const [task] = await harness.database
+      .select()
+      .from(taskLinks)
+      .where(eq(taskLinks.conversationId, conversation.id));
+    await harness.database
+      .update(taskLinks)
+      .set({
+        decision: {
+          kind: 'ignore',
+          decisionId: 'refused-decision',
+          at: new Date().toISOString(),
+          reason: [{ code: 'routed' }],
+          code: 'routed',
+          outcome: 'not_accepted',
+          routingState: 'failed',
+          targetTicketId: 'other-account-ticket',
+        },
+      })
+      .where(eq(taskLinks.id, task!.id));
+
+    const refused = await harness.app.inject({
+      method: 'POST',
+      url: '/api/internal/v1/runtime-events',
+      headers: { authorization: `Bearer ${harness.config.bridgeCallbackToken}` },
+      payload: {
+        sourceEventId: `refused-target:${randomUUID()}`,
+        type: 'channel.message',
+        conversationId: conversation.id,
+        ticketId: 'other-account-ticket',
+        triggerId: null,
+        messageKind: 'question',
+        text: 'Private target message',
+        at: new Date().toISOString(),
+      },
+    });
+    expect(refused.statusCode).toBe(409);
+
+    const accepted = await harness.app.inject({
+      method: 'POST',
+      url: '/api/internal/v1/runtime-events',
+      headers: { authorization: `Bearer ${harness.config.bridgeCallbackToken}` },
+      payload: {
+        sourceEventId: `refused-target-answer:${randomUUID()}`,
+        type: 'channel.message',
+        conversationId: conversation.id,
+        ticketId: null,
+        triggerId: null,
+        messageKind: 'result',
+        text: 'Source result only',
+        at: new Date().toISOString(),
+      },
+    });
+    expect(accepted.statusCode).toBe(200);
+    const [after] = await harness.database
+      .select({ upstreamTicketId: taskLinks.upstreamTicketId })
+      .from(taskLinks)
+      .where(eq(taskLinks.id, task!.id));
+    expect(after?.upstreamTicketId).toBeNull();
+  });
+
   it('accepts a Bridge channel callback exactly once and records a question', async () => {
     const conversation = await createConversation(harness);
     const [task] = await harness.database

@@ -106,14 +106,20 @@ export function registerRuntimeRoutes(
       // the recorded target, not a conflict. Binding that id here would steal
       // the target task's unique upstream ticket, so the routed source stays
       // unlinked and the target's own conversation keeps the association.
+      const targetTicketId = sourceDecision?.targetTicketId ?? task?.routingTargetTicketId ?? null;
+      const routingRefused =
+        sourceDecision?.outcome === 'not_accepted' && sourceDecision.routingState === 'failed';
+      if (routingRefused && input.ticketId) {
+        throw ApiProblem.conflict('This Ticket belongs to another account; routing was refused');
+      }
       const routedSource =
         sourceDecision?.outcome === 'routed' &&
         input.ticketId !== null &&
-        sourceDecision.targetTicketId === input.ticketId;
+        targetTicketId === input.ticketId;
       if (
         sourceDecision?.outcome === 'routed' &&
         input.ticketId &&
-        sourceDecision.targetTicketId &&
+        targetTicketId &&
         !routedSource
       ) {
         throw ApiProblem.conflict('The reply Ticket does not match the routed target Ticket');

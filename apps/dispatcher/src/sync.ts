@@ -1098,14 +1098,79 @@ async function applyIgnoredDecision(
       fencingToken: evidence.fencingToken,
     };
   }
+  // Resolve the target before persisting any client-visible routing reference.
+  // A target owned by another account must not appear in the result, and a
+  // target project that has not arrived yet is kept in an internal column until
+  // the routing loop can prove its owner.
+  let resolvedTarget: Awaited<ReturnType<typeof taskByTicket>> | undefined;
+  let targetOwnerMatches = false;
+  let targetConversationTitle: string | null = null;
+  let routingRejected = false;
+  if (targetTicketId) {
+    resolvedTarget = await taskByTicket(client, targetTicketId, repository.id);
+    if (resolvedTarget && resolvedTarget.id !== task.id) {
+      const owners = await client.query<{ source_owner: string; target_owner: string }>(
+        `select source.owner_id as source_owner, target.owner_id as target_owner
+           from task_links source_task
+           join conversations source on source.id = source_task.conversation_id
+           join task_links target_task on target_task.id = $2
+           join conversations target on target.id = target_task.conversation_id
+          where source_task.id = $1`,
+        [task.id, resolvedTarget.id],
+      );
+      const ownerRow = owners.rows[0];
+      targetOwnerMatches = Boolean(ownerRow && ownerRow.source_owner === ownerRow.target_owner);
+      if (!targetOwnerMatches) {
+        routingRejected = true;
+      } else {
+        const targetConversation = await client.query<{ title: string | null }>(
+          `select title from conversations where id = $1`,
+          [resolvedTarget.conversationId],
+        );
+        targetConversationTitle = targetConversation.rows[0]?.title ?? null;
+      }
+    } else if (resolvedTarget?.id === task.id) {
+      // Routing a message to the admission that is still pending cannot hand
+      // off work; do not expose the target reference either.
+      routingRejected = true;
+    }
+  }
+  const visibleReasons = routingRejected
+    ? reasons.map((reason) => {
+        if (reason.code !== 'routed' || !reason.values) return reason;
+        const { ticket: _ticket, ...values } = reason.values;
+        return { ...reason, values };
+      })
+    : reasons;
+  const routed = Boolean(targetTicketId) && !routingRejected;
   const decision: Record<string, unknown> = {
     kind: 'ignore',
     decisionId,
     at: asString(data.at) ?? event.at,
-    reason: reasons,
+    reason: visibleReasons,
     code: primary?.code ?? 'unknown',
-    outcome: targetTicketId ? 'routed' : 'not_accepted',
-    ...(targetTicketId ? { targetTicketId, routingState: 'pending', routingAttempts: 0 } : {}),
+    outcome: routed ? 'routed' : 'not_accepted',
+    ...(routed
+      ? {
+          routingState: 'pending',
+          routingAttempts: 0,
+          ...(resolvedTarget && resolvedTarget.id !== task.id
+            ? {
+                targetTicketId,
+                targetTaskId: resolvedTarget.id,
+                targetConversationId: resolvedTarget.conversationId,
+                targetRepositoryId: resolvedTarget.repositoryId,
+                targetTitle: targetConversationTitle,
+              }
+            : {}),
+        }
+      : {}),
+    ...(routingRejected
+      ? {
+          routingState: 'failed',
+          routingError: '目标工单不属于当前账号，无法转交',
+        }
+      : {}),
   };
   if (messageId) {
     const delivery = await client.query<{
@@ -1128,47 +1193,8 @@ async function applyIgnoredDecision(
       if (deliveredAt) decision.deliveryAt = deliveredAt.toISOString();
     }
   }
-  if (targetTicketId) {
-    const targetTask = await taskByTicket(client, targetTicketId, repository.id);
-    if (targetTask && targetTask.id !== task.id) {
-      const owners = await client.query<{ source_owner: string; target_owner: string }>(
-        `select source.owner_id as source_owner, target.owner_id as target_owner
-           from task_links source_task
-           join conversations source on source.id = source_task.conversation_id
-           join task_links target_task on target_task.id = $2
-           join conversations target on target.id = target_task.conversation_id
-          where source_task.id = $1`,
-        [task.id, targetTask.id],
-      );
-      const ownerRow = owners.rows[0];
-      if (!ownerRow || ownerRow.source_owner !== ownerRow.target_owner) {
-        // A shared repository can hold several private tasks. A handoff must
-        // never copy the target's title/id into the source account's result.
-        Object.assign(decision, {
-          routingState: 'failed',
-          routingError: '目标工单不属于当前账号，无法转交',
-        });
-      } else {
-        const targetConversation = await client.query<{ title: string | null }>(
-          `select title from conversations where id = $1`,
-          [targetTask.conversationId],
-        );
-        Object.assign(decision, {
-          targetTaskId: targetTask.id,
-          targetConversationId: targetTask.conversationId,
-          targetRepositoryId: targetTask.repositoryId,
-          targetTitle: targetConversation.rows[0]?.title ?? null,
-        });
-      }
-    } else if (targetTask?.id === task.id) {
-      // Routing a message to the admission that is still pending cannot hand
-      // off work; say so instead of pretending the target was woken.
-      Object.assign(decision, {
-        routingState: 'failed',
-        routingError: '目标工单就是这个尚未接单的任务，无法转交',
-      });
-    }
-  }
+  const routingTarget =
+    routed && !(resolvedTarget && resolvedTarget.id !== task.id) ? targetTicketId : null;
 
   // Close only the admission generation the decision names. A later message or
   // an accepted-but-not-yet-delivered message must keep the task open, or the
@@ -1176,7 +1202,9 @@ async function applyIgnoredDecision(
   const updated = await client.query(
     `update task_links t
         set state = 'not_accepted', version = version + 1,
-            decision = $4::jsonb, updated_at = now()
+            decision = $4::jsonb,
+            routing_target_ticket_id = $6,
+            updated_at = now()
       where t.id = $1 and t.repository_id = $2 and t.state = 'pending_admission'
         and t.runtime_lease_id is not distinct from $5::uuid
         and not exists (
@@ -1203,6 +1231,7 @@ async function applyIgnoredDecision(
       messageIds,
       JSON.stringify(decision),
       ignoredGeneration?.leaseId ?? null,
+      routingTarget,
     ],
   );
   if ((updated.rowCount ?? 0) === 0) return;

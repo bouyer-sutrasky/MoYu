@@ -147,15 +147,26 @@ async function json(page, url, options = {}) {
 }
 
 async function startFakeChat(socketPath) {
+  const avatar = 'a'.repeat(64);
+  const sent = [];
+  const png = Buffer.from(
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Y9Z1n8AAAAASUVORK5CYII=',
+    'base64',
+  );
   const server = createServer((request, response) => {
     const url = new URL(request.url, 'http://chat.test');
+    if (url.pathname.includes('/images/')) {
+      response.setHeader('content-type', 'image/png');
+      response.end(png);
+      return;
+    }
     response.setHeader('content-type', 'application/json');
     if (url.pathname.endsWith('/profile')) {
       response.end(
         JSON.stringify({
           botName: 'MoYu 机器人',
-          userAvatar: null,
-          botAvatar: null,
+          userAvatar: avatar,
+          botAvatar: avatar,
         }),
       );
       return;
@@ -166,26 +177,32 @@ async function startFakeChat(socketPath) {
     }
     if (url.pathname.endsWith('/messages')) {
       if (request.method === 'POST') {
-        response.end(
-          JSON.stringify({
-            id: 1,
-            self: true,
-            text: '阶段 2 管理员 Chat',
-            image: null,
-            at: Date.now(),
-          }),
-        );
+        const chunks = [];
+        request.on('data', (chunk) => chunks.push(chunk));
+        request.on('end', () => {
+          let text = '阶段 2 管理员 Chat';
+          try {
+            const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+            if (typeof parsed.text === 'string' && parsed.text) text = parsed.text;
+          } catch {
+            // Keep the default text for a malformed body.
+          }
+          const message = { id: sent.length + 2, self: true, text, image: null, at: Date.now() };
+          sent.push(message);
+          response.end(JSON.stringify(message));
+        });
         return;
       }
       response.end(
         JSON.stringify({
           messages: [
             { id: 1, self: false, text: '管理员 Chat 已就绪', image: null, at: Date.now() - 1000 },
+            ...sent,
           ],
           hasOlder: false,
           busy: false,
           error: null,
-          profile: { botName: 'MoYu 机器人', userAvatar: null, botAvatar: null },
+          profile: { botName: 'MoYu 机器人', userAvatar: avatar, botAvatar: avatar },
         }),
       );
       return;
@@ -422,7 +439,29 @@ async function main() {
     await adminPage.getByLabel('机器人聊天').waitFor({ timeout: 15_000 });
     await adminPage.getByText('管理员 Chat 已就绪').waitFor({ timeout: 15_000 });
     checks.adminChat = true;
+    const chatText = '阶段 2 写入验收';
+    const chatWrite = await json(adminPage, '/api/v1/chat/messages', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ requestId: randomUUID(), text: chatText, image: null }),
+    });
+    assert(chatWrite.status === 200, `admin Chat write expected 200, got ${chatWrite.status}`);
+    const chatRead = await json(adminPage, '/api/v1/chat/messages');
+    assert(
+      chatRead.body.data.messages.some((message) => message.text === chatText),
+      'admin Chat write was not read back',
+    );
     await screenshot(adminPage, 'after-admin-chat-desktop-light.png');
+
+    // Cancelling the unlock closes the write surface again.
+    const relock = await json(adminPage, '/api/v1/auth/admin/lock', { method: 'POST' });
+    assert(relock.status === 200, `admin relock expected 200, got ${relock.status}`);
+    const afterLockWrite = await json(adminPage, '/api/v1/chat/messages', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ requestId: randomUUID(), text: 'should be refused', image: null }),
+    });
+    assert(afterLockWrite.status === 403, 'relocked admin Chat write was not refused');
 
     // Same browser, 换号 from a settings address: the administrator leaves, a
     // member signs in, and the old account's target query is cleared.
@@ -452,6 +491,16 @@ async function main() {
       'previous administrator Chat content survived the account switch',
     );
     checks.sameBrowserAccountSwitch = true;
+    const memberChatWrite = await json(adminPage, '/api/v1/chat/messages', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        requestId: randomUUID(),
+        text: 'member should be refused',
+        image: null,
+      }),
+    });
+    assert(memberChatWrite.status === 403, 'member Chat write was not refused');
     await screenshot(adminPage, 'after-switch-member-desktop-light.png');
 
     // A locked administrator session is still rejected before the agent.
@@ -460,6 +509,16 @@ async function main() {
     await login(adminLockedPage, afterBase, 'sutrasky');
     const lockedChat = await json(adminLockedPage, '/api/v1/chat/profile');
     assert(lockedChat.status === 403, `locked admin chat expected 403, got ${lockedChat.status}`);
+    const lockedChatWrite = await json(adminLockedPage, '/api/v1/chat/messages', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        requestId: randomUUID(),
+        text: 'locked should be refused',
+        image: null,
+      }),
+    });
+    assert(lockedChatWrite.status === 403, 'locked admin Chat write was not refused');
     checks.lockedAdminChatRejected = true;
 
     // A normal member lands on My Tasks with no Chat or SuperAgent entry.

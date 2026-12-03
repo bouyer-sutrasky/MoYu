@@ -22,9 +22,15 @@ const ROLLBACK_0026 = path.join(ROOT, 'packages/db/migrations/rollback/0026_brie
 const FORWARD_0026 = path.join(ROOT, 'packages/db/migrations/0026_brief_ink.sql');
 const ROLLBACK_0027 = path.join(ROOT, 'packages/db/migrations/rollback/0027_broken_naoko.down.sql');
 const FORWARD_0027 = path.join(ROOT, 'packages/db/migrations/0027_broken_naoko.sql');
+const ROLLBACK_0028 = path.join(
+  ROOT,
+  'packages/db/migrations/rollback/0028_routing_target.down.sql',
+);
+const FORWARD_0028 = path.join(ROOT, 'packages/db/migrations/0028_routing_target.sql');
 
 let hash0026 = '';
 let hash0027 = '';
+let hash0028 = '';
 const databases: TestDatabase[] = [];
 
 function runScript(database: TestDatabase, file: string, scriptHash: string) {
@@ -69,6 +75,9 @@ describe('0026 rollback guard and authorised purge path', () => {
       .digest('hex');
     hash0027 = createHash('sha256')
       .update(await readFile(FORWARD_0027))
+      .digest('hex');
+    hash0028 = createHash('sha256')
+      .update(await readFile(FORWARD_0028))
       .digest('hex');
   });
 
@@ -174,8 +183,34 @@ describe('0026 rollback guard and authorised purge path', () => {
       .then((result) => result.rows);
     expect(Number(remaining?.count)).toBe(0);
 
-    // Documented reverse order: 0027 first, then 0026. Stage 1 still needs
-    // 0025, so the stage-1 stop point is here; do not reverse 0025.
+    const [sourceConversation] = await database.db
+      .select({ id: conversations.id })
+      .from(conversations)
+      .limit(1);
+    const [routingTask] = await database.db
+      .execute<{ id: string }>(
+        sql`insert into task_links
+            (conversation_id, repository_id, state, base_branch, routing_target_ticket_id)
+          values (${sourceConversation!.id}, ${repository!.id}, 'not_accepted', 'main', 'pending-target')
+          returning id`,
+      )
+      .then((result) => result.rows);
+    const guardedRouting = runScript(database, ROLLBACK_0028, hash0028);
+    expect(guardedRouting.status).not.toBe(0);
+    expect(guardedRouting.stderr).toContain('Refusing to reverse 0028');
+    const stillReferenced = await database.db.execute<{ target: string | null }>(
+      sql`select routing_target_ticket_id as target from task_links where id = ${routingTask!.id}`,
+    );
+    expect(stillReferenced.rows[0]?.target).toBe('pending-target');
+    await database.db.execute(
+      sql`update task_links set routing_target_ticket_id = null where id = ${routingTask!.id}`,
+    );
+
+    // Documented reverse order: 0028, then 0027, then 0026. Stage 1 still
+    // needs 0025, so the stage-1 stop point is here; do not reverse 0025.
+    const routingDown = runScript(database, ROLLBACK_0028, hash0028);
+    expect(routingDown.stderr).toBe('');
+    expect(routingDown.status).toBe(0);
     const eventsDown = runScript(database, ROLLBACK_0027, hash0027);
     expect(eventsDown.stderr).toBe('');
     expect(eventsDown.status).toBe(0);
