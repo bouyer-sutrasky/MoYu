@@ -1,3 +1,11 @@
+## 2026-12-02 MoYu Chat 生产发布
+
+公网入口由 4310 提供。API、supervisor、dispatcher 的进程目录和制品哈希通过 verify-running 核验，current 指向 /opt/moyu-m6c/releases/b247e088ae32。公网首页、JS、CSS 已逐一匹配发布包，匿名访问 Chat 消息接口返回 401。
+
+独立机器人单元为 moyu-chat.service 和 moyu-chat.socket，使用 /run/moyu-chat.sock 与 API 通信。文字和图片使用 CommandCode DeepSeek V4.1 Flash。MoYu 站点上传限制为 9 MiB。复用上一版的 Superagent 制品，本次没有数据库迁移。
+
+上一版为 /opt/moyu-m6c/releases/387cf4b25e4d。一致备份在 /root/m6c-backups/M6C-CHAT-b247e08-20261202T021740Z/backup，八项 SHA-256 已通过验证。同级 nginx-before.conf 保存发布前站点配置。
+
 ## 0. 2026-12-01 现场快照
 
 - 公网 `https://moyu.sutrasky.com` 当前 nginx upstream 是 `127.0.0.1:4310`，由
