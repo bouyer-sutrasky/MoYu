@@ -94,8 +94,25 @@ export function registerEventRoutes(
       );
     };
 
+    const ensureActive = async (): Promise<boolean> => {
+      try {
+        if (await sessions.isActive(auth.session.id)) {
+          return true;
+        }
+      } catch {
+        // Fail closed: an unverifiable session must not receive more events.
+      }
+      close();
+      return false;
+    };
+
     const flush = async (): Promise<void> => {
       if (closed) {
+        return;
+      }
+      // Every push path (initial replay, bus wake-up, poll) revalidates the
+      // session, not only the polling timer.
+      if (!(await ensureActive())) {
         return;
       }
       if (flushing) {
@@ -166,21 +183,9 @@ export function registerEventRoutes(
 
     pollTimer = setInterval(() => {
       // Cross-process revocations (for example the operator recovery CLI) do
-      // not emit on this process's bus, so every poll also revalidates the
-      // session. Open streams stop within one poll interval instead of waiting
-      // for the 15s heartbeat.
-      void (async () => {
-        try {
-          const active = await sessions.isActive(auth.session.id);
-          if (!active) {
-            close();
-            return;
-          }
-          await flush();
-        } catch {
-          // Keep the stream; the durable cursor still covers a transient gap.
-        }
-      })();
+      // not emit on this process's bus, so polling calls the same authorized
+      // flush path. Open streams stop within one poll interval.
+      void flush();
     }, POLL_INTERVAL_MS);
     pollTimer.unref?.();
 

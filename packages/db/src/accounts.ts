@@ -210,7 +210,7 @@ export async function findAccountByLoginName(
  * configured repository and the legacy owner CLI). Falls back to the oldest row
  * for pre-migration databases and tests that only create a bare owner.
  */
-export async function findAdminOwner(database: Database): Promise<Owner | null> {
+export async function findAdminOwner(database: Pick<Database, 'select'>): Promise<Owner | null> {
   const [admin] = await database
     .select()
     .from(owners)

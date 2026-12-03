@@ -19,13 +19,13 @@
 | GET /api/v1/auth/state | 无 | 公开状态：`initialized`、管理员可用凭据数、`setupOpen`、`recoveryOpen`、`accountsEnabled`、RP ID/origin；不含凭据标识或账号清单 |
 | POST /api/v1/auth/accounts/login | `{loginName}` | 归一后解析固定账号。未开启登录验证时在持有鉴权锁的事务内复核策略并建立 `authMethod=name` 会话；已开启时返回该账号的 `{status:'passkey_required',ceremonyId,optionsJSON,account}`。未知、停用或未开放的账号 401；无可用凭据但要求验证时 409 |
 | POST /api/v1/auth/accounts/login/verify | `{ceremonyId,response}` | 消费 `purpose=login` 的挑战，校验该账号自己的凭据并建立 `authMethod=passkey` 会话；`/api/v1/auth/login/verify` 保留为同一处理器的兼容别名 |
-| POST /api/v1/auth/bootstrap/exchange | `{code}` | 原子消费短期码，发仅限注册的短期Cookie；账号来自绑定行，不再取首个 owner |
+| POST /api/v1/auth/bootstrap/exchange | `{code}` | 在鉴权锁内原子消费短期码并发仅限注册的短期Cookie；补发/恢复串行化，旧兑换不能在新码生效后写出 token；账号来自绑定行 |
 | POST /api/v1/auth/registration/options | `{label?}` | 需要有效绑定码，或已登录且该账号已有至少一个 Passkey（从设置追加）。首次启用必须走服务器绑定码。管理员从已登录会话追加时还要求当前会话已通过管理员 Passkey 解锁。挑战固定 `purpose=registration` |
 | POST /api/v1/auth/registration/verify | `{ceremonyId,response}` | 校验用户验证并原子登记该账号的凭据；绑定码路径同时完成绑定、建立 `authMethod=passkey` 会话并返回账号。会话路径的管理员同样要求已解锁 |
 | POST /api/v1/auth/admin/unlock/options | `{}` | 仅 `role=admin`；`{ceremonyId,optionsJSON}`，挑战固定 `purpose=admin_unlock` 并绑定当前 session id |
 | POST /api/v1/auth/admin/unlock/verify | `{ceremonyId,response}` | 仅管理员；挑战的账号、用途与 session id 必须全部匹配。成功后仅把 `sessions.admin_unlocked_at` 写入当前会话 |
 | POST /api/v1/auth/admin/lock | `{}` | 清除当前会话的管理员解锁状态 |
-| PUT /api/v1/auth/account/verification | `{required}` | 开启需要至少一个可用 Passkey，并撤销该账号全部 `authMethod=name` 会话（当前会话若是名字会话则同时登出）；关闭要求当前会话为 `authMethod=passkey` 且账号有可用凭据 |
+| PUT /api/v1/auth/account/verification | `{required}` | 开启需要至少一个可用 Passkey，并撤销该账号全部 `authMethod=name` 会话（当前会话若是名字会话则同时登出）；关闭在鉴权锁内复核当前会话仍为 `authMethod=passkey` 且账号仍有可用凭据，与定向恢复串行化 |
 | GET /api/v1/auth/me | 无 | 账号（`loginName`/`displayName`/`role`/`status`/`loginVerificationRequired`）、当前会话（含 `authMethod`）、凭据摘要、`adminUnlocked`、`adminUnlockable` |
 | POST /api/v1/auth/logout | 无 | 撤销当前session、清Cookie并清除管理员解锁 |
 | GET /api/v1/auth/sessions | 无 | 会话列表（含 `authMethod`），不返回原始令牌 |
@@ -43,7 +43,7 @@ Cookie：https origin 使用 `__Host-moyu_session` 与 `__Host-moyu_bootstrap`�
 - 绑定码与注册 token 都只存摘要，完成登记后 `bootstrap_codes.completed_at` 关闭该次绑定。用途为 `initial`（管理员首次）、`enrollment`（成员首次自愿启用）或 `recovery`（凭据全部撤销后的定向恢复），每行绑定一个 owner。签发新码只作废目标账号未完成的码/token，并与签发同事务。
 - `auth_challenges` 的 `owner_id`、`purpose`（`login`/`admin_unlock`/`registration`）与 `context` 在服务端绑定账号、用途和会话，不返回给浏览器；challenge 在验证前原子消费，用途不符、失败或重放都不会得到第二次成功。
 - WebAuthn 校验固定使用 `expectedChallenge`、`expectedOrigin`、`expectedRPID` 与 `requireUserVerification: true`。
-- 会话解析与 SSE 活性检查要求账号 `status=active`；SSE 每秒复核一次，跨进程的定向恢复会在约 1 秒内关闭目标连接，其他账号不受影响。
+- 会话解析与 SSE 活性检查要求账号 `status=active`；SSE 的初始回放、事件通知和每秒轮询都走同一授权检查，跨进程的定向恢复会在约 1 秒内关闭目标连接，恢复后发布的事件不会推送给它，其他账号不受影响。
 - 管理员管理接口（当前为 `/api/v1/repositories/:id/superagent/*`）要求 `role=admin` 且当前会话已有管理员 Passkey 解锁；普通成员即使知道地址也返回 403。管理员可用名字登录开发、合并和查看，但读设置前必须单独解锁。
 - 旧库只有一个无登录名的 owner 时，`auth:migrate` 原位映射为 `sutrasky`，保留 UUID、Passkey、个人仓库和历史；多个候选时停止且不写入，由部署者选择后再迁移。阶段 2 完成前保持多账号入口默认关闭，旧单 owner 特权路径不会被成员会话使用。
 

@@ -11,6 +11,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import {
   artifacts,
   authChallenges,
+  bootstrapCodes,
   findAccountByLoginName,
   migrateAccounts,
   owners,
@@ -22,8 +23,12 @@ import {
 } from '@moyu/db';
 
 import { buildApp } from '../../src/app';
-import { createBootstrapCode, recoverAccountAccess } from '../../src/auth/bootstrap';
-import { hashSecret } from '../../src/auth/crypto';
+import {
+  createBootstrapCode,
+  recoverAccountAccess,
+  resolveBootstrapToken,
+} from '../../src/auth/bootstrap';
+import { hashSecret, normalizeBootstrapCode } from '../../src/auth/crypto';
 import { AUTH_STATE_LOCK_KEY } from '../../src/auth/locks';
 import { loadConfig, type ApiConfig } from '../../src/config';
 import { cookiePair, createTestDatabase, type TestDatabase } from './helpers';
@@ -776,6 +781,56 @@ describe('stage 1 fixed accounts, login policy and administrator unlock', () => 
     });
   });
 
+  it('rejects a binding-code exchange that loses the race with reissue', async () => {
+    const target = await findAccountByLoginName(testDatabase.db, 'okarinQAQ');
+    if (!target) {
+      throw new Error('okarinQAQ account missing');
+    }
+    const code = await createBootstrapCode(testDatabase.db, config.bootstrapTtlMs, {
+      loginName: 'okarinQAQ',
+    });
+    const [codeRow] = await testDatabase.db
+      .select()
+      .from(bootstrapCodes)
+      .where(eq(bootstrapCodes.codeHash, hashSecret(normalizeBootstrapCode(code.code))));
+    if (!codeRow) {
+      throw new Error('binding code row missing');
+    }
+
+    const control = new Client({ connectionString: testDatabase.url });
+    await control.connect();
+    let exchangeStatus = 0;
+    try {
+      await control.query('begin');
+      await control.query('select pg_advisory_xact_lock($1::bigint)', [AUTH_STATE_LOCK_KEY]);
+      const pending = app.inject({
+        method: 'POST',
+        url: '/api/v1/auth/bootstrap/exchange',
+        payload: { code: code.code },
+      });
+      await waitForAdvisoryWaiter(control);
+      // Simulate a reissue/recovery that invalidates the code while the
+      // exchange is waiting for the lock.
+      await control.query('update bootstrap_codes set expires_at = now() where id = $1', [
+        codeRow.id,
+      ]);
+      await control.query('commit');
+      const response = await pending;
+      exchangeStatus = response.statusCode;
+    } finally {
+      await control.query('rollback').catch(() => undefined);
+      await control.end();
+    }
+    expect(exchangeStatus).toBe(401);
+    const [after] = await testDatabase.db
+      .select()
+      .from(bootstrapCodes)
+      .where(eq(bootstrapCodes.id, codeRow.id));
+    expect(after?.tokenHash).toBeNull();
+    expect(after?.consumedAt).toBeNull();
+    expect(await resolveBootstrapToken(testDatabase.db, 'unused-token')).toBeNull();
+  });
+
   it('rejects a binding registration whose token was reissued while verification ran', async () => {
     const target = await findAccountByLoginName(testDatabase.db, 'IceLindesy666');
     if (!target) {
@@ -893,6 +948,62 @@ describe('stage 1 fixed accounts, login policy and administrator unlock', () => 
       .from(passkeyCredentials)
       .where(eq(passkeyCredentials.ownerId, target.id));
     expect(afterSuccess).toHaveLength(1);
+  });
+
+  it('rejects disabling verification after recovery revokes the session and passkey', async () => {
+    await testDatabase.db
+      .update(owners)
+      .set({ loginVerificationRequired: true })
+      .where(eq(owners.id, member.id));
+    const challenged = await loginByName('Xero-Blip');
+    const ceremonyId = (challenged.body.data as { ceremonyId: string }).ceremonyId;
+    const ceremony = await challengeRow(ceremonyId);
+    const passkeyLogin = await app.inject({
+      method: 'POST',
+      url: '/api/v1/auth/accounts/login/verify',
+      payload: {
+        ceremonyId,
+        response: signAssertion(config, {
+          challenge: ceremony.challenge,
+          passkey: memberPasskey,
+        }),
+      },
+    });
+    expect(passkeyLogin.statusCode).toBe(200);
+    const passkeyCookie = cookiePair(passkeyLogin.headers['set-cookie']);
+
+    const control = new Client({ connectionString: testDatabase.url });
+    await control.connect();
+    let disableStatus = 0;
+    try {
+      await control.query('begin');
+      await control.query('select pg_advisory_xact_lock($1::bigint)', [AUTH_STATE_LOCK_KEY]);
+      const pending = app.inject({
+        method: 'PUT',
+        url: '/api/v1/auth/account/verification',
+        headers: { cookie: passkeyCookie },
+        payload: { required: false },
+      });
+      await waitForAdvisoryWaiter(control);
+      // Simulate auth:recover committing while the disable request waits.
+      await control.query(
+        'update passkey_credentials set revoked_at = now() where owner_id = $1 and revoked_at is null',
+        [member.id],
+      );
+      await control.query('update sessions set revoked_at = now() where owner_id = $1', [
+        member.id,
+      ]);
+      await control.query('commit');
+      const response = await pending;
+      disableStatus = response.statusCode;
+    } finally {
+      await control.query('rollback').catch(() => undefined);
+      await control.end();
+    }
+
+    expect(disableStatus).toBe(401);
+    const [ownerRow] = await testDatabase.db.select().from(owners).where(eq(owners.id, member.id));
+    expect(ownerRow?.loginVerificationRequired).toBe(true);
   });
 
   it('revokes sessions and closes protected attachment access immediately', async () => {

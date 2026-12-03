@@ -256,57 +256,73 @@ export async function exchangeBootstrapCode(
     throw ApiProblem.unauthorized('Invalid or expired binding code');
   }
 
-  const [row] = await database
-    .update(bootstrapCodes)
-    .set({ consumedAt: sql`now()` })
-    .where(
-      and(
-        eq(bootstrapCodes.codeHash, hashSecret(normalized)),
-        isNull(bootstrapCodes.consumedAt),
-        sql`${bootstrapCodes.expiresAt} > now()`,
-      ),
-    )
-    .returning();
+  return database.transaction(async (transaction) => {
+    // Reissue and recovery invalidate outstanding codes/tokens under this same
+    // lock. Holding it across consumption and token issuance means an exchange
+    // either finishes first and is then invalidated, or runs after the code was
+    // invalidated and cannot mint a token.
+    await lockAuthState(transaction);
 
-  if (!row) {
-    throw ApiProblem.unauthorized('Invalid or expired binding code');
-  }
+    const [row] = await transaction
+      .update(bootstrapCodes)
+      .set({ consumedAt: sql`now()` })
+      .where(
+        and(
+          eq(bootstrapCodes.codeHash, hashSecret(normalized)),
+          isNull(bootstrapCodes.consumedAt),
+          sql`${bootstrapCodes.expiresAt} > now()`,
+        ),
+      )
+      .returning();
 
-  // Legacy `initial` rows created before accounts existed had no owner id.
-  const account = row.ownerId
-    ? (await database.select().from(owners).where(eq(owners.id, row.ownerId)).limit(1)).at(0)
-    : await findAdminOwner(database);
-  if (!account) {
-    throw ApiProblem.unauthorized('Binding code is not bound to an account');
-  }
-  if (account.status !== 'active') {
-    throw ApiProblem.unauthorized('This account is disabled');
-  }
-  if (row.purpose === 'initial' && account.role !== 'admin') {
-    throw ApiProblem.conflict('Only the administrator uses the initial binding entry');
-  }
-  if ((await activeCredentialCountFor(database, account.id)) > 0) {
-    throw ApiProblem.conflict('This account already has an active passkey');
-  }
+    if (!row) {
+      throw ApiProblem.unauthorized('Invalid or expired binding code');
+    }
 
-  const token = randomToken(32);
-  const registrationExpiresAt = new Date(Date.now() + input.ttlMs);
-  const [updated] = await database
-    .update(bootstrapCodes)
-    .set({
-      tokenHash: hashSecret(token),
-      tokenExpiresAt: registrationExpiresAt,
-      requestIp: input.requestIp ?? null,
-      ownerId: account.id,
-    })
-    .where(and(eq(bootstrapCodes.id, row.id), isNull(bootstrapCodes.completedAt)))
-    .returning();
+    // Legacy `initial` rows created before accounts existed had no owner id.
+    const account = row.ownerId
+      ? (await transaction.select().from(owners).where(eq(owners.id, row.ownerId)).limit(1)).at(0)
+      : await findAdminOwner(transaction);
+    if (!account) {
+      throw ApiProblem.unauthorized('Binding code is not bound to an account');
+    }
+    if (account.status !== 'active') {
+      throw ApiProblem.unauthorized('This account is disabled');
+    }
+    if (row.purpose === 'initial' && account.role !== 'admin') {
+      throw ApiProblem.conflict('Only the administrator uses the initial binding entry');
+    }
+    if ((await activeCredentialCountFor(transaction, account.id)) > 0) {
+      throw ApiProblem.conflict('This account already has an active passkey');
+    }
 
-  if (!updated) {
-    throw ApiProblem.conflict('Binding code was already completed');
-  }
+    const token = randomToken(32);
+    const registrationExpiresAt = new Date(Date.now() + input.ttlMs);
+    const [updated] = await transaction
+      .update(bootstrapCodes)
+      .set({
+        tokenHash: hashSecret(token),
+        tokenExpiresAt: registrationExpiresAt,
+        requestIp: input.requestIp ?? null,
+        ownerId: account.id,
+      })
+      .where(
+        and(
+          eq(bootstrapCodes.id, row.id),
+          isNull(bootstrapCodes.completedAt),
+          // A newer reissue/recovery in another process may already have set a
+          // past token expiry; never overwrite that invalidation.
+          sql`(${bootstrapCodes.tokenExpiresAt} is null or ${bootstrapCodes.tokenExpiresAt} > now())`,
+        ),
+      )
+      .returning();
 
-  return { row: updated, token, registrationExpiresAt, account };
+    if (!updated) {
+      throw ApiProblem.conflict('Binding code was already completed or invalidated');
+    }
+
+    return { row: updated, token, registrationExpiresAt, account };
+  });
 }
 
 export async function resolveBootstrapToken(

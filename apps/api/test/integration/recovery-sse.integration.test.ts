@@ -3,6 +3,7 @@ import type { FastifyInstance } from 'fastify';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 
 import {
+  appendEvent,
   findAccountByLoginName,
   migrateAccounts,
   sessions as sessionRows,
@@ -14,30 +15,44 @@ import { recoverAccountAccess } from '../../src/auth/bootstrap';
 import { sessionCookieName } from '../../src/auth/cookies';
 import { SessionService } from '../../src/auth/sessions';
 import { loadConfig, type ApiConfig } from '../../src/config';
-import { createAppEventBus } from '../../src/events/bus';
+import { createAppEventBus, type AppEventBus } from '../../src/events/bus';
+import { eventToWorkspaceEvent } from '../../src/events/format';
 import { createTestDatabase, type TestDatabase } from './helpers';
 import { seedPasskey } from './webauthn';
 
-async function readUntilClose(response: Response, timeoutMs = 8000): Promise<boolean> {
+const decoder = new TextDecoder();
+
+/**
+ * Reads until the server closes the stream, returning the text it received and
+ * whether the close happened before the timeout.
+ */
+async function readUntilClose(
+  response: Response,
+  timeoutMs: number,
+): Promise<{ closed: boolean; text: string }> {
   const reader = response.body?.getReader();
   if (!reader) {
-    return true;
+    return { closed: true, text: '' };
   }
+  const startedAt = Date.now();
+  let text = '';
   let timer: NodeJS.Timeout | undefined;
   try {
-    return await Promise.race([
+    const closed = await Promise.race([
       (async () => {
         for (;;) {
-          const { done } = await reader.read();
+          const { value, done } = await reader.read();
           if (done) {
             return true;
           }
+          text += decoder.decode(value);
         }
       })(),
       new Promise<boolean>((resolve) => {
         timer = setTimeout(() => resolve(false), timeoutMs);
       }),
     ]);
+    return { closed, text: `${text}\n__elapsed_ms=${Date.now() - startedAt}` };
   } finally {
     if (timer) {
       clearTimeout(timer);
@@ -46,43 +61,41 @@ async function readUntilClose(response: Response, timeoutMs = 8000): Promise<boo
   }
 }
 
-/**
- * Returns true while the stream is still open. A timeout or any chunk means the
- * connection was not closed; a clean `done` means the server ended it.
- */
-async function streamStaysOpen(
+async function readUntilContains(
   response: Response,
-  controller: AbortController,
-  waitMs = 2500,
-): Promise<boolean> {
+  marker: string,
+  timeoutMs: number,
+): Promise<string> {
   const reader = response.body?.getReader();
   if (!reader) {
-    return false;
+    throw new Error('SSE response has no body');
   }
+  let text = '';
   let timer: NodeJS.Timeout | undefined;
   try {
-    const outcome = await Promise.race([
-      reader.read().then((result) => (result.done ? 'closed' : 'data')),
-      new Promise<'open'>((resolve) => {
-        timer = setTimeout(() => resolve('open'), waitMs);
+    await Promise.race([
+      (async () => {
+        for (;;) {
+          const { value, done } = await reader.read();
+          if (done) {
+            return;
+          }
+          text += decoder.decode(value);
+          if (text.includes(marker)) {
+            return;
+          }
+        }
+      })(),
+      new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, timeoutMs);
       }),
     ]);
-    return outcome !== 'closed';
-  } catch (error) {
-    if ((error as { name?: string }).name === 'AbortError') {
-      return true;
-    }
-    throw error;
+    return text;
   } finally {
     if (timer) {
       clearTimeout(timer);
     }
-    controller.abort();
-    try {
-      reader.releaseLock();
-    } catch {
-      // The aborted reader is already releasing.
-    }
+    reader.releaseLock();
   }
 }
 
@@ -91,6 +104,7 @@ describe('operator recovery closes only the target SSE stream', () => {
   let app: FastifyInstance;
   let config: ApiConfig;
   let service: SessionService;
+  let eventBus: AppEventBus;
   let admin: Owner;
   let member: Owner;
   let adminCookie: string;
@@ -118,7 +132,8 @@ describe('operator recovery closes only the target SSE stream', () => {
       WEBAUTHN_RP_ID: '127.0.0.1',
       AUTH_ACCOUNTS_ENABLED: 'true',
     });
-    service = new SessionService(testDatabase.db, config.sessionTtlMs, createAppEventBus());
+    eventBus = createAppEventBus();
+    service = new SessionService(testDatabase.db, config.sessionTtlMs, eventBus);
     const adminSession = await service.create({
       ownerId: admin.id,
       authMethod: 'name',
@@ -133,7 +148,7 @@ describe('operator recovery closes only the target SSE stream', () => {
     memberCookie = `${sessionCookieName(config)}=${memberSession.token}`;
     memberSessionId = memberSession.session.id;
 
-    app = buildApp({ config, database: testDatabase.db });
+    app = buildApp({ config, database: testDatabase.db, eventBus });
     await app.listen({ port: 0, host: '127.0.0.1' });
     const address = app.server.address();
     if (!address || typeof address === 'string') {
@@ -147,7 +162,7 @@ describe('operator recovery closes only the target SSE stream', () => {
     await testDatabase?.drop();
   });
 
-  it('closes the recovered account stream promptly and keeps other accounts live', async () => {
+  it('drops a post-recovery event on the target stream and keeps other accounts live', async () => {
     const memberController = new AbortController();
     const adminResponse = await fetch(`${baseUrl}/api/v1/events`, {
       headers: { cookie: adminCookie, accept: 'text/event-stream' },
@@ -165,13 +180,43 @@ describe('operator recovery closes only the target SSE stream', () => {
     });
     expect(recovery.code.purpose).toBe('recovery');
 
-    const adminClosed = await readUntilClose(adminResponse, 5000);
-    expect(adminClosed).toBe(true);
+    // Publish through the bus immediately after recovery. The target stream's
+    // bus-triggered flush must revalidate and close without writing this event.
+    const marker = `post-recovery-${Date.now()}`;
+    const row = await testDatabase.db.transaction(async (transaction) =>
+      appendEvent(transaction, {
+        type: 'task.progress',
+        source: 'test',
+        payload: {
+          ticketId: 'ticket-recovery-sse',
+          text: marker,
+          at: new Date().toISOString(),
+        },
+      }),
+    );
+    if (!row) {
+      throw new Error('event insert returned no row');
+    }
+    const event = eventToWorkspaceEvent(row);
+    if (!event) {
+      throw new Error('event did not validate as a workspace event');
+    }
+    eventBus.publishWorkspaceEvent(event);
+
+    const adminResult = await readUntilClose(adminResponse, 3000);
+    expect(adminResult.closed).toBe(true);
+    expect(adminResult.text).not.toContain(marker);
+    const elapsed = Number(
+      /__elapsed_ms=(\d+)/.exec(adminResult.text)?.[1] ?? Number.MAX_SAFE_INTEGER,
+    );
+    expect(elapsed).toBeLessThan(3000);
 
     if (!(await service.isActive(memberSessionId))) {
       throw new Error('member session unexpectedly became inactive');
     }
-    expect(await streamStaysOpen(memberResponse, memberController)).toBe(true);
+    const memberText = await readUntilContains(memberResponse, marker, 5000);
+    expect(memberText).toContain(marker);
+    memberController.abort();
 
     const [adminSessionRow] = await testDatabase.db
       .select()

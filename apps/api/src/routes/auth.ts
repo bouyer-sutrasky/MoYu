@@ -609,52 +609,77 @@ export function registerAuthRoutes(
         throw ApiProblem.unauthorized();
       }
       const input = parseInput(accountVerificationInputSchema, request.body);
-      const credentials = await activeCredentials(database, auth.owner.id);
 
       if (input.required) {
-        if (credentials.length === 0) {
-          throw ApiProblem.conflict(
-            'Register a passkey from a server binding code before requiring login verification',
-          );
-        }
-        const revoked = await database.transaction(async (transaction) => {
+        const outcome = await database.transaction(async (transaction) => {
+          // Session and credential state are re-read under the same lock that
+          // operator recovery uses, so a revoked session cannot change policy.
           await lockAuthState(transaction);
+          const authorized = await sessionService.resolveActiveById(transaction, auth.session.id);
+          if (!authorized) {
+            throw ApiProblem.unauthorized('Signed-in session is no longer authorized');
+          }
+          const active = await activeCredentials(transaction, authorized.owner.id);
+          if (active.length === 0) {
+            throw ApiProblem.conflict(
+              'Register a passkey from a server binding code before requiring login verification',
+            );
+          }
           await transaction
             .update(owners)
             .set({ loginVerificationRequired: true, updatedAt: sql`now()` })
-            .where(eq(owners.id, auth.owner.id));
-          return sessionService.revokeNameSessions(auth.owner.id, transaction);
+            .where(eq(owners.id, authorized.owner.id));
+          const revoked = await sessionService.revokeNameSessions(authorized.owner.id, transaction);
+          return {
+            revoked,
+            signedOut: authorized.session.authMethod === 'name',
+            owner: authorized.owner,
+          };
         });
-        sessionService.announceRevokedSessions(revoked);
-        const signedOut = auth.session.authMethod === 'name';
-        if (signedOut) {
+        sessionService.announceRevokedSessions(outcome.revoked);
+        if (outcome.signedOut) {
           clearSessionCookie(reply, config);
         }
         request.log.info(
           {
             event: 'auth.login_verification_enabled',
-            account: auth.owner.loginName,
-            revokedSessions: revoked.length,
+            account: outcome.owner.loginName,
+            revokedSessions: outcome.revoked.length,
           },
           'login verification enabled and name sessions revoked',
         );
         return sendData(reply, request, {
           loginVerificationRequired: true,
-          sessionsRevoked: revoked.length,
-          signedOut,
+          sessionsRevoked: outcome.revoked.length,
+          signedOut: outcome.signedOut,
         });
       }
 
-      // Disabling verification requires proof of a passkey, not merely a typed name.
-      if (auth.session.authMethod !== 'passkey' || credentials.length === 0) {
-        throw ApiProblem.forbidden('Sign in with a passkey before disabling login verification');
-      }
-      await database
-        .update(owners)
-        .set({ loginVerificationRequired: false, updatedAt: sql`now()` })
-        .where(eq(owners.id, auth.owner.id));
+      // Disabling verification requires a live passkey-authenticated session and
+      // a valid credential, re-read inside the policy write transaction.
+      const owner = await database.transaction(async (transaction) => {
+        await lockAuthState(transaction);
+        const authorized = await sessionService.resolveActiveById(transaction, auth.session.id);
+        if (!authorized) {
+          throw ApiProblem.unauthorized('Signed-in session is no longer authorized');
+        }
+        if (authorized.session.authMethod !== 'passkey') {
+          throw ApiProblem.forbidden('Sign in with a passkey before disabling login verification');
+        }
+        const active = await activeCredentials(transaction, authorized.owner.id);
+        if (active.length === 0) {
+          throw ApiProblem.forbidden(
+            'A valid passkey is required before disabling login verification',
+          );
+        }
+        await transaction
+          .update(owners)
+          .set({ loginVerificationRequired: false, updatedAt: sql`now()` })
+          .where(eq(owners.id, authorized.owner.id));
+        return authorized.owner;
+      });
       request.log.info(
-        { event: 'auth.login_verification_disabled', account: auth.owner.loginName },
+        { event: 'auth.login_verification_disabled', account: owner.loginName },
         'login verification disabled',
       );
       return sendData(reply, request, {
