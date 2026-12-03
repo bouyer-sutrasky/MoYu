@@ -212,7 +212,7 @@ function candidateSql(input: {
         ) as completed_at
       from task_links t
       join conversations c on c.id = t.conversation_id and c.owner_id = ${input.ownerId}
-      join repositories r on r.id = t.repository_id and r.owner_id = ${input.ownerId}
+      join repositories r on r.id = t.repository_id and (r.owner_id = ${input.ownerId} or exists (select 1 from organization_members om where om.organization_id = r.organization_id and om.owner_id = ${input.ownerId}))
       left join repository_instances i on i.repository_id = t.repository_id
       where t.state = 'completed'
         ${repositoryFilter}

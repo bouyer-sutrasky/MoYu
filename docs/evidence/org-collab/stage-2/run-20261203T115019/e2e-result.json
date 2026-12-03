@@ -1,0 +1,37 @@
+{
+  "runAt": "2026-12-03T11:50:42.435Z",
+  "afterPort": 4412,
+  "beforePort": 4414,
+  "checks": {
+    "adminRegistered": true,
+    "adminLockedChatEntry": true,
+    "adminUnlock": true,
+    "repositoryBinding": true,
+    "adminChat": true,
+    "lockedAdminChatRejected": true,
+    "memberMyTasks": true,
+    "memberChatTabAbsent": true,
+    "memberManagementRejected": true,
+    "sharedRepositoryId": true,
+    "memberPrivateDiscussion": true,
+    "crossAccountIsolation": true,
+    "teamActivityVisible": true,
+    "beforeWorkbench": true
+  },
+  "screenshots": [
+    "after-admin-locked-desktop-light.png",
+    "after-team-unbound-desktop-light.png",
+    "after-team-bound-desktop-light.png",
+    "after-admin-chat-desktop-light.png",
+    "after-my-tasks-member-desktop-light.png",
+    "after-team-published-member-desktop-light.png",
+    "after-my-tasks-member-mobile-light.png",
+    "after-account-drawer-mobile-light.png",
+    "after-team-published-desktop-dark.png",
+    "after-my-tasks-member-desktop-dark.png",
+    "before-work-admin-desktop-light.png",
+    "before-work-admin-desktop-dark.png",
+    "before-member-sidebar-desktop-light.png",
+    "before-work-drawer-mobile-light.png"
+  ]
+}

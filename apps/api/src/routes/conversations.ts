@@ -47,7 +47,7 @@ import {
 import type { Authenticate } from '../auth/guards';
 import type { ApiConfig } from '../config';
 import { toConversationSummary, toMessage } from '../domain/serialize';
-import { ensureConfiguredRepository, findOwnedRepository } from '../domain/repositories';
+import { ensureConfiguredRepository, findAccessibleRepository } from '../domain/repositories';
 import { assertExecutionPrepared, requestWake } from '../domain/instances';
 import { lockRepositoryForAdmission } from '../domain/repository-removal';
 import {
@@ -494,7 +494,11 @@ export function registerConversationRoutes(
       eq(conversations.ownerId, auth.owner.id),
     ];
     if (query.repositoryId) {
-      const repository = await findOwnedRepository(database, auth.owner.id, query.repositoryId);
+      const repository = await findAccessibleRepository(
+        database,
+        auth.owner.id,
+        query.repositoryId,
+      );
       if (!repository) {
         throw ApiProblem.notFound('Repository not found');
       }
@@ -597,7 +601,7 @@ export function registerConversationRoutes(
       throw ApiProblem.invalid('Chat conversations are not part of Work');
     }
     await ensureConfiguredRepository(database, config);
-    const repository = await findOwnedRepository(database, auth.owner.id, input.repositoryId);
+    const repository = await findAccessibleRepository(database, auth.owner.id, input.repositoryId);
     if (!repository) {
       throw ApiProblem.notFound('Repository not found');
     }
@@ -902,7 +906,11 @@ export function registerConversationRoutes(
       repository: sourceRepository,
     } = await loadOwnedTask(database, auth.owner.id, params.id ?? '');
     const inheritance = await taskInheritance(database, task, sourceConversation);
-    const targetRepository = await findOwnedRepository(database, auth.owner.id, input.repositoryId);
+    const targetRepository = await findAccessibleRepository(
+      database,
+      auth.owner.id,
+      input.repositoryId,
+    );
     if (!targetRepository) throw ApiProblem.notFound('Repository not found');
     await assertExecutionPrepared(database, config, targetRepository);
     const baseCommit =
@@ -1143,7 +1151,7 @@ export function registerConversationRoutes(
         task.state === 'pending_admission' &&
         !input.replyToMessageId
       ) {
-        const repository = await findOwnedRepository(
+        const repository = await findAccessibleRepository(
           database,
           auth.owner.id,
           conversation.repositoryId,
@@ -1210,7 +1218,7 @@ export function registerConversationRoutes(
         task.state === 'pending_admission' &&
         !input.replyToMessageId
       ) {
-        const repository = await findOwnedRepository(
+        const repository = await findAccessibleRepository(
           database,
           auth.owner.id,
           conversation.repositoryId,
@@ -1421,7 +1429,7 @@ export function registerConversationRoutes(
             }
             if (merged) {
               if (merged.event) publish(merged.event);
-              const targetRepository = await findOwnedRepository(
+              const targetRepository = await findAccessibleRepository(
                 database,
                 auth.owner.id,
                 candidate.conversation.repositoryId,
@@ -1564,7 +1572,7 @@ export function registerConversationRoutes(
       if (created.event) {
         publish(created.event);
       }
-      const wakeRepository = await findOwnedRepository(
+      const wakeRepository = await findAccessibleRepository(
         database,
         auth.owner.id,
         conversation.repositoryId,
@@ -1632,7 +1640,7 @@ export function registerConversationRoutes(
         throw ApiProblem.unauthorized();
       }
       const params = request.params as { id?: string };
-      const repository = await findOwnedRepository(database, auth.owner.id, params.id ?? '');
+      const repository = await findAccessibleRepository(database, auth.owner.id, params.id ?? '');
       if (!repository) {
         throw ApiProblem.notFound('Repository not found');
       }

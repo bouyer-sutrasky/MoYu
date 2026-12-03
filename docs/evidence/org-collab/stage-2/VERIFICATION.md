@@ -1,0 +1,64 @@
+# 阶段 2 验证记录
+
+环境：Node.js `24.22.2`、pnpm `11.7.0`、隔离 PostgreSQL 16.x（`TEST_DATABASE_ADMIN_URL`）、
+Playwright 1.56.1 Chromium + CDP 虚拟认证器。基线：
+`main@4b6a6b9e738046bc9750053897aecfe22fc00e19`。所有集成测试创建并删除独立数据库，不使用 mock
+作为真实链路证据。
+
+| 命令 | 结果 |
+| --- | --- |
+| `pnpm check` | 通过：ESLint（仅 1 条既有 warning）、Prettier、全仓 typecheck、包内单元测试与脚本测试（Web 31、API 28、dispatcher 7、contracts 26、runtime-client 13、supervisor 153、脚本 66） |
+| `pnpm build` | 通过：Web、API、dispatcher、supervisor 全部构建 |
+| `pnpm test:integration` | 通过：db 67、API 175、dispatcher 125（1 skip）、supervisor 4，全部在真实 PostgreSQL |
+| `node scripts/e2e-stage2.mjs` | 通过：见 `docs/evidence/org-collab/stage-2/`，14 张桌面/手机、浅色/深色 Before/After 截图与 `e2e-result.json` |
+| `pnpm test:e2e`（阶段 1 回归，隔离数据库与本地回环） | 通过：首次绑定、五账号登录、Passkey 开启与登录、管理员解锁、会话撤销关闭 SSE、撤销后附件 401、登出与定向恢复等检查全部为 true |
+
+## 新增/修改测试覆盖
+
+`apps/api/test/integration/organizations.integration.test.ts`（8 项）：
+
+1. 五个固定账号都看到同一个组织、5 名成员、未绑定时 `repository:null`，管理员/成员角色正确。
+2. 未解锁管理员、普通成员绑定被 403；个人仓库被 422；已解锁管理员绑定组织仓库成功且原位复用
+   同一仓库行，保留原有 `bridgeUrl`/凭据引用；重复绑定幂等；换另一个 GitHub 组织返回 409。
+3. 五个账号的仓库列表包含同一个共享仓库 ID 和 `organizationId`；管理员个人仓库不进入成员列表，
+   成员访问其运行态返回 404。
+4. 团队动态空状态；只有公开投影；按 Issue 聚合、待审查优先、分页不重不漏。
+5. 普通成员可在共享仓库发起「先讨论」；另一成员看不到该会话。
+6. 另一账号读取私聊详情、消息、附件下载、任务控制、历史搜索、活动中心和 SSE 回放均被拒绝；
+   已发布团队动态对该成员可见，但响应不含私聊标题/正文。
+7. 普通成员与未解锁管理员的 Chat 403；已解锁管理员通过授权门（测试环境 chat agent 未配置时
+   为 503，不再是 403）；普通成员读取 Superagent 设置 403。
+8. 组织成员 seed 恰好 5 条，组织行恰好 1 条。
+
+`packages/db` 测试同步更新：迁移表清单包含三个新表；0025 回退测试先逆序回退 0026 再回退 0025，
+并验证重新迁移恢复。
+
+## 浏览器验收（`e2e-result.json`）
+
+- 管理员首次绑定 Passkey；未解锁时 Chat 入口带锁；团队动态显示「等待管理员绑定仓库」；
+  点击解锁按钮完成 WebAuthn 后出现绑定表单。
+- 已解锁管理员绑定 `acme/widgets`；接口回读共享仓库行、`organizationId` 与 GitHub 组织数字 ID。
+- 管理员进入 Chat，聊天机器人返回就绪消息；另开未解锁管理员会话调用 Chat API 返回 403。
+- 普通成员登录进入「我的任务」，无 Chat 页签；Chat 与绑定接口 403。
+- 五个账号看到同一个共享仓库 ID；普通成员发起私人讨论成功；另一个普通成员读详情 404、
+  历史搜索为空。
+- 发布投影写入后，普通成员与深色主题页面都能看到该 Issue/PR 行，页面文本不含私人讨论内容。
+- 手机 390×844：我的任务页、打开导航抽屉后的当前账号与「换号」。
+- Before 使用阶段 1 基线的真实构建和独立数据库；桌面浅色/深色与手机浅色均抓取同一账号、
+  同一视口、同一主题的界面。
+
+## 证据位置
+
+- 截图与运行 JSON：`docs/evidence/org-collab/stage-2/run-<timestamp>/`。
+- 本轮运行：以 `docs/evidence/org-collab/stage-2/README.md` 链接的目录为准。
+
+## 未验证项
+
+- 真实设备（硬件安全密钥/平台 Passkey）仍需所有者在最终 HTTPS 域名补验；自动化只使用
+  Playwright + CDP 虚拟认证器。
+- 正式目标仓库、GitHub App 安装身份与真实组织绑定属于阶段 3 前置条件；本阶段用受控 `gh` 脚本
+  验证数字 ID、组织类型、个人仓库拒绝和数字 ID 冲突路径。
+- 生产 `AUTH_ACCOUNTS_ENABLED` 保持默认关闭，未在生产部署开启五账号入口；本阶段只在隔离环境
+  验证。
+- 机器人创建 Issue/PR 的真实闭环仍由阶段 3 实现；团队动态的公开投影由阶段 3 写入，本阶段验证
+  展示契约、排序、空状态和隔离。

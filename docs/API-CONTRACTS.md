@@ -48,6 +48,22 @@ Cookie：https origin 使用 `__Host-moyu_session` 与 `__Host-moyu_bootstrap`�
 - 管理员管理接口（当前为 `/api/v1/repositories/:id/superagent/*`）要求 `role=admin` 且当前会话已有管理员 Passkey 解锁；普通成员即使知道地址也返回 403。管理员可用名字登录开发、合并和查看，但读设置前必须单独解锁。
 - 旧库只有一个无登录名的 owner 时，`auth:migrate` 原位映射为 `sutrasky`，保留 UUID、Passkey、个人仓库和历史；多个候选时停止且不写入，由部署者选择后再迁移。阶段 2 完成前保持多账号入口默认关闭，旧单 owner 特权路径不会被成员会话使用。
 
+## 阶段 2 组织、团队动态与访问边界
+
+阶段 2 在 `0026_brief_ink` 迁移中增加 `organizations`、`organization_members`、`organization_publications`，并为 `repositories` 增加可空的 `organization_id`。五个固定账号由 `auth:migrate`（以及 API 启动时的可重复 seed）加入同一个组织 `back in panheadGG`。其中一个仓库行可通过 `organization_id` 变成共享仓库：所有成员复用同一行、同一运行实例与同一执行名额；未绑定仓库时组织存在但 `repository=null`，界面显示「等待管理员绑定仓库」。个人仓库（`organization_id=null`）保持原有的 owner 范围。
+
+| 接口 | 请求 | 响应/约束 |
+| --- | --- | --- |
+| GET /api/v1/organizations | 无 | 当前账号所属组织：`id`、`displayName`、GitHub 组织 login/数字 ID、当前成员角色、成员名单（uuid/loginName/displayName/role）与绑定仓库摘要（`id/fullName/githubRepositoryId/defaultBranch/status`）；非成员看不到该组织。 |
+| POST /api/v1/organizations/:id/repository | `{fullName}` | 仅 `role=admin` 且当前会话已用管理员 Passkey 解锁；服务端调用 GitHub 读取仓库，要求 owner 是 GitHub 组织，保存并比对组织数字 ID（后续绑定不能改到另一组织）。同名仓库行原位复用并设置 `organization_id`，不新建第二行/实例；个人仓库、非组织仓库、已绑定其它组织或数字 ID 不一致返回 409/422。 |
+| GET /api/v1/organizations/:id/activity | `cursor`/`limit` | 仅组织成员。只读取 `organization_publications` 中已发布的 Issue/PR 字段，按 Issue 聚合，`pr_state=open`（待审查）排在 merged/closed 之前，再按更新时间倒序。空团队动态返回 `items: []`、`empty: true`。不 join 会话、任务、消息或附件，因此共享 PR 行不会带出私人任务资料。`organization_publications` 由阶段 3 的发布流程写入；阶段 2 只提供契约、排序、分页与空状态。 |
+
+访问边界（服务端逐请求判断，客户端隐藏只作 UX）：仓库读取/运行控制、会话与消息、草稿附件、附件下载/撤销、历史搜索、活动中心、清理候选、SSE 回放与实时事件都先要求对象 owner 匹配；涉及仓库时再要求 `repositories.owner_id=当前账号` 或当前账号是 `organization_id` 的有效成员。非成员即使知道 UUID 也得到与不存在相同的 404。SSE 只发送当前账号自己的会话/任务事件，以及当前账号可访问仓库的仓库级事件；不要用浏览器传来的账号名或正文署名推导权限。
+
+`/api/v1/chat/*` 的全部读写和 `/api/v1/repositories/:id/superagent/*` 管理接口统一使用管理员守卫：`role=admin` 且当前 session 的 `admin_unlocked_at` 非空，否则在触达 chat-agent/supervisor 前返回 403。普通成员看不到 Chat 与 Superagent 管理入口，旧 `?settings=chat` 链接由客户端回到 Work；服务端不依赖该隐藏。管理员取消 Passkey 时留在 Work，解锁成功后回到原入口。
+
+Web 缓存的隔离：草稿、附件草稿、通知去重与活动已读标记都以 owner id 分区/存储；换号会登出并重新加载页面，旧 SSE 连接随会话撤销关闭。普通成员仍可在 Work 使用「先讨论」，讨论数据仍按 owner 隔离。
+
 ## 仓库、任务与消息
 
 | 接口 | 主要字段与语义 |

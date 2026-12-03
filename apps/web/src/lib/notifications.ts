@@ -30,10 +30,19 @@ export interface DeliveryResult {
     | 'error';
 }
 
-const DEDUPE_KEY = 'moyu.notify.dedupe.v1';
+const DEDUPE_KEY_PREFIX = 'moyu.notify.dedupe.v2';
 const DEDUPE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 const DEDUPE_CAP = 1000;
-const LOCK_NAME = 'moyu.notify.dedupe.lock.v1';
+const LOCK_NAME_PREFIX = 'moyu.notify.dedupe.lock.v2';
+
+/**
+ * Dedupe state is scoped to the MoYu account, not to the browser. Switching
+ * accounts in the same browser must not reuse the previous account's claims:
+ * event ids are only unique within one owner's feed, and a stale claim could
+ * otherwise suppress a real notification for the next account.
+ */
+const dedupeKey = (ownerId: string) => `${DEDUPE_KEY_PREFIX}:${ownerId}`;
+const lockName = (ownerId: string) => `${LOCK_NAME_PREFIX}:${ownerId}`;
 const NOTIFICATION_SW_URL = '/sw.js';
 const NOTIFICATION_SW_TIMEOUT_MS = 10_000;
 const DEBUG_CAP = 100;
@@ -129,9 +138,9 @@ export async function requestNotificationPermission(): Promise<NotificationPermi
   }
 }
 
-function readDedupe(): Record<string, number> {
+function readDedupe(ownerId: string): Record<string, number> {
   try {
-    const raw = window.localStorage.getItem(DEDUPE_KEY);
+    const raw = window.localStorage.getItem(dedupeKey(ownerId));
     if (!raw) return {};
     const parsed = JSON.parse(raw) as unknown;
     if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return {};
@@ -141,9 +150,9 @@ function readDedupe(): Record<string, number> {
   }
 }
 
-function writeDedupe(values: Record<string, number>): void {
+function writeDedupe(ownerId: string, values: Record<string, number>): void {
   try {
-    window.localStorage.setItem(DEDUPE_KEY, JSON.stringify(values));
+    window.localStorage.setItem(dedupeKey(ownerId), JSON.stringify(values));
   } catch {
     // In-memory delivery still works for this page; only cross-refresh dedupe
     // is lost when the browser refuses storage.
@@ -164,20 +173,20 @@ function pruneDedupe(values: Record<string, number>): Record<string, number> {
  * serialises the read-check-write across tabs; the stored timestamp keeps the
  * claim across reloads. The event id (the persisted SSE id) is the dedupe key.
  */
-async function claimEvent(eventId: string): Promise<boolean> {
+async function claimEvent(ownerId: string, eventId: string): Promise<boolean> {
   const claim = (): boolean => {
-    const values = pruneDedupe(readDedupe());
+    const values = pruneDedupe(readDedupe(ownerId));
     if (typeof values[eventId] === 'number') {
       return false;
     }
     values[eventId] = Date.now();
-    writeDedupe(pruneDedupe(values));
+    writeDedupe(ownerId, pruneDedupe(values));
     return true;
   };
   const locks = typeof navigator !== 'undefined' ? navigator.locks : undefined;
   if (locks && typeof locks.request === 'function') {
     try {
-      return await locks.request(LOCK_NAME, claim);
+      return await locks.request(lockName(ownerId), claim);
     } catch {
       return claim();
     }
@@ -190,17 +199,17 @@ async function claimEvent(eventId: string): Promise<boolean> {
  * transient failure would suppress the same durable event for seven days, even
  * after a reconnect or reload.
  */
-async function releaseEvent(eventId: string): Promise<void> {
+async function releaseEvent(ownerId: string, eventId: string): Promise<void> {
   const release = (): void => {
-    const values = readDedupe();
+    const values = readDedupe(ownerId);
     if (typeof values[eventId] !== 'number') return;
     delete values[eventId];
-    writeDedupe(values);
+    writeDedupe(ownerId, values);
   };
   const locks = typeof navigator !== 'undefined' ? navigator.locks : undefined;
   if (locks && typeof locks.request === 'function') {
     try {
-      await locks.request(LOCK_NAME, release);
+      await locks.request(lockName(ownerId), release);
       return;
     } catch {
       release();
@@ -234,6 +243,8 @@ function titleFor(
  * permission or dedupe outcome.
  */
 export async function deliverWebNotification(input: {
+  /** Owner whose feed produced the event; dedupe state is namespaced by it. */
+  ownerId: string;
   event: WorkspaceEvent;
   settings: NotificationSettings;
   repositories: Array<{ id: string; fullName: string }>;
@@ -262,7 +273,7 @@ export async function deliverWebNotification(input: {
     return record('background-only');
   }
   if (!permitted(input.settings)) return record('no-permission');
-  if (!(await claimEvent(input.event.id))) return record('duplicate');
+  if (!(await claimEvent(input.ownerId, input.event.id))) return record('duplicate');
 
   const title = titleFor(input.event, category, input.repositories);
   const body = summaryForEvent(input.event) || '任务状态已更新';
@@ -312,6 +323,6 @@ export async function deliverWebNotification(input: {
     }
   }
 
-  await releaseEvent(input.event.id);
+  await releaseEvent(input.ownerId, input.event.id);
   return record('error');
 }

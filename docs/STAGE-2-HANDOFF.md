@@ -1,0 +1,123 @@
+# 阶段 2 交接：组织工作台、私人数据隔离与管理员 Chat
+
+起始基线：`main@4b6a6b9e738046bc9750053897aecfe22fc00e19`（2026-12-03，阶段 1 / PR #120）。
+本阶段实现组织与仓库绑定、五账号共享同一仓库行和运行实例、按对象的私人数据隔离、团队动态的已发布数据契约、我的任务入口、桌面/手机账户入口，以及管理员专属 Chat/Superagent 入口。机器人创建 Issue/PR、团队合并和回滚仍由阶段 3–5 接续；正式目标仓库与生产部署不在本阶段派单范围。
+
+## 交付物
+
+| 项目 | 位置 |
+| --- | --- |
+| 数据库迁移与回退 | `packages/db/migrations/0026_brief_ink.sql`、`packages/db/migrations/rollback/0026_brief_ink.down.sql` |
+| 组织、成员、已发布动态 schema | `packages/db/src/schema/organizations.ts`、`packages/db/src/schema/organization-publications.ts` |
+| 组织 seed 与查询 | `packages/db/src/organizations.ts`、`apps/api/src/cli/migrate-accounts.ts` |
+| 绑定、团队动态、访问域 | `apps/api/src/domain/organizations.ts`、`apps/api/src/domain/repositories.ts` |
+| 组织 API 与管理员 Chat 守卫 | `apps/api/src/routes/organizations.ts`、`apps/api/src/app.ts` |
+| 共享契约 | `packages/contracts/src/organizations.ts`、`packages/contracts/src/repositories.ts` |
+| 我的任务、团队动态、账户入口 | `apps/web/src/shell/MyTasksPage.tsx`、`TeamActivityPage.tsx`、`Sidebar.tsx`、`WorkspaceShell.tsx` |
+| 契约与验收 | `docs/API-CONTRACTS.md`、`apps/api/test/integration/organizations.integration.test.ts` |
+| 视觉证据 | `docs/evidence/org-collab/stage-2/` |
+
+## 组织、成员与仓库绑定
+
+- 迁移新增 `organizations`、`organization_members`、`organization_publications`，并在
+  `repositories` 增加可空 `organization_id`。个人仓库保持 `organization_id=null`，仍只由
+  `owner_id` 授权；共享仓库使用同一行、同一实例和同一执行名额。
+- `auth:migrate` 和 API 启动时的可重复 seed 创建固定组织 `back in panheadGG`，把当时存在且有
+  登录名的账号加入成员；重复执行不重复、不降级管理员角色。空库先 `db:migrate`、再
+  `auth:migrate`。
+- 绑定接口只接受已解锁管理员：`POST /api/v1/organizations/:id/repository {fullName}`。服务端用
+  专用 GitHub 账号读取仓库，要求 owner 是 GitHub 组织；首次绑定保存组织 login 与**数字 ID**，
+  后续绑定必须匹配同一数字 ID（登录名改名不能重定向共享仓库）。同名仓库行原位复用，不新建
+  第二行或第二个实例；个人仓库、非组织仓库、已绑定其它组织或数字 ID 不一致返回 422/409。
+- 未绑定时组织读接口返回 `repository:null`，界面显示「等待管理员绑定仓库」；成员仍能访问旧
+  个人仓库，旧个人范围不变。
+
+## 服务端访问边界
+
+所有判断在服务端逐请求执行；浏览器隐藏只作 UX。
+
+| 操作 | 授权条件 |
+| --- | --- |
+| 读取组织、团队动态 | 当前账号是组织成员；非成员得到 404 |
+| 读取/使用仓库、运行控制、分支/模型、搜索、清理候选 | `repositories.owner_id=当前账号`，或当前账号是 `organization_id` 的有效成员 |
+| 会话、消息、附件上传/下载/撤销、任务控制、偏好、通知/活动、清理运行 | 对象 owner 必须是当前账号；涉及仓库时再校验仓库可访问 |
+| 团队动态 | 只读 `organization_publications` 的已发布字段，按 Issue 聚合；不 join 会话/消息/附件/任务 |
+| 管理员绑定、Superagent 管理 | `role=admin` 且当前 session 已用管理员 Passkey 解锁 |
+| `/api/v1/chat/*` 全部读写 | 同上；未解锁或普通成员在触达 chat-agent 前 403 |
+| SSE 实时与回放 | 仅发送当前账号自己的会话/任务事件，以及当前账号可访问仓库的仓库级事件；无归属的全局系统事件仅用于平台自身事件 |
+
+跨账号使用已知 UUID 访问详情、消息、附件、搜索、任务控制与 SSE 回放均返回与不存在相同的
+404/空结果。普通成员仍可在共享仓库的 Work 发起「先讨论」，讨论数据按 owner 隔离。
+
+## 桌面/手机入口与状态
+
+- 常规登录进入「我的任务」：顶部依次展示待补充、检查失败、有冲突、待审查；排队、执行中、
+  停止中归入最近任务。每行显示仓库、标题、状态与更新时间，可打开会话。
+- 侧栏（桌面）和导航抽屉（手机）显示当前账号与「换号」；换号登出后回到登录页。旧 Chat 链接
+  回到 Work。普通成员没有 Chat 与 Superagent 管理入口；管理员看到带锁入口，点击后触发
+  Passkey 解锁，取消留在 Work，成功后继续进入原入口。
+- 「团队动态」页显示组织名、GitHub 组织、成员数与绑定仓库；未绑定显示等待态，无已发布数据
+  显示空状态。已发布行展示 Issue 编号/标题/链接、发起账号、PR 链接、状态与检查结果，待审查
+  优先。共享行没有理由包含私人任务资料。
+- 草稿、附件草稿、通知去重和活动已读按 owner 分区；登出/换号后旧 SSE 随会话撤销关闭，页面
+  重新加载，不展示上一账号的通知、草稿或 Chat 内容。
+
+## 数据库迁移与回退
+
+正向：
+
+```bash
+pnpm db:migrate
+pnpm auth:migrate
+```
+
+`0026` 只新增表和 `repositories.organization_id`，不重写历史数据；`auth:migrate` 负责组织与
+成员 seed。回退必须与 0025 逆序：
+
+```bash
+# 先解绑仓库并导出 organization_publications
+psql "$DATABASE_URL" -v ON_ERROR_STOP=1 \
+  -v hash="$(sha256sum packages/db/migrations/0026_brief_ink.sql | cut -d' ' -f1)" \
+  -f packages/db/migrations/rollback/0026_brief_ink.down.sql
+# 再按 0025 的原有步骤回退
+```
+
+`0026` 回退在仍有仓库绑定或已发布动态时拒绝执行，避免旧单 owner 版本把共享仓库当成个人仓库或
+丢失发布索引。回退后重新 `db:migrate`/`auth:migrate` 可再次应用并重建组织与成员。
+
+## 阶段 3 复用接口与查询范围
+
+| 能力 | 复用点 |
+| --- | --- |
+| 目标仓库 | `organizations.repository`（id/fullName/githubRepositoryId/defaultBranch/status）即发布目标；写入时仍只按服务端解析的仓库与绑定关系 |
+| 发起账号 | 发布事务记录当前 `ownerId`；PR 正文署名只作展示，不能反推权限 |
+| 私人任务 | `GET /api/v1/conversations`（可按 `repositoryId`/`pending`）、会话详情/消息均按 `conversations.owner_id` 过滤；成员可继续在 Work 讨论 |
+| 已发布动态 | 阶段 3 在 Issue/PR 成功发布后写 `organization_publications`（Issue 数字编号、URL、标题、发起账号；PR 编号/URL/head SHA/状态/检查）。`GET /api/v1/organizations/:id/activity` 负责排序、分页和空状态，不读取私人任务 |
+| 团队动态 | 按 Issue 聚合一行；`pr_state=open` 展示为待审查并优先；关闭/合并分别展示；阶段 4 可在同一契约上扩展 diff/审批字段 |
+| 桌面/手机 | `MyTasksPage`、`TeamActivityPage`、`Sidebar` 已提供入口、空状态、未绑定状态与账号切换 |
+| 事件 | SSE 的 owner 过滤已就位；阶段 3 的发布事件如进入团队动态，应写入公开投影或提供独立刷新，不得把私人任务事件发给其他成员 |
+
+## 验证记录
+
+环境：Node.js `24.22.2`、pnpm `11.7.0`、隔离 PostgreSQL 16.x、Playwright 1.56.1 虚拟认证器。
+
+| 命令 | 结果 |
+| --- | --- |
+| `pnpm check` | 通过（lint、Prettier、全仓 typecheck、单元与脚本测试） |
+| `pnpm build` | 通过（Web、API、dispatcher、supervisor） |
+| `pnpm test:integration` | 通过：db 67、API 175、dispatcher 125（1 skip）、supervisor 4 |
+| `node scripts/e2e-stage2.mjs` | 通过：14 张 Before/After 桌面/手机、浅色/深色截图与检查记录 |
+| `pnpm test:e2e`（阶段 1 回归） | 通过：首次绑定、五账号登录、Passkey、管理员解锁、会话撤销关闭 SSE、附件失效与定向恢复 |
+
+细节见 `docs/evidence/org-collab/stage-2/README.md` 与 `VERIFICATION.md`，运行制品位于
+`docs/evidence/org-collab/stage-2/run-20261203T115019/`。Before 使用阶段 1 基线真实构建，
+After 使用本阶段构建；两者都连接隔离数据库。
+
+## 未验证项
+
+- 正式目标仓库、GitHub App 安装身份与真实组织仓库绑定不属于本阶段派单；自动化使用隔离数据库
+  与受控 `gh` 脚本验证数字 ID、组织归属和冲突路径，真实账号权限需由所有者在阶段 3 前补验。
+- 真实硬件 Passkey 仍需所有者在最终 HTTPS 域名补验；浏览器验收使用 Playwright + CDP 虚拟认证器。
+- 生产 `AUTH_ACCOUNTS_ENABLED` 保持默认关闭，需按账号访问控制验收完成并由所有者另行授权开启。
+- 本阶段没有机器人创建 Issue/PR 的真实闭环（阶段 3）；团队动态的“已发布”行由测试/后续发布
+  流程写入，空状态与既有数据的展示分别验证。

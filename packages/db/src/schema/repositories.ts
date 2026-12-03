@@ -12,15 +12,29 @@ import {
 } from 'drizzle-orm/pg-core';
 
 import { repositoryStatus } from './enums';
+import { organizations } from './organizations';
 import { owners } from './owners';
 
 export const repositories = pgTable(
   'repositories',
   {
     id: uuid('id').primaryKey().defaultRandom(),
+    /**
+     * The account that added the repository. Kept for personal repositories and
+     * historical attribution; organisation access is granted by
+     * `organizationId` plus `organization_members`, not by this column.
+     */
     ownerId: uuid('owner_id')
       .notNull()
       .references(() => owners.id, { onDelete: 'cascade' }),
+    /**
+     * When set, every active member of that organisation may use this same
+     * repository row and its one runtime instance. Null keeps the original
+     * personal-repository scope.
+     */
+    organizationId: uuid('organization_id').references(() => organizations.id, {
+      onDelete: 'set null',
+    }),
     fullName: text('full_name').notNull(),
     githubRepositoryId: bigint('github_repository_id', { mode: 'number' }),
     defaultBranch: text('default_branch').notNull().default('main'),

@@ -13,7 +13,7 @@ import type { Database } from '@moyu/db';
 import type { Authenticate } from '../auth/guards';
 import type { ApiConfig } from '../config';
 import { executeCleanup, listCleanupRuns, previewCleanup } from '../domain/cleanup';
-import { findOwnedRepository } from '../domain/repositories';
+import { findAccessibleRepository } from '../domain/repositories';
 import { ApiProblem } from '../lib/errors';
 import { parseInput, sendData } from '../lib/http';
 
@@ -40,7 +40,11 @@ export function registerCleanupRoutes(
     if (!auth) throw ApiProblem.unauthorized();
     const input = parseInput(cleanupPreviewInputSchema, request.body ?? {});
     if (input.repositoryId) {
-      const repository = await findOwnedRepository(database, auth.owner.id, input.repositoryId);
+      const repository = await findAccessibleRepository(
+        database,
+        auth.owner.id,
+        input.repositoryId,
+      );
       if (!repository) throw ApiProblem.notFound('Repository not found');
     }
     const run = await previewCleanup({

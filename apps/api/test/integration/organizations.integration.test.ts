@@ -1,0 +1,642 @@
+import { randomUUID } from 'node:crypto';
+import { chmodSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
+import { eq } from 'drizzle-orm';
+import type { FastifyInstance } from 'fastify';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+
+import {
+  organizationListDataSchema,
+  teamActivityDataSchema,
+  type OrganizationSummary,
+  type TeamActivityData,
+} from '@moyu/contracts';
+import {
+  artifacts,
+  conversations,
+  ensureDefaultOrganization,
+  migrateAccounts,
+  organizationMembers,
+  organizationPublications,
+  organizations,
+  owners,
+  repositories,
+  sessions,
+  taskLinks,
+  type Database,
+} from '@moyu/db';
+
+import { buildApp } from '../../src/app';
+import { hashSecret, randomToken } from '../../src/auth/crypto';
+import { sessionCookieName } from '../../src/auth/cookies';
+import { loadConfig } from '../../src/config';
+import { appendEvent } from '../../src/events/append';
+import { createTestDatabase, type TestDatabase } from './helpers';
+
+interface Harness {
+  app: FastifyInstance;
+  database: Database;
+  organizationId: string;
+  repositoryId: string;
+  socksByLogin: Map<string, string>;
+  cookiesByLogin: Map<string, string>;
+  idsByLogin: Map<string, string>;
+}
+
+let testDatabase: TestDatabase;
+let harness: Harness;
+let ghDir = '';
+
+function envelope(body: unknown): unknown {
+  return (body as { data?: unknown }).data;
+}
+
+function writeFakeGh(directory: string): string {
+  const path = join(directory, 'gh');
+  writeFileSync(
+    path,
+    `#!/bin/sh
+case "$*" in
+  *repos/acme/widgets*) echo '{"id":900,"full_name":"acme/widgets","default_branch":"main","private":true,"owner":{"id":501,"login":"acme","type":"Organization"},"permissions":{"admin":true,"push":true}}' ;;
+  *repos/acme/user-repo*) echo '{"id":901,"full_name":"acme/user-repo","default_branch":"main","private":true,"owner":{"id":777,"login":"acme","type":"User"},"permissions":{"admin":true,"push":true}}' ;;
+  *repos/other/widgets*) echo '{"id":902,"full_name":"other/widgets","default_branch":"main","private":true,"owner":{"id":502,"login":"other","type":"Organization"},"permissions":{"admin":true,"push":true}}' ;;
+  *) echo 'gh: Not Found (HTTP 404)' >&2; exit 1 ;;
+esac
+`,
+  );
+  chmodSync(path, 0o755);
+  return path;
+}
+
+async function createSession(
+  database: Database,
+  ownerId: string,
+  options: { adminUnlocked?: boolean } = {},
+): Promise<{ token: string; id: string }> {
+  const token = randomToken(32);
+  const [session] = await database
+    .insert(sessions)
+    .values({
+      ownerId,
+      tokenHash: hashSecret(token),
+      authMethod: 'name',
+      adminUnlockedAt: options.adminUnlocked ? new Date() : null,
+      expiresAt: new Date(Date.now() + 86_400_000),
+    })
+    .returning();
+  if (!session) throw new Error('session insert returned no row');
+  return { token, id: session.id };
+}
+
+function cookie(key: string, value: string): string {
+  return `${key}=${value}`;
+}
+
+beforeAll(async () => {
+  testDatabase = await createTestDatabase();
+  const database = testDatabase.db;
+  await migrateAccounts(database);
+  const seeded = await ensureDefaultOrganization(database);
+
+  const accounts = await database.select().from(owners);
+  const byLogin = new Map(accounts.map((account) => [account.loginName ?? '', account]));
+  const admin = byLogin.get('sutrasky');
+  const memberA = byLogin.get('Xero-Blip');
+  const memberB = byLogin.get('Rikkanary');
+  if (!admin || !memberA || !memberB) throw new Error('fixed accounts were not seeded');
+
+  // A row the binding endpoint adopts in place: same repository row and
+  // instance identity, now shared through the organisation.
+  const [repository] = await database
+    .insert(repositories)
+    .values({
+      ownerId: admin.id,
+      fullName: 'acme/widgets',
+      githubRepositoryId: 900,
+      defaultBranch: 'main',
+      status: 'active',
+      bridgeUrl: 'http://127.0.0.1:9',
+      bridgeCredentialRef: 'TEST_BRIDGE_TOKEN',
+    })
+    .returning();
+  if (!repository) throw new Error('repository insert returned no row');
+
+  ghDir = mkdtempSync(join(tmpdir(), 'moyu-org-gh-'));
+  const config = loadConfig({
+    NODE_ENV: 'test',
+    LOG_LEVEL: 'fatal',
+    DATABASE_URL: testDatabase.url,
+    WEBAUTHN_ORIGIN: 'http://127.0.0.1:3240',
+    WEBAUTHN_RP_ID: '127.0.0.1',
+    GITHUB_CLI: writeFakeGh(ghDir),
+    AUTH_ACCOUNTS_ENABLED: 'true',
+  });
+
+  process.env.MOYU_CHAT_SOCKET = join(ghDir, 'missing-chat.sock');
+  const app = buildApp({ config, database });
+  await app.ready();
+
+  const socks = new Map<string, string>();
+  const cookies = new Map<string, string>();
+  const ids = new Map<string, string>();
+  for (const account of accounts) {
+    if (!account.loginName) continue;
+    const created = await createSession(database, account.id, {
+      adminUnlocked: account.role === 'admin',
+    });
+    socks.set(account.loginName, created.token);
+    cookies.set(account.loginName, cookie(sessionCookieName(config), created.token));
+    ids.set(account.loginName, account.id);
+  }
+  // A second, locked administrator session proves binding needs the unlock.
+  const lockedAdmin = await createSession(database, admin.id);
+  cookies.set('sutrasky:locked', cookie(sessionCookieName(config), lockedAdmin.token));
+
+  harness = {
+    app,
+    database,
+    organizationId: seeded.organization.id,
+    repositoryId: repository.id,
+    socksByLogin: socks,
+    cookiesByLogin: cookies,
+    idsByLogin: ids,
+  };
+}, 60_000);
+
+afterAll(async () => {
+  await harness?.app.close();
+  await testDatabase?.drop();
+  if (ghDir) rmSync(ghDir, { recursive: true, force: true });
+});
+
+async function getOrganizations(login: string) {
+  return harness.app.inject({
+    method: 'GET',
+    url: '/api/v1/organizations',
+    headers: { cookie: harness.cookiesByLogin.get(login)! },
+  });
+}
+
+function parseOrganizations(response: { json: () => unknown }): OrganizationSummary[] {
+  return organizationListDataSchema.parse(envelope(response.json())).organizations;
+}
+
+async function getActivity(login: string, query = '') {
+  return harness.app.inject({
+    method: 'GET',
+    url: `/api/v1/organizations/${harness.organizationId}/activity${query}`,
+    headers: { cookie: harness.cookiesByLogin.get(login)! },
+  });
+}
+
+function parseActivity(response: { json: () => unknown }): TeamActivityData {
+  return teamActivityDataSchema.parse(envelope(response.json()));
+}
+
+async function bind(login: string, fullName: string) {
+  return harness.app.inject({
+    method: 'POST',
+    url: `/api/v1/organizations/${harness.organizationId}/repository`,
+    headers: { cookie: harness.cookiesByLogin.get(login)! },
+    payload: { fullName },
+  });
+}
+
+async function listRepositories(login: string) {
+  return harness.app.inject({
+    method: 'GET',
+    url: '/api/v1/repositories',
+    headers: { cookie: harness.cookiesByLogin.get(login)! },
+  });
+}
+
+describe('organisation workspace, binding and private-data isolation', () => {
+  it('shows one shared organisation to all five fixed accounts before binding', async () => {
+    for (const login of ['sutrasky', 'Xero-Blip', 'IceLindesy666', 'Rikkanary', 'okarinQAQ']) {
+      const response = await getOrganizations(login);
+      expect(response.statusCode).toBe(200);
+      const [organization] = parseOrganizations(response);
+      expect(organization?.displayName).toBe('back in panheadGG');
+      expect(organization?.members).toHaveLength(5);
+      expect(organization?.repository).toBeNull();
+    }
+    const admin = parseOrganizations(await getOrganizations('sutrasky'))[0]!;
+    expect(admin.membershipRole).toBe('admin');
+    const member = parseOrganizations(await getOrganizations('Xero-Blip'))[0]!;
+    expect(member.membershipRole).toBe('member');
+  });
+
+  it('requires an unlocked administrator and a GitHub organisation to bind', async () => {
+    const locked = await bind('sutrasky:locked', 'acme/widgets');
+    expect(locked.statusCode).toBe(403);
+    const member = await bind('Xero-Blip', 'acme/widgets');
+    expect(member.statusCode).toBe(403);
+    const personal = await bind('sutrasky', 'acme/user-repo');
+    expect(personal.statusCode).toBe(422);
+
+    const bound = await bind('sutrasky', 'acme/widgets');
+    expect(bound.statusCode).toBe(200);
+    const organization = organizationListDataSchema.parse(
+      envelope((await getOrganizations('Xero-Blip')).json()),
+    ).organizations[0]!;
+    expect(organization.repository?.id).toBe(harness.repositoryId);
+    expect(organization.repository?.fullName).toBe('acme/widgets');
+    expect(organization.repository?.githubRepositoryId).toBe(900);
+    expect(organization.githubOrgLogin).toBe('acme');
+    expect(organization.githubOrgId).toBe(501);
+
+    const [row] = await harness.database
+      .select()
+      .from(repositories)
+      .where(eq(repositories.id, harness.repositoryId));
+    expect(row?.organizationId).toBe(harness.organizationId);
+    // Binding adopts the existing row; it must not drop the existing runtime
+    // bridge, which is what keeps the same instance serving all five accounts.
+    expect(row?.bridgeUrl).toBe('http://127.0.0.1:9');
+    expect(row?.bridgeCredentialRef).toBe('TEST_BRIDGE_TOKEN');
+
+    // Re-binding the same verified repository is idempotent.
+    expect((await bind('sutrasky', 'acme/widgets')).statusCode).toBe(200);
+
+    // A different GitHub organisation cannot redirect the same shared binding.
+    const other = await bind('sutrasky', 'other/widgets');
+    expect(other.statusCode).toBe(409);
+  });
+
+  it('lists the same shared repository row for every member and keeps personal rows private', async () => {
+    const admin = harness.idsByLogin.get('sutrasky')!;
+    const [personal] = await harness.database
+      .insert(repositories)
+      .values({
+        ownerId: admin,
+        fullName: 'acme/personal-only',
+        defaultBranch: 'main',
+        status: 'active',
+      })
+      .returning();
+
+    for (const login of ['Xero-Blip', 'IceLindesy666', 'Rikkanary', 'okarinQAQ']) {
+      const listed = await listRepositories(login);
+      expect(listed.statusCode).toBe(200);
+      const repositories = (
+        envelope(listed.json()) as {
+          repositories: Array<{ id: string; organizationId: string | null }>;
+        }
+      ).repositories;
+      expect(repositories.find((repository) => repository.id === harness.repositoryId)).toEqual(
+        expect.objectContaining({ organizationId: harness.organizationId }),
+      );
+      expect(repositories.some((repository) => repository.id === personal?.id)).toBe(false);
+    }
+
+    const member = await harness.app.inject({
+      method: 'GET',
+      url: `/api/v1/repositories/${personal?.id}/runtime`,
+      headers: { cookie: harness.cookiesByLogin.get('Xero-Blip')! },
+    });
+    expect(member.statusCode).toBe(404);
+  });
+
+  it('lets an ordinary member start a private discussion on the shared repository', async () => {
+    const response = await harness.app.inject({
+      method: 'POST',
+      url: '/api/v1/conversations',
+      headers: { cookie: harness.cookiesByLogin.get('IceLindesy666')! },
+      payload: {
+        repositoryId: harness.repositoryId,
+        mode: 'work',
+        executionMode: 'discuss',
+        baseBranch: 'main',
+        model: null,
+        clientRequestId: `member-discuss-${randomUUID()}`,
+      },
+    });
+    expect(response.statusCode).toBe(201);
+    const conversation = (
+      envelope(response.json()) as {
+        conversation: { id: string; executionMode: string; repositoryId: string };
+      }
+    ).conversation;
+    expect(conversation.executionMode).toBe('discuss');
+    expect(conversation.repositoryId).toBe(harness.repositoryId);
+
+    const listed = await harness.app.inject({
+      method: 'GET',
+      url: '/api/v1/conversations',
+      headers: { cookie: harness.cookiesByLogin.get('IceLindesy666')! },
+    });
+    expect(listed.statusCode).toBe(200);
+    expect(
+      (envelope(listed.json()) as { conversations: Array<{ id: string }> }).conversations.some(
+        (item) => item.id === conversation.id,
+      ),
+    ).toBe(true);
+
+    // Another member cannot see this private discussion in their own list.
+    const other = await harness.app.inject({
+      method: 'GET',
+      url: '/api/v1/conversations',
+      headers: { cookie: harness.cookiesByLogin.get('okarinQAQ')! },
+    });
+    expect(
+      (envelope(other.json()) as { conversations: Array<{ id: string }> }).conversations.some(
+        (item) => item.id === conversation.id,
+      ),
+    ).toBe(false);
+  });
+
+  it('shows only published team activity, aggregated by issue, with awaiting review first', async () => {
+    const empty = parseActivity(await getActivity('Xero-Blip'));
+    expect(empty).toEqual({ items: [], nextCursor: null, hasMore: false, empty: true });
+
+    const sourceA = harness.idsByLogin.get('Xero-Blip')!;
+    await harness.database.insert(organizationPublications).values([
+      {
+        organizationId: harness.organizationId,
+        repositoryId: harness.repositoryId,
+        issueNumber: 7,
+        issueUrl: 'https://github.com/acme/widgets/issues/7',
+        issueTitle: 'Published login fix',
+        sourceOwnerId: sourceA,
+        prNumber: 11,
+        prUrl: 'https://github.com/acme/widgets/pull/11',
+        prHeadSha: 'a'.repeat(40),
+        prState: 'merged',
+        checksState: 'passed',
+        updatedAt: new Date('2026-12-03T03:00:00.000Z'),
+      },
+      {
+        organizationId: harness.organizationId,
+        repositoryId: harness.repositoryId,
+        issueNumber: 8,
+        issueUrl: 'https://github.com/acme/widgets/issues/8',
+        issueTitle: 'Published review pending',
+        sourceOwnerId: sourceA,
+        prNumber: 12,
+        prUrl: 'https://github.com/acme/widgets/pull/12',
+        prHeadSha: 'b'.repeat(40),
+        prState: 'open',
+        checksState: 'passed',
+        requestedMergeBy: harness.idsByLogin.get('Rikkanary')!,
+        updatedAt: new Date('2026-12-03T02:00:00.000Z'),
+      },
+    ]);
+
+    const activity = parseActivity(await getActivity('Rikkanary'));
+    expect(activity.items.map((item) => item.issue.number)).toEqual([8, 7]);
+    expect(activity.items[0]?.status).toBe('awaiting_review');
+    expect(activity.items[0]?.requestedBy?.loginName).toBe('Rikkanary');
+    expect(activity.items[1]?.status).toBe('merged');
+    expect(activity.empty).toBe(false);
+
+    const firstPage = parseActivity(await getActivity('Rikkanary', '?limit=1'));
+    expect(firstPage.items.map((item) => item.issue.number)).toEqual([8]);
+    expect(firstPage.hasMore).toBe(true);
+    expect(firstPage.nextCursor).not.toBeNull();
+    const secondPage = parseActivity(
+      await getActivity('Rikkanary', `?limit=1&cursor=${firstPage.nextCursor}`),
+    );
+    expect(secondPage.items.map((item) => item.issue.number)).toEqual([7]);
+    expect(secondPage.hasMore).toBe(false);
+  });
+
+  it('keeps another account’s private conversation, messages, attachment, search and task control out of reach', async () => {
+    const database = harness.database;
+    const ownerA = harness.idsByLogin.get('Xero-Blip')!;
+    const [conversation] = await database
+      .insert(conversations)
+      .values({
+        ownerId: ownerA,
+        repositoryId: harness.repositoryId,
+        baseBranch: 'main',
+        title: 'A private task',
+        clientRequestId: `private-${randomUUID()}`,
+      })
+      .returning();
+    if (!conversation) throw new Error('conversation insert returned no row');
+    const [task] = await database
+      .insert(taskLinks)
+      .values({
+        conversationId: conversation.id,
+        repositoryId: harness.repositoryId,
+        state: 'running',
+        baseBranch: 'main',
+      })
+      .returning();
+    if (!task) throw new Error('task insert returned no row');
+    await database.execute(
+      `insert into messages (conversation_id, direction, kind, body, source)
+       values ('${conversation.id}', 'inbound', 'user', 'A secret message body', 'web')`,
+    );
+    const [attachment] = await database
+      .insert(artifacts)
+      .values({
+        conversationId: conversation.id,
+        repositoryId: harness.repositoryId,
+        type: 'attachment',
+        mimeType: 'text/plain',
+        sizeBytes: 12,
+        storageKey: 'secret-storage-key',
+        metadata: { filename: 'secret.txt' },
+      })
+      .returning();
+    if (!attachment) throw new Error('attachment insert returned no row');
+
+    const ownerB = harness.cookiesByLogin.get('Rikkanary')!;
+    const detail = await harness.app.inject({
+      method: 'GET',
+      url: `/api/v1/conversations/${conversation.id}`,
+      headers: { cookie: ownerB },
+    });
+    expect(detail.statusCode).toBe(404);
+
+    const messages = await harness.app.inject({
+      method: 'GET',
+      url: `/api/v1/conversations/${conversation.id}/messages`,
+      headers: { cookie: ownerB },
+    });
+    expect(messages.statusCode).toBe(404);
+
+    const download = await harness.app.inject({
+      method: 'GET',
+      url: `/api/v1/attachments/${attachment.id}`,
+      headers: { cookie: ownerB },
+    });
+    expect(download.statusCode).toBe(404);
+
+    const taskControl = await harness.app.inject({
+      method: 'POST',
+      url: `/api/v1/tasks/${task.id}/stop`,
+      headers: { cookie: ownerB },
+      payload: {
+        expectedVersion: task.version,
+        clientCommandId: randomUUID(),
+      },
+    });
+    expect(taskControl.statusCode).toBe(404);
+
+    const search = await harness.app.inject({
+      method: 'GET',
+      url: '/api/v1/history/search?q=secret',
+      headers: { cookie: ownerB },
+    });
+    expect(search.statusCode).toBe(200);
+    expect((envelope(search.json()) as { items: unknown[] }).items).toHaveLength(0);
+    // The durable activity feed is owner-scoped too: A's attention event must
+    // not appear in B's bell even though both use the same shared repository.
+    await harness.database.transaction((transaction) =>
+      appendEvent(transaction, {
+        type: 'task.state_changed',
+        source: 'test',
+        repositoryId: harness.repositoryId,
+        conversationId: conversation.id,
+        taskId: task.id,
+        payload: { task: { id: task.id, state: 'awaiting_review', version: task.version } },
+      }),
+    );
+    const activityFeed = await harness.app.inject({
+      method: 'GET',
+      url: '/api/v1/activity',
+      headers: { cookie: ownerB },
+    });
+    expect(activityFeed.statusCode).toBe(200);
+    expect(JSON.stringify(activityFeed.json())).not.toContain('A private task');
+
+    const ownDetail = await harness.app.inject({
+      method: 'GET',
+      url: `/api/v1/conversations/${conversation.id}`,
+      headers: { cookie: harness.cookiesByLogin.get('Xero-Blip')! },
+    });
+    expect(ownDetail.statusCode).toBe(200);
+
+    // The published team activity row is visible to the other member and never
+    // includes the private task title or message body.
+    await database.insert(organizationPublications).values({
+      organizationId: harness.organizationId,
+      repositoryId: harness.repositoryId,
+      issueNumber: 9,
+      issueUrl: 'https://github.com/acme/widgets/issues/9',
+      issueTitle: 'Published from a private discussion',
+      sourceOwnerId: ownerA,
+      prNumber: 13,
+      prUrl: 'https://github.com/acme/widgets/pull/13',
+      prState: 'open',
+      checksState: 'unknown',
+    });
+    const activity = parseActivity(await getActivity('Rikkanary'));
+    const published = activity.items.find((item) => item.issue.number === 9);
+    expect(published?.source.loginName).toBe('Xero-Blip');
+    expect(JSON.stringify(activity)).not.toContain('A private task');
+    expect(JSON.stringify(activity)).not.toContain('A secret message body');
+
+    // The SSE replay applies the same owner gate: B receives a repository-level
+    // event but not A's private conversation event.
+    const repositoryEvent = await database.transaction((transaction) =>
+      appendEvent(transaction, {
+        type: 'task.progress',
+        source: 'test',
+        repositoryId: harness.repositoryId,
+        payload: { ticketId: 'repo-event', text: 'repository level', at: new Date().toISOString() },
+      }),
+    );
+    const privateEvent = await database.transaction((transaction) =>
+      appendEvent(transaction, {
+        type: 'message.created',
+        source: 'test',
+        repositoryId: harness.repositoryId,
+        conversationId: conversation.id,
+        taskId: task.id,
+        payload: { messageId: randomUUID(), direction: 'inbound' },
+      }),
+    );
+    if (!repositoryEvent || !privateEvent) throw new Error('event insert returned no row');
+
+    const address = await harness.app.listen({ port: 0, host: '127.0.0.1' });
+    const baseUrl = address.replace(/\/$/, '');
+    const controller = new AbortController();
+    const response = await fetch(`${baseUrl}/api/v1/events?after=0`, {
+      headers: {
+        cookie: ownerB,
+        accept: 'text/event-stream',
+      },
+      signal: controller.signal,
+    });
+    expect(response.status).toBe(200);
+    const body = await readSome(response, 400);
+    controller.abort();
+    expect(body).toContain(repositoryEvent.id);
+    expect(body).not.toContain(privateEvent.id);
+    expect(body).not.toContain('A secret message body');
+  }, 20_000);
+
+  it('rejects every Chat and Superagent management call before the backend without admin unlock', async () => {
+    const member = await harness.app.inject({
+      method: 'GET',
+      url: '/api/v1/chat/profile',
+      headers: { cookie: harness.cookiesByLogin.get('Xero-Blip')! },
+    });
+    expect(member.statusCode).toBe(403);
+
+    const lockedAdmin = await harness.app.inject({
+      method: 'GET',
+      url: '/api/v1/chat/profile',
+      headers: { cookie: harness.cookiesByLogin.get('sutrasky:locked')! },
+    });
+    expect(lockedAdmin.statusCode).toBe(403);
+
+    const unlockedAdmin = await harness.app.inject({
+      method: 'GET',
+      url: '/api/v1/chat/profile',
+      headers: { cookie: harness.cookiesByLogin.get('sutrasky')! },
+    });
+    // It reaches the backend proxy now, which fails closed because the chat
+    // agent socket is not configured in this test. A 503 here proves the
+    // authorization gate allowed only the unlocked administrator through.
+    expect(unlockedAdmin.statusCode).not.toBe(403);
+
+    const settings = await harness.app.inject({
+      method: 'GET',
+      url: `/api/v1/repositories/${harness.repositoryId}/superagent/settings`,
+      headers: { cookie: harness.cookiesByLogin.get('Xero-Blip')! },
+    });
+    expect(settings.statusCode).toBe(403);
+  });
+});
+
+async function readSome(response: Response, timeoutMs: number): Promise<string> {
+  const reader = response.body?.getReader();
+  if (!reader) return '';
+  const chunks: string[] = [];
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const race = await Promise.race([
+      reader.read(),
+      new Promise<{ done: true; value: undefined }>((resolve) =>
+        setTimeout(
+          () => resolve({ done: true, value: undefined }),
+          Math.max(1, deadline - Date.now()),
+        ),
+      ),
+    ]);
+    if (race.done) break;
+    if (race.value) chunks.push(Buffer.from(race.value).toString('utf8'));
+  }
+  await reader.cancel().catch(() => {});
+  return chunks.join('');
+}
+
+// A membership row must exist for the seeded accounts; this guards the seed used
+// by every test above against a silent schema/seed regression.
+describe('organisation membership seed', () => {
+  it('adds every fixed account exactly once', async () => {
+    const members = await harness.database
+      .select()
+      .from(organizationMembers)
+      .where(eq(organizationMembers.organizationId, harness.organizationId));
+    expect(members).toHaveLength(5);
+    const organizationRows = await harness.database.select().from(organizations);
+    expect(organizationRows).toHaveLength(1);
+  });
+});

@@ -183,6 +183,13 @@
       "when": 1796275974078,
       "tag": "0025_colossal_star_brand",
       "breakpoints": true
+    },
+    {
+      "idx": 26,
+      "version": "7",
+      "when": 1796296939577,
+      "tag": "0026_brief_ink",
+      "breakpoints": true
     }
   ]
 }

@@ -135,6 +135,47 @@ export function registerEventRoutes(
             .where(
               and(
                 sql`${events.seq} > ${lastWritten.toString()}`,
+                // Personal events are visible only to the account that owns the
+                // conversation (or task's conversation). Repository-level events
+                // without a conversation are visible to every account with access
+                // to that repository, including organisation members.
+                sql`(
+                  exists (
+                    select 1 from conversations c
+                     where c.id = ${events.conversationId}
+                       and c.owner_id = ${auth.owner.id}
+                  )
+                  or (
+                    ${events.conversationId} is null
+                    and exists (
+                      select 1 from task_links t
+                        join conversations tc on tc.id = t.conversation_id
+                       where t.id = ${events.taskId}
+                         and tc.owner_id = ${auth.owner.id}
+                    )
+                  )
+                  or (
+                    ${events.conversationId} is null
+                    and ${events.taskId} is null
+                    and ${events.repositoryId} is null
+                  )
+                  or (
+                    ${events.conversationId} is null
+                    and ${events.taskId} is null
+                    and exists (
+                      select 1 from repositories r
+                       where r.id = ${events.repositoryId}
+                         and (
+                           r.owner_id = ${auth.owner.id}
+                           or exists (
+                             select 1 from organization_members om
+                              where om.organization_id = r.organization_id
+                                and om.owner_id = ${auth.owner.id}
+                           )
+                         )
+                    )
+                  )
+                )`,
                 sql`exists (
                   select 1
                     from ${sessionTable} as session_gate

@@ -1,0 +1,422 @@
+import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
+
+import type { OrganizationSummary, TeamActivityData, TeamActivityItem } from '@moyu/contracts';
+
+import { Icon } from '../components/Icon';
+import { api, ApiClientError } from '../lib/api';
+import { describeApiError } from '../lib/errors';
+import { formatUpdatedAt } from '../lib/format';
+import styles from './WorkspaceShell.module.css';
+
+const ACTIVITY_LIMIT = 50;
+
+const ACTIVITY_STATUS_LABELS: Record<TeamActivityItem['status'], string> = {
+  awaiting_review: '待审阅',
+  merged: '已合并',
+  closed: '已关闭',
+  published: '已发布',
+};
+
+const PR_STATE_LABELS: Record<NonNullable<TeamActivityItem['pullRequest']>['state'], string> = {
+  open: '开启中',
+  merged: '已合并',
+  closed: '已关闭',
+};
+
+const CHECK_LABELS: Record<NonNullable<TeamActivityItem['pullRequest']>['checks'], string> = {
+  pending: '检查中',
+  passed: '检查通过',
+  failed: '检查失败',
+  unknown: '检查未知',
+};
+
+function accountLabel(account: { loginName: string | null; displayName: string }): string {
+  return account.loginName ?? account.displayName;
+}
+
+/**
+ * The shared organisation surface. It shows only what the organisation contract
+ * exposes (public Issue/PR data); private task ids, prompts and messages are not
+ * part of this page. Mutation is limited to the administrator repository
+ * binding and the server re-checks role plus Passkey unlock.
+ */
+export function TeamActivityPage({
+  isAdmin,
+  adminUnlocked,
+  onAdminUnlock,
+  onRepositoryBound,
+  onSessionLost,
+}: {
+  isAdmin: boolean;
+  adminUnlocked: boolean;
+  onAdminUnlock: () => Promise<boolean>;
+  /** Refresh the shell's repository list after the shared repo is bound. */
+  onRepositoryBound: () => void;
+  onSessionLost: () => void;
+}) {
+  const [organizations, setOrganizations] = useState<OrganizationSummary[]>([]);
+  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [organizationsStatus, setOrganizationsStatus] = useState<'loading' | 'ready' | 'error'>(
+    'loading',
+  );
+  const [organizationsError, setOrganizationsError] = useState<string | null>(null);
+  const [activity, setActivity] = useState<TeamActivityData | null>(null);
+  const [activityStatus, setActivityStatus] = useState<'idle' | 'loading' | 'ready' | 'error'>(
+    'idle',
+  );
+  const [activityError, setActivityError] = useState<string | null>(null);
+  const [fullName, setFullName] = useState('');
+  const [binding, setBinding] = useState(false);
+  const [bindError, setBindError] = useState<string | null>(null);
+  const [bindNotice, setBindNotice] = useState<string | null>(null);
+  const [unlocking, setUnlocking] = useState(false);
+  const organizationsRequestRef = useRef(0);
+  const activityRequestRef = useRef(0);
+
+  const loadOrganizations = useCallback(
+    async (silent = false) => {
+      const token = ++organizationsRequestRef.current;
+      if (!silent) {
+        setOrganizationsStatus('loading');
+        setOrganizationsError(null);
+      }
+      try {
+        const result = await api.organizations();
+        if (token !== organizationsRequestRef.current) return;
+        setOrganizations(result.organizations);
+        setSelectedId((current) =>
+          current && result.organizations.some((organization) => organization.id === current)
+            ? current
+            : (result.organizations[0]?.id ?? null),
+        );
+        setOrganizationsStatus('ready');
+        setOrganizationsError(null);
+      } catch (caught) {
+        if (token !== organizationsRequestRef.current) return;
+        if (caught instanceof ApiClientError && caught.status === 401) {
+          onSessionLost();
+          return;
+        }
+        setOrganizationsStatus('error');
+        setOrganizationsError(describeApiError(caught));
+      }
+    },
+    [onSessionLost],
+  );
+
+  const loadActivity = useCallback(
+    async (organizationId: string, silent = false) => {
+      const token = ++activityRequestRef.current;
+      if (!silent) {
+        setActivityStatus('loading');
+        setActivityError(null);
+      }
+      try {
+        const result = await api.organizationActivity(organizationId, {
+          limit: ACTIVITY_LIMIT,
+        });
+        if (token !== activityRequestRef.current) return;
+        setActivity(result);
+        setActivityStatus('ready');
+        setActivityError(null);
+      } catch (caught) {
+        if (token !== activityRequestRef.current) return;
+        if (caught instanceof ApiClientError && caught.status === 401) {
+          onSessionLost();
+          return;
+        }
+        setActivityStatus('error');
+        setActivityError(describeApiError(caught));
+      }
+    },
+    [onSessionLost],
+  );
+
+  useEffect(() => {
+    void loadOrganizations();
+  }, [loadOrganizations]);
+
+  const organization =
+    organizations.find((item) => item.id === selectedId) ?? organizations[0] ?? null;
+  const organizationId = organization?.id ?? null;
+
+  useEffect(() => {
+    if (!organizationId) {
+      activityRequestRef.current += 1;
+      setActivity(null);
+      setActivityStatus('idle');
+      setActivityError(null);
+      return;
+    }
+    void loadActivity(organizationId);
+  }, [organizationId, loadActivity]);
+
+  async function bindRepository(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const target = organization;
+    const value = fullName.trim();
+    if (!target || !value || binding) return;
+    setBinding(true);
+    setBindError(null);
+    setBindNotice(null);
+    try {
+      const result = await api.bindOrganizationRepository(target.id, value);
+      setOrganizations((current) =>
+        current.map((item) => (item.id === result.organization.id ? result.organization : item)),
+      );
+      setBindNotice(`已绑定共享仓库 ${result.organization.repository?.fullName ?? value}。`);
+      setFullName('');
+      onRepositoryBound();
+      await loadActivity(target.id, true);
+    } catch (caught) {
+      if (caught instanceof ApiClientError && caught.status === 401) {
+        onSessionLost();
+        return;
+      }
+      setBindError(describeApiError(caught));
+    } finally {
+      setBinding(false);
+    }
+  }
+
+  async function unlockAdmin() {
+    if (unlocking) return;
+    setUnlocking(true);
+    try {
+      await onAdminUnlock();
+    } finally {
+      setUnlocking(false);
+    }
+  }
+
+  const items = activity?.items ?? [];
+  const memberNames = organization?.members.map(accountLabel).join('、') ?? '';
+
+  return (
+    <div className={styles.teamPage}>
+      <header className={styles.pageHeader}>
+        <div>
+          <h1>团队动态</h1>
+          <p className={styles.pageMetadata}>
+            已发布 Issue 与 PR 的公开进展；不展示任何私人任务、消息或附件。
+          </p>
+        </div>
+        <div className={styles.tasksToolbar}>
+          {organizations.length > 1 ? (
+            <label className={styles.teamSwitcher}>
+              组织
+              <select
+                value={organizationId ?? ''}
+                onChange={(event) => setSelectedId(event.target.value)}
+              >
+                {organizations.map((item) => (
+                  <option key={item.id} value={item.id}>
+                    {item.displayName}
+                  </option>
+                ))}
+              </select>
+            </label>
+          ) : null}
+          <button
+            type="button"
+            className={styles.secondaryButton}
+            disabled={organizationsStatus === 'loading'}
+            onClick={() => void loadOrganizations(true)}
+          >
+            <Icon name="search" size={15} />
+            刷新
+          </button>
+        </div>
+      </header>
+
+      {organizationsStatus === 'loading' && !organization ? (
+        <p className={styles.homeEmpty}>正在读取组织信息…</p>
+      ) : organizationsStatus === 'error' ? (
+        <div className={styles.tasksError} role="alert">
+          <span>{organizationsError}</span>
+          <button
+            type="button"
+            className={styles.textButton}
+            onClick={() => void loadOrganizations()}
+          >
+            重试
+          </button>
+        </div>
+      ) : !organization ? (
+        <p className={styles.homeEmpty}>还没有可用的组织。管理员初始化后会显示团队信息。</p>
+      ) : (
+        <>
+          <section className={styles.teamCard} aria-labelledby="team-organization-heading">
+            <div className={styles.teamCardHeading}>
+              <div>
+                <p className={styles.homeEyebrow}>
+                  <Icon name="users" size={14} /> 组织
+                </p>
+                <h2 id="team-organization-heading">{organization.displayName}</h2>
+              </div>
+              <span className={styles.teamRoleBadge}>
+                {organization.membershipRole === 'admin' ? '管理员' : '成员'}
+              </span>
+            </div>
+
+            <dl className={styles.teamFacts}>
+              <div>
+                <dt>GitHub 组织</dt>
+                <dd>{organization.githubOrgLogin ?? '尚未关联 GitHub 组织'}</dd>
+              </div>
+              <div>
+                <dt>成员</dt>
+                <dd>
+                  {organization.members.length} 人
+                  {memberNames ? <span className={styles.teamMembers}>{memberNames}</span> : null}
+                </dd>
+              </div>
+              <div>
+                <dt>共享仓库</dt>
+                <dd>
+                  {organization.repository ? (
+                    <span className={styles.teamRepository}>
+                      <code>{organization.repository.fullName}</code>
+                      <span className={styles.teamRepositoryId}>
+                        ID {organization.repository.id}
+                      </span>
+                    </span>
+                  ) : (
+                    '等待管理员绑定仓库'
+                  )}
+                </dd>
+              </div>
+            </dl>
+
+            {isAdmin ? (
+              adminUnlocked ? (
+                <form
+                  className={styles.teamBindForm}
+                  onSubmit={(event) => void bindRepository(event)}
+                >
+                  <label className={styles.teamBindLabel} htmlFor="team-repository-fullname">
+                    共享仓库（owner/name）
+                  </label>
+                  <div className={styles.teamBindRow}>
+                    <input
+                      id="team-repository-fullname"
+                      className={styles.teamInput}
+                      value={fullName}
+                      onChange={(event) => setFullName(event.target.value)}
+                      placeholder="bouyer-sutrasky/MoYu"
+                      maxLength={200}
+                      disabled={binding}
+                      autoComplete="off"
+                      spellCheck={false}
+                    />
+                    <button
+                      type="submit"
+                      className={styles.primaryButton}
+                      disabled={binding || fullName.trim().length === 0}
+                    >
+                      <Icon name="repository" size={15} />
+                      {binding ? '正在绑定…' : '绑定仓库'}
+                    </button>
+                  </div>
+                  <p className={styles.teamHint}>
+                    网页只提交仓库名；服务端会核对 GitHub 组织、仓库与所需权限。
+                  </p>
+                </form>
+              ) : (
+                <div className={styles.teamLocked}>
+                  <p>绑定共享仓库需要管理员 Passkey 解锁。</p>
+                  <button
+                    type="button"
+                    className={styles.secondaryButton}
+                    disabled={unlocking}
+                    onClick={() => void unlockAdmin()}
+                  >
+                    <Icon name="key" size={15} />
+                    {unlocking ? '等待认证器…' : '需要管理员 Passkey 解锁'}
+                  </button>
+                </div>
+              )
+            ) : null}
+
+            {bindError ? (
+              <p className={styles.tasksError} role="alert">
+                {bindError}
+              </p>
+            ) : null}
+            {bindNotice ? (
+              <p className={styles.teamNotice} role="status">
+                {bindNotice}
+              </p>
+            ) : null}
+          </section>
+
+          <section className={styles.teamActivity} aria-labelledby="team-activity-heading">
+            <div className={styles.homeSectionHeading}>
+              <h2 id="team-activity-heading">已发布动态</h2>
+              {activity && activityStatus === 'ready' ? (
+                <span className={styles.homeCount}>{items.length}</span>
+              ) : null}
+            </div>
+            {activityStatus === 'loading' ? (
+              <p className={styles.homeEmpty}>正在读取团队动态…</p>
+            ) : activityStatus === 'error' ? (
+              <div className={styles.tasksError} role="alert">
+                <span>{activityError}</span>
+                {organizationId ? (
+                  <button
+                    type="button"
+                    className={styles.textButton}
+                    onClick={() => void loadActivity(organizationId)}
+                  >
+                    重试
+                  </button>
+                ) : null}
+              </div>
+            ) : items.length === 0 ? (
+              <p className={styles.homeEmpty}>还没有已发布的团队动态。</p>
+            ) : (
+              <ul className={styles.teamList}>
+                {items.map((item) => (
+                  <TeamActivityRow key={item.id} item={item} />
+                ))}
+              </ul>
+            )}
+          </section>
+        </>
+      )}
+    </div>
+  );
+}
+
+function TeamActivityRow({ item }: { item: TeamActivityItem }) {
+  const pullRequest = item.pullRequest;
+  return (
+    <li className={styles.teamRow}>
+      <div className={styles.teamRowTop}>
+        <a className={styles.teamIssueLink} href={item.issue.url} target="_blank" rel="noreferrer">
+          <span className={styles.teamIssueNumber}>#{item.issue.number}</span>
+          {item.issue.title}
+        </a>
+        <span className={styles.teamStatusBadge} data-status={item.status}>
+          {ACTIVITY_STATUS_LABELS[item.status]}
+        </span>
+      </div>
+      <div className={styles.teamMeta}>
+        <span>提交：{accountLabel(item.source)}</span>
+        {item.requestedBy ? <span>请求人：{accountLabel(item.requestedBy)}</span> : null}
+        {pullRequest ? (
+          <span className={styles.teamPullRequest}>
+            <a href={pullRequest.url} target="_blank" rel="noreferrer">
+              PR #{pullRequest.number}
+            </a>
+            <span>{PR_STATE_LABELS[pullRequest.state]}</span>
+            <span data-checks={pullRequest.checks}>{CHECK_LABELS[pullRequest.checks]}</span>
+          </span>
+        ) : (
+          <span>PR 未创建</span>
+        )}
+        <span>更新于 {formatUpdatedAt(item.updatedAt)}</span>
+      </div>
+    </li>
+  );
+}

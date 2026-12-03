@@ -10,6 +10,7 @@ export * from './github';
 export * from './history';
 export * from './events';
 export * from './messages';
+export * from './organizations';
 export * from './repositories';
 export * from './review';
 export * from './runtime';

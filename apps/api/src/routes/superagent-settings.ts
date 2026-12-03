@@ -10,7 +10,7 @@ import { taskLinks, type Database } from '@moyu/db';
 import type { Authenticate } from '../auth/guards';
 import type { ApiConfig } from '../config';
 import type { AppEventBus } from '../events/bus';
-import { findOwnedRepository } from '../domain/repositories';
+import { findAccessibleRepository } from '../domain/repositories';
 import { ApiProblem } from '../lib/errors';
 import { sendData } from '../lib/http';
 import {
@@ -166,7 +166,7 @@ export function registerSuperagentSettingsRoutes(
     if (!auth) throw ApiProblem.unauthorized();
     const params = z.object({ id: uuidSchema }).safeParse(request.params);
     if (!params.success) throw ApiProblem.invalid('Invalid repository id');
-    const repository = await findOwnedRepository(database, auth.owner.id, params.data.id);
+    const repository = await findAccessibleRepository(database, auth.owner.id, params.data.id);
     if (!repository) throw ApiProblem.notFound('Repository not found');
     return repository;
   };

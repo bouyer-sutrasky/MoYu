@@ -7,7 +7,7 @@ import { ApiProblem } from './errors';
  * the page boundary can carry both the sort timestamp and the row id that breaks
  * ties when several rows share a timestamp.
  */
-export type CursorKind = 'message' | 'conversation';
+export type CursorKind = 'message' | 'conversation' | 'activity';
 
 export interface EncodeCursorInput {
   kind: CursorKind;

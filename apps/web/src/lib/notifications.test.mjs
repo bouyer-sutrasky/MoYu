@@ -9,7 +9,8 @@ import {
 
 const REPOSITORY = '11111111-1111-4111-8111-111111111111';
 const CONVERSATION = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
-const DEDUPE_KEY = 'moyu.notify.dedupe.v1';
+const OWNER = 'owner-alpha';
+const dedupeKey = (ownerId) => `moyu.notify.dedupe.v2:${ownerId}`;
 
 const repositories = [{ id: REPOSITORY, fullName: 'Bouyer12/alpha-fixture' }];
 import { loadNotificationSettings, saveNotificationSettings } from './activity.ts';
@@ -116,6 +117,7 @@ test('an unsupported browser reports unsupported before any delivery attempt', a
   installNotification(undefined);
   assert.equal(notificationPermission(), 'unsupported');
   const result = await deliverWebNotification({
+    ownerId: OWNER,
     event: event('e-unsupported'),
     settings,
     repositories,
@@ -135,6 +137,7 @@ test('non-alerting events, disabled settings, background-only and denied permiss
   installNotification(Granted);
 
   const noCategory = await deliverWebNotification({
+    ownerId: OWNER,
     event: event('e-progress', { type: 'task.progress', data: { text: 'working', at: '' } }),
     settings,
     repositories,
@@ -143,6 +146,7 @@ test('non-alerting events, disabled settings, background-only and denied permiss
   assert.equal(noCategory.reason, 'no-category');
 
   const disabled = await deliverWebNotification({
+    ownerId: OWNER,
     event: event('e-disabled'),
     settings: { ...settings, mode: 'off' },
     repositories,
@@ -152,6 +156,7 @@ test('non-alerting events, disabled settings, background-only and denied permiss
 
   globalThis.document.visibilityState = 'visible';
   const backgroundOnly = await deliverWebNotification({
+    ownerId: OWNER,
     event: event('e-visible'),
     settings: { ...settings, mode: 'background' },
     repositories,
@@ -167,6 +172,7 @@ test('non-alerting events, disabled settings, background-only and denied permiss
   }
   installNotification(Denied);
   const denied = await deliverWebNotification({
+    ownerId: OWNER,
     event: event('e-denied'),
     settings,
     repositories,
@@ -194,6 +200,7 @@ test('a page-level notification routes its click and claims the event once', asy
   installNotification(FakeNotification);
 
   const first = await deliverWebNotification({
+    ownerId: OWNER,
     event: event('e-window'),
     settings,
     repositories,
@@ -215,6 +222,7 @@ test('a page-level notification routes its click and claims the event once', asy
   assert.equal(created[0].closed, true);
 
   const duplicate = await deliverWebNotification({
+    ownerId: OWNER,
     event: event('e-window'),
     settings,
     repositories,
@@ -222,6 +230,53 @@ test('a page-level notification routes its click and claims the event once', asy
   });
   assert.deepEqual(duplicate, { delivered: false, reason: 'duplicate' });
   assert.equal(created.length, 1);
+});
+
+test('dedupe claims are scoped per account in the same browser', async () => {
+  reset();
+  class Granted {
+    static permission = 'granted';
+    constructor() {}
+    close() {}
+  }
+  installNotification(Granted);
+
+  const first = await deliverWebNotification({
+    ownerId: 'owner-alpha',
+    event: event('shared-event-id'),
+    settings,
+    repositories,
+    onOpen() {},
+  });
+  assert.deepEqual(first, { delivered: true, reason: 'delivered' });
+
+  // The same durable id belongs to a different account's feed. The previous
+  // account's claim must not suppress it after 换号 in one browser.
+  const other = await deliverWebNotification({
+    ownerId: 'owner-beta',
+    event: event('shared-event-id'),
+    settings,
+    repositories,
+    onOpen() {},
+  });
+  assert.deepEqual(other, { delivered: true, reason: 'delivered' });
+  assert.equal(
+    typeof JSON.parse(localStorage.getItem(dedupeKey('owner-alpha')))['shared-event-id'],
+    'number',
+  );
+  assert.equal(
+    typeof JSON.parse(localStorage.getItem(dedupeKey('owner-beta')))['shared-event-id'],
+    'number',
+  );
+
+  const duplicate = await deliverWebNotification({
+    ownerId: 'owner-alpha',
+    event: event('shared-event-id'),
+    settings,
+    repositories,
+    onOpen() {},
+  });
+  assert.deepEqual(duplicate, { delivered: false, reason: 'duplicate' });
 });
 
 test('a mobile constructor failure falls back to the Service Worker and retries a rejected display', async () => {
@@ -261,6 +316,7 @@ test('a mobile constructor failure falls back to the Service Worker and retries 
   installNotification(RejectedConstructor);
 
   const failed = await deliverWebNotification({
+    ownerId: OWNER,
     event: event('e-worker'),
     settings,
     repositories,
@@ -269,9 +325,10 @@ test('a mobile constructor failure falls back to the Service Worker and retries 
   assert.deepEqual(failed, { delivered: false, reason: 'error' });
   assert.equal(debug().attempts.at(-1).result, 'error');
   // The rejected display must not suppress the durable event for seven days.
-  assert.equal(JSON.parse(localStorage.getItem(DEDUPE_KEY))['e-worker'], undefined);
+  assert.equal(JSON.parse(localStorage.getItem(dedupeKey(OWNER)))['e-worker'], undefined);
 
   const retried = await deliverWebNotification({
+    ownerId: OWNER,
     event: event('e-worker'),
     settings,
     repositories,

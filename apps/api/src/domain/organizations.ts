@@ -1,0 +1,349 @@
+import { and, eq, inArray, sql } from 'drizzle-orm';
+
+import type {
+  OrganizationData,
+  OrganizationSummary,
+  RepositoryStatus,
+  TeamActivityData,
+} from '@moyu/contracts';
+import {
+  ensureDefaultOrganization,
+  findOrganizationForMember,
+  listOrganizationMembers,
+  organizationPublications,
+  organizations,
+  owners,
+  repositories,
+  type Database,
+  type Organization,
+  type OrganizationMember,
+} from '@moyu/db';
+
+import type { AuthContext } from '../auth/sessions';
+import type { ApiConfig } from '../config';
+import { readOrganizationRepositoryBinding } from '../github/repositories';
+import { decodeCursorValue, encodeCursorValue } from '../lib/cursor';
+import { ApiProblem } from '../lib/errors';
+import { ensureConfiguredRepository } from './repositories';
+
+const ACTIVITY_PAGE_DEFAULT = 30;
+const ACTIVITY_PAGE_MAX = 100;
+
+/** Loads the organisation and refuses non-members with a 404. */
+export async function requireOrganizationMember(
+  database: Database,
+  organizationId: string,
+  ownerId: string,
+): Promise<{ organization: Organization; membership: OrganizationMember }> {
+  const access = await findOrganizationForMember(database, organizationId, ownerId);
+  if (!access) {
+    throw ApiProblem.notFound('Organisation not found');
+  }
+  return access;
+}
+
+export async function findOrganizationBoundRepository(database: Database, organizationId: string) {
+  const [repository] = await database
+    .select()
+    .from(repositories)
+    .where(
+      and(
+        eq(repositories.organizationId, organizationId),
+        sql`${repositories.deletionState} <> 'removed'`,
+      ),
+    )
+    .orderBy(repositories.createdAt, repositories.id)
+    .limit(1);
+  return repository ?? null;
+}
+
+/**
+ * The organisation projection shared by every member. It exposes only the fixed
+ * roster, membership role and the one bound repository; no personal repository,
+ * conversation or credential is included.
+ */
+export async function toOrganizationSummary(
+  database: Database,
+  organization: Organization,
+  membership: OrganizationMember,
+): Promise<OrganizationSummary> {
+  const [repository, members] = await Promise.all([
+    findOrganizationBoundRepository(database, organization.id),
+    listOrganizationMembers(database, organization.id),
+  ]);
+  return {
+    id: organization.id,
+    displayName: organization.displayName,
+    githubOrgLogin: organization.githubOrgLogin,
+    githubOrgId: organization.githubOrgId,
+    membershipRole: membership.role,
+    members: members.map((member) => ({
+      ownerId: member.ownerId,
+      loginName: member.loginName,
+      displayName: member.displayName,
+      role: member.role === 'admin' ? 'admin' : 'member',
+    })),
+    repository: repository
+      ? {
+          id: repository.id,
+          fullName: repository.fullName,
+          githubRepositoryId: repository.githubRepositoryId,
+          defaultBranch: repository.defaultBranch,
+          status: repository.status as RepositoryStatus,
+        }
+      : null,
+  };
+}
+
+export interface BindOrganizationRepositoryInput {
+  config: ApiConfig;
+  database: Database;
+  auth: AuthContext;
+  organizationId: string;
+  fullName: string;
+}
+
+/**
+ * Binds the shared target repository. Only an administrator whose current
+ * session is passkey-unlocked reaches this function (the route uses the admin
+ * guard), and the organisation role is re-read from the database so a demoted
+ * account cannot bind through a stale session.
+ *
+ * GitHub is the identity authority: the repository owner must be an
+ * organisation, and its numeric id is stored and compared on subsequent
+ * bindings so a renamed login cannot redirect the shared repository.
+ */
+export async function bindOrganizationRepository(
+  input: BindOrganizationRepositoryInput,
+): Promise<OrganizationData> {
+  const { config, database, auth, organizationId, fullName } = input;
+  const access = await requireOrganizationMember(database, organizationId, auth.owner.id);
+  if (auth.owner.role !== 'admin' || access.membership.role !== 'admin') {
+    throw ApiProblem.forbidden('Administrator access is required');
+  }
+
+  const binding = await readOrganizationRepositoryBinding(config, fullName);
+
+  await database.transaction(async (transaction) => {
+    const [locked] = await transaction
+      .select()
+      .from(organizations)
+      .where(eq(organizations.id, organizationId))
+      .for('update');
+    if (!locked) {
+      throw ApiProblem.notFound('Organisation not found');
+    }
+    if (locked.githubOrgId !== null && locked.githubOrgId !== binding.organization.id) {
+      throw ApiProblem.conflict(
+        '该组织已绑定到另一个 GitHub 组织；已解锁管理员不能把共享仓库改到其他组织',
+      );
+    }
+
+    const [existing] = await transaction
+      .select()
+      .from(repositories)
+      .where(eq(repositories.fullName, binding.fullName))
+      .for('update');
+
+    if (existing) {
+      if (existing.deletionState !== 'none') {
+        throw ApiProblem.conflict('该仓库正在移除或已移除；完成前不能绑定为组织仓库');
+      }
+      if (existing.organizationId && existing.organizationId !== organizationId) {
+        throw ApiProblem.conflict('该仓库已绑定到另一个组织');
+      }
+      if (existing.organizationId === null && existing.ownerId !== auth.owner.id) {
+        throw ApiProblem.conflict('该仓库已属于另一个个人账号，不能直接改为组织仓库');
+      }
+      if (
+        existing.githubRepositoryId !== null &&
+        existing.githubRepositoryId !== binding.githubRepositoryId
+      ) {
+        throw ApiProblem.conflict('仓库名对应的 GitHub 数字 ID 与本地记录不一致');
+      }
+      await transaction
+        .update(repositories)
+        .set({
+          organizationId,
+          githubRepositoryId: binding.githubRepositoryId,
+          defaultBranch: binding.defaultBranch,
+          updatedAt: new Date(),
+        })
+        .where(eq(repositories.id, existing.id));
+    } else {
+      await transaction.insert(repositories).values({
+        ownerId: auth.owner.id,
+        organizationId,
+        fullName: binding.fullName,
+        githubRepositoryId: binding.githubRepositoryId,
+        defaultBranch: binding.defaultBranch,
+        status: 'provisioning',
+      });
+    }
+
+    await transaction
+      .update(organizations)
+      .set({
+        githubOrgLogin: binding.organization.login,
+        githubOrgId: binding.organization.id,
+        updatedAt: new Date(),
+      })
+      .where(eq(organizations.id, organizationId));
+  });
+
+  // Reuse the deployment's existing repository row and runtime instance when the
+  // bound repository is the one configured for this host; otherwise the row is
+  // ready for the later publishing stage without inventing a second instance.
+  if (config.bridgeRepository?.toLowerCase() === binding.fullName.toLowerCase()) {
+    await ensureConfiguredRepository(database, config);
+  }
+
+  const refreshed = await findOrganizationForMember(database, organizationId, auth.owner.id);
+  if (!refreshed) {
+    throw ApiProblem.notFound('Organisation not found');
+  }
+  return {
+    organization: await toOrganizationSummary(
+      database,
+      refreshed.organization,
+      refreshed.membership,
+    ),
+  };
+}
+
+/** SQL ordering: an open (awaiting-review) PR is shown before merged/closed rows. */
+const activityRank = sql<number>`case ${organizationPublications.prState} when 'open' then 0 else 1 end`;
+
+function toActivityStatus(state: string): TeamActivityData['items'][number]['status'] {
+  switch (state) {
+    case 'open':
+      return 'awaiting_review';
+    case 'merged':
+      return 'merged';
+    case 'closed':
+      return 'closed';
+    default:
+      return 'published';
+  }
+}
+
+/**
+ * Team activity reads only the published index. Private conversations, task
+ * ids, attachments and messages are not joined, so a member cannot use this
+ * read to reach another member's private task material.
+ */
+export async function listTeamActivity(
+  database: Database,
+  organizationId: string,
+  repositoryId: string | null,
+  query: { cursor?: string; limit?: number },
+): Promise<TeamActivityData> {
+  if (!repositoryId) {
+    return { items: [], nextCursor: null, hasMore: false, empty: true };
+  }
+  const limit = Math.min(query.limit ?? ACTIVITY_PAGE_DEFAULT, ACTIVITY_PAGE_MAX);
+  const scope = `activity:${organizationId}:${repositoryId}`;
+
+  const conditions = [
+    eq(organizationPublications.organizationId, organizationId),
+    eq(organizationPublications.repositoryId, repositoryId),
+  ];
+  if (query.cursor) {
+    const position = decodeCursorValue(query.cursor, { kind: 'activity', scope });
+    const rank = position.rank ?? 0;
+    conditions.push(
+      sql`(${activityRank} > ${rank} OR (${activityRank} = ${rank} AND (${organizationPublications.updatedAt} < ${position.timestamp}::timestamptz OR (${organizationPublications.updatedAt} = ${position.timestamp}::timestamptz AND ${organizationPublications.id} < ${position.id}::uuid))))`,
+    );
+  }
+
+  const sourceOwner = owners;
+  const rows = await database
+    .select({
+      publication: organizationPublications,
+      source: {
+        loginName: sourceOwner.loginName,
+        displayName: sourceOwner.displayName,
+      },
+      updatedAtText: sql<string>`to_char(${organizationPublications.updatedAt} AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')`,
+    })
+    .from(organizationPublications)
+    .innerJoin(sourceOwner, eq(sourceOwner.id, organizationPublications.sourceOwnerId))
+    .where(and(...conditions))
+    .orderBy(
+      activityRank,
+      sql`${organizationPublications.updatedAt} desc`,
+      sql`${organizationPublications.id} desc`,
+    )
+    .limit(limit + 1);
+
+  // The requesting account is resolved in a second query to avoid joining the
+  // same owners table twice in the selected row; `requestedBy` is public and
+  // optional, so a missing row simply renders as null.
+  const requestedByIds = rows
+    .map((row) => row.publication.requestedMergeBy)
+    .filter((id): id is string => typeof id === 'string');
+  const requesters =
+    requestedByIds.length > 0
+      ? await database
+          .select({ id: owners.id, loginName: owners.loginName, displayName: owners.displayName })
+          .from(owners)
+          .where(inArray(owners.id, requestedByIds))
+      : [];
+  const requesterById = new Map(requesters.map((row) => [row.id, row]));
+
+  const hasMore = rows.length > limit;
+  const page = rows.slice(0, limit);
+  const oldest = page[page.length - 1];
+  const items: TeamActivityData['items'] = page.map((row) => {
+    const publication = row.publication;
+    const requester = publication.requestedMergeBy
+      ? requesterById.get(publication.requestedMergeBy)
+      : undefined;
+    return {
+      id: publication.id,
+      issue: {
+        number: publication.issueNumber,
+        url: publication.issueUrl,
+        title: publication.issueTitle,
+      },
+      source: row.source,
+      pullRequest:
+        publication.prNumber !== null && publication.prUrl !== null
+          ? {
+              number: publication.prNumber,
+              url: publication.prUrl,
+              state: publication.prState as 'open' | 'merged' | 'closed',
+              checks: publication.checksState as 'pending' | 'passed' | 'failed' | 'unknown',
+              headSha: publication.prHeadSha,
+            }
+          : null,
+      requestedBy: requester
+        ? { loginName: requester.loginName, displayName: requester.displayName }
+        : null,
+      status: toActivityStatus(publication.prState),
+      createdAt: publication.createdAt.toISOString(),
+      updatedAt: publication.updatedAt.toISOString(),
+    };
+  });
+
+  return {
+    items,
+    nextCursor:
+      hasMore && oldest
+        ? encodeCursorValue({
+            kind: 'activity',
+            scope,
+            timestamp: oldest.updatedAtText,
+            id: oldest.publication.id,
+            rank: toActivityStatus(oldest.publication.prState) === 'awaiting_review' ? 0 : 1,
+          })
+        : null,
+    hasMore,
+    empty: items.length === 0 && !query.cursor,
+  };
+}
+
+/** Ensures the shared organisation exists before the first page reads it. */
+export async function preparedOrganization(database: Database) {
+  return ensureDefaultOrganization(database);
+}

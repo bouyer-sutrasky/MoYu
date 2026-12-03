@@ -1,4 +1,4 @@
-import { and, eq, ne } from 'drizzle-orm';
+import { eq } from 'drizzle-orm';
 import type { FastifyInstance } from 'fastify';
 
 import {
@@ -19,7 +19,9 @@ import type { Authenticate } from '../auth/guards';
 import type { ApiConfig } from '../config';
 import {
   ensureConfiguredRepository,
+  findAccessibleRepository,
   findOwnedRepository,
+  listAccessibleRepositories,
   setRepositoryCheckCommands,
 } from '../domain/repositories';
 import {
@@ -52,6 +54,7 @@ async function summarize(
 ): Promise<RepositorySummary> {
   return {
     id: repository.id,
+    organizationId: repository.organizationId,
     fullName: repository.fullName,
     githubRepositoryId: repository.githubRepositoryId,
     defaultBranch: repository.defaultBranch,
@@ -83,13 +86,7 @@ export function registerRepositoryRoutes(
 
     await ensureConfiguredRepository(database, config);
 
-    const rows = await database
-      .select()
-      .from(repositories)
-      .where(
-        and(eq(repositories.ownerId, auth.owner.id), ne(repositories.deletionState, 'removed')),
-      )
-      .orderBy(repositories.fullName);
+    const rows = await listAccessibleRepositories(database, auth.owner.id);
 
     return sendData(
       reply,
@@ -293,7 +290,7 @@ export function registerRepositoryRoutes(
       const auth = request.auth;
       if (!auth) throw ApiProblem.unauthorized();
       const params = request.params as { id?: string };
-      const repository = await findOwnedRepository(database, auth.owner.id, params.id ?? '');
+      const repository = await findAccessibleRepository(database, auth.owner.id, params.id ?? '');
       if (!repository) throw ApiProblem.notFound('Repository not found');
       return sendData(
         reply,
@@ -317,7 +314,7 @@ export function registerRepositoryRoutes(
       const auth = request.auth;
       if (!auth) throw ApiProblem.unauthorized();
       const params = request.params as { id?: string };
-      const repository = await findOwnedRepository(database, auth.owner.id, params.id ?? '');
+      const repository = await findAccessibleRepository(database, auth.owner.id, params.id ?? '');
       if (!repository) throw ApiProblem.notFound('Repository not found');
       const supervisor = createSupervisorClient(config);
       if (!supervisor) {
@@ -391,7 +388,7 @@ export function registerRepositoryRoutes(
       const auth = request.auth;
       if (!auth) throw ApiProblem.unauthorized();
       const params = request.params as { id?: string };
-      const repository = await findOwnedRepository(database, auth.owner.id, params.id ?? '');
+      const repository = await findAccessibleRepository(database, auth.owner.id, params.id ?? '');
       if (!repository) throw ApiProblem.notFound('Repository not found');
       const runtime = await wakeRepository(database, config, repository);
       return sendData(
@@ -414,7 +411,7 @@ export function registerRepositoryRoutes(
       const auth = request.auth;
       if (!auth) throw ApiProblem.unauthorized();
       const params = request.params as { id?: string };
-      const repository = await findOwnedRepository(database, auth.owner.id, params.id ?? '');
+      const repository = await findAccessibleRepository(database, auth.owner.id, params.id ?? '');
       if (!repository) throw ApiProblem.notFound('Repository not found');
       const result = await sleepRepository(database, config, repository);
       return sendData(

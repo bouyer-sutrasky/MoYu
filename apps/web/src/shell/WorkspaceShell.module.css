@@ -45,7 +45,7 @@
 
 .sidebarContent {
   display: grid;
-  grid-template-rows: auto auto auto minmax(0, 1fr) auto;
+  grid-template-rows: auto auto auto minmax(0, 1fr) auto auto;
   align-items: start;
   height: 100%;
   min-height: 0;
@@ -128,6 +128,15 @@
   width: 14px;
   height: 14px;
   flex: none;
+}
+
+.modeSwitchSingle {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.modeLock {
+  flex: none;
+  color: var(--dsw-alias-state-warn-label);
 }
 
 .modeSwitch {
@@ -227,8 +236,68 @@
   line-height: 1.6;
 }
 
-.sidebarNav {
+.sidebarAccount {
+  display: flex;
   grid-row: 5;
+  align-items: center;
+  gap: 9px;
+  min-width: 0;
+  margin-top: 6px;
+  padding: 10px 4px 8px;
+  border-top: 1px solid var(--dsw-alias-border-l2);
+}
+
+.accountAvatar {
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: 30px;
+  height: 30px;
+  border-radius: 50%;
+  background: color-mix(in srgb, var(--dsw-alias-state-business-primary) 16%, transparent);
+  color: var(--dsw-alias-state-business-primary);
+  font: var(--dsw-font-xs-strong-13);
+}
+
+.accountText {
+  display: grid;
+  flex: 1;
+  min-width: 0;
+  gap: 1px;
+}
+
+.accountName {
+  overflow: hidden;
+  color: var(--dsw-alias-label-primary);
+  font: var(--dsw-font-xs-strong-13);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.accountRole {
+  color: var(--dsw-alias-label-tertiary);
+  font: var(--dsw-font-xxxs-11);
+}
+
+.accountSwitch {
+  flex: none;
+  min-height: 28px;
+  padding: 0 9px;
+  border: 1px solid var(--dsw-alias-border-l3);
+  border-radius: var(--dsw-radius-sm);
+  background: transparent;
+  color: var(--dsw-alias-label-secondary);
+  font: var(--dsw-font-xxs-strong-12);
+  cursor: pointer;
+}
+
+.accountSwitch:hover {
+  background: var(--dsw-alias-interactive-bg-hover);
+  color: var(--dsw-alias-label-primary);
+}
+
+.sidebarNav {
+  grid-row: 6;
   display: flex;
   flex-direction: column;
   padding-top: 8px;
@@ -1823,6 +1892,16 @@
     display: none;
   }
 
+  .sidebarRail .sidebarAccount {
+    justify-content: center;
+    padding-inline: 0;
+  }
+
+  .sidebarRail .accountText,
+  .sidebarRail .accountSwitch {
+    display: none;
+  }
+
   .sidebarRail .sidebarConversationSlot {
     visibility: hidden;
   }
@@ -2904,6 +2983,405 @@
   min-width: 0;
 }
 
+/* -------------------------- Owner-wide pages -------------------------- */
+
+.tasksPage,
+.teamPage {
+  display: grid;
+  gap: 30px;
+  min-width: 0;
+}
+
+.tasksToolbar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.tasksHint {
+  margin: 0;
+  padding: 10px 14px;
+  border: 1px dashed var(--dsw-alias-border-l3);
+  border-radius: var(--dsw-radius-md);
+  color: var(--dsw-alias-label-secondary);
+  font: var(--dsw-font-xs-13);
+}
+
+.tasksError {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin: 0;
+  padding: 10px 12px;
+  border: 1px solid color-mix(in srgb, var(--dsw-alias-state-error-primary) 35%, transparent);
+  border-radius: var(--dsw-radius-md);
+  color: var(--dsw-alias-state-error-primary);
+  font: var(--dsw-font-xs-13);
+}
+
+.tasksSection,
+.teamActivity {
+  display: grid;
+  gap: 10px;
+  min-width: 0;
+}
+
+.tasksList {
+  margin: 0;
+  padding: 0;
+  border-top: 1px solid var(--dsw-alias-border-l2);
+  list-style: none;
+}
+
+.taskRow {
+  min-width: 0;
+  margin: 0;
+}
+
+.taskRowButton {
+  display: flex;
+  align-items: center;
+  width: 100%;
+  gap: 16px;
+  padding: 14px 6px;
+  border: 0;
+  border-bottom: 1px solid var(--dsw-alias-border-l2);
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.taskRowButton:hover,
+.taskRowButton:focus-visible {
+  background: var(--dsw-alias-interactive-bg-hover);
+}
+
+.taskRowMain {
+  display: grid;
+  flex: 1;
+  min-width: 0;
+  gap: 3px;
+}
+
+.taskRepo {
+  overflow: hidden;
+  color: var(--dsw-alias-label-tertiary);
+  font: var(--dsw-font-xxxs-11);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.taskRowTitle {
+  overflow: hidden;
+  font-size: 14px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.taskRowMeta {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 12px;
+}
+
+.taskState {
+  color: var(--dsw-alias-label-secondary);
+  font-size: 12px;
+}
+
+.taskState[data-state]::before {
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  margin-inline-end: 6px;
+  border-radius: 50%;
+  background: currentColor;
+  vertical-align: 2px;
+  content: '';
+}
+
+.taskState:is([data-state='waiting_input'], [data-state='awaiting_review'])::before {
+  color: var(--dsw-alias-state-warn-label);
+}
+
+.taskState:is([data-state='failed'], [data-state='blocked'])::before {
+  color: var(--dsw-alias-state-error-primary);
+}
+
+.taskState:is([data-state='running'], [data-state='queued'], [data-state='stopping'])::before {
+  color: var(--dsw-alias-state-business-primary);
+}
+
+.taskTime {
+  color: var(--dsw-alias-label-tertiary);
+  font-size: 11px;
+}
+
+.teamSwitcher {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--dsw-alias-label-secondary);
+  font: var(--dsw-font-xs-13);
+}
+
+.teamSwitcher select {
+  min-height: 36px;
+  padding: 0 8px;
+  border: 1px solid var(--dsw-alias-border-l3);
+  border-radius: var(--dsw-radius-sm);
+  background: var(--dsw-alias-bg-layer-1);
+  color: var(--dsw-alias-label-primary);
+  font: inherit;
+}
+
+.teamCard {
+  display: grid;
+  gap: 16px;
+  min-width: 0;
+  padding: 22px 24px;
+  border: 1px solid var(--dsw-alias-border-l2);
+  border-radius: 14px;
+  background: var(--dsw-alias-bg-layer-1);
+}
+
+.teamCardHeading {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.teamCardHeading h2 {
+  margin: 4px 0 0;
+  overflow-wrap: anywhere;
+  font-size: 22px;
+}
+
+.teamRoleBadge {
+  flex: none;
+  padding: 3px 9px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--dsw-alias-state-business-primary) 12%, transparent);
+  color: var(--dsw-alias-state-business-primary);
+  font: var(--dsw-font-xxs-strong-12);
+}
+
+.teamFacts {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 14px;
+  margin: 0;
+}
+
+.teamFacts div {
+  min-width: 0;
+}
+
+.teamFacts dt {
+  margin-bottom: 4px;
+  color: var(--dsw-alias-label-tertiary);
+  font-size: 11px;
+}
+
+.teamFacts dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+  font-size: 13px;
+}
+
+.teamMembers {
+  display: block;
+  margin-top: 3px;
+  color: var(--dsw-alias-label-tertiary);
+  font-size: 11px;
+}
+
+.teamRepository {
+  display: grid;
+  gap: 2px;
+}
+
+.teamRepository code {
+  overflow-wrap: anywhere;
+  font-family: var(--ds-font-family-code);
+  font-size: 12px;
+}
+
+.teamRepositoryId {
+  color: var(--dsw-alias-label-tertiary);
+  font-family: var(--ds-font-family-code);
+  font-size: 10px;
+}
+
+.teamBindForm {
+  display: grid;
+  gap: 8px;
+  padding-top: 16px;
+  border-top: 1px solid var(--dsw-alias-border-l2);
+}
+
+.teamBindLabel {
+  color: var(--dsw-alias-label-secondary);
+  font: var(--dsw-font-xxs-strong-12);
+}
+
+.teamBindRow {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.teamInput {
+  flex: 1;
+  min-width: 220px;
+  min-height: 38px;
+  padding: 0 10px;
+  border: 1px solid var(--dsw-alias-border-l3);
+  border-radius: var(--dsw-radius-sm);
+  background: var(--dsw-alias-bg-base);
+  color: var(--dsw-alias-label-primary);
+  font: inherit;
+}
+
+.teamInput:focus-visible {
+  outline: 2px solid var(--dsw-alias-state-business-primary);
+  outline-offset: -1px;
+}
+
+.teamHint {
+  margin: 0;
+  color: var(--dsw-alias-label-tertiary);
+  font: var(--dsw-font-xxxs-11);
+}
+
+.teamLocked {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+  padding-top: 16px;
+  border-top: 1px solid var(--dsw-alias-border-l2);
+}
+
+.teamLocked p {
+  margin: 0;
+  color: var(--dsw-alias-label-secondary);
+  font: var(--dsw-font-xs-13);
+}
+
+.teamNotice {
+  margin: 0;
+  padding: 9px 12px;
+  border: 1px solid color-mix(in srgb, var(--dsw-alias-state-success-primary) 35%, transparent);
+  border-radius: var(--dsw-radius-md);
+  color: var(--dsw-alias-state-success-primary);
+  font: var(--dsw-font-xs-13);
+}
+
+.teamList {
+  display: grid;
+  gap: 8px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.teamRow {
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+  padding: 14px 16px;
+  border: 1px solid var(--dsw-alias-border-l2);
+  border-radius: 11px;
+  background: var(--dsw-alias-bg-layer-1);
+}
+
+.teamRowTop {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.teamIssueLink {
+  display: inline-flex;
+  gap: 7px;
+  overflow-wrap: anywhere;
+  color: var(--dsw-alias-label-primary);
+  font: var(--dsw-font-xs-strong-13);
+  text-decoration: none;
+}
+
+.teamIssueLink:hover {
+  color: var(--dsw-alias-state-business-primary);
+  text-decoration: underline;
+}
+
+.teamIssueNumber {
+  flex: none;
+  color: var(--dsw-alias-label-tertiary);
+  font-family: var(--ds-font-family-code);
+  font-size: 12px;
+}
+
+.teamStatusBadge {
+  flex: none;
+  padding: 2px 8px;
+  border: 1px solid var(--dsw-alias-border-l3);
+  border-radius: 999px;
+  color: var(--dsw-alias-label-secondary);
+  font: var(--dsw-font-xxs-12);
+}
+
+.teamStatusBadge[data-status='awaiting_review'] {
+  border-color: color-mix(in srgb, var(--dsw-alias-state-warn-label) 45%, transparent);
+  color: var(--dsw-alias-state-warn-label);
+}
+
+.teamStatusBadge[data-status='merged'] {
+  border-color: color-mix(in srgb, var(--dsw-alias-state-success-primary) 45%, transparent);
+  color: var(--dsw-alias-state-success-primary);
+}
+
+.teamMeta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 14px;
+  color: var(--dsw-alias-label-tertiary);
+  font: var(--dsw-font-xxs-12);
+}
+
+.teamPullRequest {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.teamPullRequest a {
+  color: var(--dsw-alias-link);
+  text-decoration: none;
+}
+
+.teamPullRequest a:hover {
+  text-decoration: underline;
+}
+
+.teamPullRequest [data-checks='failed'] {
+  color: var(--dsw-alias-state-error-primary);
+}
+
+.teamPullRequest [data-checks='passed'] {
+  color: var(--dsw-alias-state-success-primary);
+}
+
 .pageHeader {
   display: flex;
   justify-content: space-between;
@@ -3085,6 +3563,31 @@
     justify-content: flex-end;
     max-width: 43%;
     gap: 1px 6px;
+  }
+
+  .tasksToolbar {
+    width: 100%;
+  }
+
+  .taskRowButton,
+  .teamRowTop {
+    align-items: flex-start;
+    flex-direction: column;
+    gap: 7px;
+  }
+
+  .taskRowMeta {
+    justify-content: space-between;
+    width: 100%;
+  }
+
+  .teamFacts {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .teamInput {
+    min-width: 0;
+    width: 100%;
   }
 
   .pageTabs,

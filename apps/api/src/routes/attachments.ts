@@ -1,4 +1,4 @@
-import { and, eq, isNull } from 'drizzle-orm';
+import { and, eq, isNull, or } from 'drizzle-orm';
 import type { FastifyInstance } from 'fastify';
 
 import {
@@ -11,7 +11,7 @@ import {
   attachmentKindFor,
   uuidSchema,
 } from '@moyu/contracts';
-import { artifacts, repositories, taskLinks, type Database } from '@moyu/db';
+import { artifacts, conversations, repositories, taskLinks, type Database } from '@moyu/db';
 
 import type { Authenticate } from '../auth/guards';
 import type { ApiConfig } from '../config';
@@ -179,12 +179,19 @@ export function registerAttachmentRoutes(
       const [owned] = await database
         .select({ artifact: artifacts })
         .from(artifacts)
+        .leftJoin(conversations, eq(conversations.id, artifacts.conversationId))
         .innerJoin(repositories, eq(artifacts.repositoryId, repositories.id))
         .where(
           and(
             eq(artifacts.id, attachmentId),
             eq(artifacts.type, 'attachment'),
-            eq(repositories.ownerId, auth.owner.id),
+            or(
+              // A conversation-bound attachment belongs to that conversation's
+              // owner. A legacy artifact without a conversation is only readable
+              // by the repository's own owner, never by an organisation member.
+              eq(conversations.ownerId, auth.owner.id),
+              and(isNull(artifacts.conversationId), eq(repositories.ownerId, auth.owner.id)),
+            ),
           ),
         )
         .limit(1);
@@ -223,12 +230,16 @@ export function registerAttachmentRoutes(
     const [row] = await database
       .select({ artifact: artifacts })
       .from(artifacts)
+      .leftJoin(conversations, eq(conversations.id, artifacts.conversationId))
       .innerJoin(repositories, eq(artifacts.repositoryId, repositories.id))
       .where(
         and(
           eq(artifacts.id, attachmentId),
           eq(artifacts.type, 'attachment'),
-          eq(repositories.ownerId, auth.owner.id),
+          or(
+            eq(conversations.ownerId, auth.owner.id),
+            and(isNull(artifacts.conversationId), eq(repositories.ownerId, auth.owner.id)),
+          ),
           isNull(artifacts.revokedAt),
         ),
       )

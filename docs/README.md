@@ -10,6 +10,7 @@
 | 仓库约定与设置字段 | [仓库约定](../AGENTS.md)、[设置映射](./M6-C-SETTINGS-MAPPING.md)、[历史开发指南](./DEVELOPMENT-GUIDE.md) |
 | 当前交付边界与未完成动作 | [M6-C 最终状态](./M6-C-FINAL-STATUS-2026-11-16.md) |
 | 当前真人验收修复 | [MoYu Issue #79](https://github.com/bouyer-sutrasky/MoYu/issues/79) |
+| 组织协作阶段交接 | [阶段 1](./STAGE-1-HANDOFF.md)、[阶段 2](./STAGE-2-HANDOFF.md) |
 
 ## 历史设计与验收记录
 
