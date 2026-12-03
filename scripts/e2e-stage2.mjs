@@ -414,6 +414,24 @@ async function main() {
     checks.adminChat = true;
     await screenshot(adminPage, 'after-admin-chat-desktop-light.png');
 
+    // Same browser, 换号: the administrator leaves, a member signs in, and no
+    // administrator Chat content or tab survives the switch.
+    await adminPage.getByRole('button', { name: '换号' }).click();
+    await adminPage.locator('#login-name').waitFor({ state: 'visible', timeout: 20_000 });
+    await login(adminPage, afterBase, 'Xero-Blip');
+    await adminPage.getByRole('heading', { name: '我的任务' }).waitFor();
+    assert(
+      (await adminPage.getByRole('tab').count()) === 1,
+      'Chat tab survived an account switch to a member',
+    );
+    const switchedBody = await adminPage.locator('body').innerText();
+    assert(
+      !switchedBody.includes('管理员 Chat 已就绪'),
+      'previous administrator Chat content survived the account switch',
+    );
+    checks.sameBrowserAccountSwitch = true;
+    await screenshot(adminPage, 'after-switch-member-desktop-light.png');
+
     // A locked administrator session is still rejected before the agent.
     const adminLocked = await browser.newContext({ viewport: { width: 1200, height: 820 } });
     const adminLockedPage = await adminLocked.newPage();
@@ -604,6 +622,7 @@ async function main() {
         'after-team-unbound-desktop-light.png',
         'after-team-bound-desktop-light.png',
         'after-admin-chat-desktop-light.png',
+        'after-switch-member-desktop-light.png',
         'after-my-tasks-member-desktop-light.png',
         'after-team-published-member-desktop-light.png',
         'after-my-tasks-member-mobile-light.png',

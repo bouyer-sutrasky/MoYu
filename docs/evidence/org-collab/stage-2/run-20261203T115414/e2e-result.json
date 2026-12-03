@@ -1,5 +1,5 @@
 {
-  "runAt": "2026-12-03T11:53:10.929Z",
+  "runAt": "2026-12-03T11:54:38.742Z",
   "afterPort": 4412,
   "beforePort": 4414,
   "checks": {
@@ -8,6 +8,7 @@
     "adminUnlock": true,
     "repositoryBinding": true,
     "adminChat": true,
+    "sameBrowserAccountSwitch": true,
     "lockedAdminChatRejected": true,
     "memberMyTasks": true,
     "memberChatTabAbsent": true,
@@ -24,6 +25,7 @@
     "after-team-unbound-desktop-light.png",
     "after-team-bound-desktop-light.png",
     "after-admin-chat-desktop-light.png",
+    "after-switch-member-desktop-light.png",
     "after-my-tasks-member-desktop-light.png",
     "after-team-published-member-desktop-light.png",
     "after-my-tasks-member-mobile-light.png",
