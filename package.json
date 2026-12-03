@@ -29,7 +29,8 @@
     "test:e2e": "node scripts/e2e.mjs",
     "typecheck": "pnpm -r --if-present typecheck",
     "auth:bootstrap": "pnpm --filter @moyu/api auth:bootstrap",
-    "auth:migrate": "pnpm --filter @moyu/api auth:migrate"
+    "auth:migrate": "pnpm --filter @moyu/api auth:migrate",
+    "auth:recover": "pnpm --filter @moyu/api auth:recover"
   },
   "devDependencies": {
     "@eslint/js": "9.39.5",

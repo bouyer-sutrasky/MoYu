@@ -15,8 +15,22 @@ import { loadConfig } from '../config';
  * repositories and history) and refuses to guess when several owner rows are
  * unmapped. Re-running never duplicates or reactivates an account.
  *
- * Usage: pnpm --filter @moyu/api auth:migrate
+ * Usage:
+ *   pnpm --filter @moyu/api auth:migrate
+ *   pnpm --filter @moyu/api auth:migrate -- --admin-owner <owner-uuid>
  */
+function readAdminOwnerArgument(argv: readonly string[]): string | undefined {
+  const index = argv.findIndex((argument) => argument === '--admin-owner');
+  if (index === -1) {
+    return undefined;
+  }
+  const value = argv[index + 1]?.trim();
+  if (!value) {
+    throw new Error('--admin-owner requires an owner UUID');
+  }
+  return value;
+}
+
 async function main(): Promise<void> {
   const config = loadConfig();
   if (!config.databaseUrl) {
@@ -26,7 +40,9 @@ async function main(): Promise<void> {
   const pool = createPool(config.databaseUrl, { max: 2 });
   const database = createDatabase(pool);
   try {
-    const result = await migrateAccounts(database);
+    const result = await migrateAccounts(database, {
+      adminOwnerId: readAdminOwnerArgument(process.argv.slice(2)),
+    });
     process.stdout.write(
       [
         '',
@@ -34,9 +50,12 @@ async function main(): Promise<void> {
         `  mapped legacy owner: ${result.mappedLegacyOwnerId ?? 'none'}`,
         `  created: ${result.created.length > 0 ? result.created.join(', ') : 'none'}`,
         `  already present: ${result.existing.length > 0 ? result.existing.join(', ') : 'none'}`,
+        result.unmappedLegacyOwnerIds.length > 0
+          ? `  preserved unmapped legacy owners: ${result.unmappedLegacyOwnerIds.join(', ')}`
+          : '  preserved unmapped legacy owners: none',
         '',
         result.mappedLegacyOwnerId
-          ? 'The legacy owner row now belongs to sutrasky; its passkeys and history were preserved.'
+          ? 'The chosen legacy owner row now belongs to sutrasky; its passkeys and history were preserved.'
           : 'Run `pnpm --filter @moyu/api auth:bootstrap` to register a passkey.',
         '',
       ].join('\n'),
@@ -54,9 +73,9 @@ async function main(): Promise<void> {
               `  - ${candidate.id}  displayName=${candidate.displayName}  createdAt=${candidate.createdAt.toISOString()}`,
           ),
           '',
-          'To map a chosen row, set its login_name/login_name_normalized to sutrasky and',
-          'role to admin, then re-run auth:migrate. Export the other rows before changing',
-          'them; do not delete owner history.',
+          'Re-run with the chosen UUID as the administrator, for example:',
+          '  pnpm --filter @moyu/api auth:migrate -- --admin-owner <owner-uuid>',
+          'Other rows keep their UUID, credentials, repositories and history untouched.',
           '',
         ].join('\n'),
       );

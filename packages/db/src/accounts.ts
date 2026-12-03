@@ -53,13 +53,28 @@ export class AmbiguousAccountMigrationError extends Error {
   }
 }
 
+export interface AccountMigrationOptions {
+  /**
+   * Explicit legacy owner UUID to become `sutrasky`. Required when more than one
+   * unmapped owner exists; the remaining rows are preserved untouched with their
+   * UUIDs, credentials, repositories and history.
+   */
+  adminOwnerId?: string;
+}
+
 export interface AccountMigrationResult {
   created: string[];
   existing: string[];
   mappedLegacyOwnerId: string | null;
+  /** Legacy owner rows left without a login name because another row was chosen. */
+  unmappedLegacyOwnerIds: string[];
 }
 
 export const ACCOUNT_MIGRATION_LOCK_KEY = 918_273_649;
+
+function toCandidate(row: Owner): AccountMigrationCandidate {
+  return { id: row.id, displayName: row.displayName, createdAt: row.createdAt };
+}
 
 /**
  * Repeatable account seed and legacy migration.
@@ -68,10 +83,15 @@ export const ACCOUNT_MIGRATION_LOCK_KEY = 918_273_649;
  * - A legacy database with exactly one owner that has no login name maps that
  *   row onto `sutrasky` in place, preserving its UUID, credentials, repositories
  *   and history.
- * - Two or more unmapped owners are ambiguous: the call throws before writing.
+ * - Two or more unmapped owners are ambiguous: the call throws before writing,
+ *   unless `adminOwnerId` explicitly selects the administrator. The other rows
+ *   stay untouched and keep their history.
  * - Re-running never reactivates a disabled account and never duplicates one.
  */
-export async function migrateAccounts(database: Database): Promise<AccountMigrationResult> {
+export async function migrateAccounts(
+  database: Database,
+  options: AccountMigrationOptions = {},
+): Promise<AccountMigrationResult> {
   return database.transaction(async (transaction) => {
     await transaction.execute(
       sql`select pg_advisory_xact_lock(${ACCOUNT_MIGRATION_LOCK_KEY}::bigint)`,
@@ -85,44 +105,41 @@ export async function migrateAccounts(database: Database): Promise<AccountMigrat
     );
 
     const unmapped = rows.filter((row) => row.loginNameNormalized === null);
-    if (unmapped.length > 1) {
-      throw new AmbiguousAccountMigrationError(
-        unmapped.map((row) => ({
-          id: row.id,
-          displayName: row.displayName,
-          createdAt: row.createdAt,
-        })),
-      );
-    }
-
     let mappedLegacyOwnerId: string | null = null;
-    if (unmapped.length === 1) {
-      const legacy = unmapped[0] as Owner;
-      if (byLoginName.has(ADMIN_LOGIN_NAME)) {
-        throw new AmbiguousAccountMigrationError([
-          {
-            id: legacy.id,
-            displayName: legacy.displayName,
-            createdAt: legacy.createdAt,
-          },
-        ]);
+
+    if (!byLoginName.has(ADMIN_LOGIN_NAME)) {
+      let chosen: Owner | undefined;
+      if (options.adminOwnerId) {
+        chosen = unmapped.find((row) => row.id === options.adminOwnerId);
+        if (!chosen) {
+          throw new Error(
+            `adminOwnerId ${options.adminOwnerId} is not an unmapped owner row; nothing was written`,
+          );
+        }
+      } else if (unmapped.length === 1) {
+        chosen = unmapped[0];
+      } else if (unmapped.length > 1) {
+        throw new AmbiguousAccountMigrationError(unmapped.map(toCandidate));
       }
-      const [mapped] = await transaction
-        .update(owners)
-        .set({
-          displayName: ADMIN_LOGIN_NAME,
-          loginName: ADMIN_LOGIN_NAME,
-          loginNameNormalized: ADMIN_LOGIN_NAME,
-          role: 'admin',
-          updatedAt: sql`now()`,
-        })
-        .where(eq(owners.id, legacy.id))
-        .returning();
-      if (!mapped) {
-        throw new Error('legacy owner mapping returned no row');
+
+      if (chosen) {
+        const [mapped] = await transaction
+          .update(owners)
+          .set({
+            displayName: ADMIN_LOGIN_NAME,
+            loginName: ADMIN_LOGIN_NAME,
+            loginNameNormalized: ADMIN_LOGIN_NAME,
+            role: 'admin',
+            updatedAt: sql`now()`,
+          })
+          .where(eq(owners.id, chosen.id))
+          .returning();
+        if (!mapped) {
+          throw new Error('legacy owner mapping returned no row');
+        }
+        mappedLegacyOwnerId = mapped.id;
+        byLoginName.set(ADMIN_LOGIN_NAME, mapped);
       }
-      mappedLegacyOwnerId = mapped.id;
-      byLoginName.set(ADMIN_LOGIN_NAME, mapped);
     }
 
     const created: string[] = [];
@@ -150,7 +167,14 @@ export async function migrateAccounts(database: Database): Promise<AccountMigrat
       created.push(account.loginName);
     }
 
-    return { created, existing, mappedLegacyOwnerId };
+    return {
+      created,
+      existing,
+      mappedLegacyOwnerId,
+      unmappedLegacyOwnerIds: unmapped
+        .filter((row) => row.id !== mappedLegacyOwnerId)
+        .map((row) => row.id),
+    };
   });
 }
 

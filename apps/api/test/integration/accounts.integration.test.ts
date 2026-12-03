@@ -145,6 +145,52 @@ describe('fixed account seed and legacy migration on real PostgreSQL', () => {
     }
   }, 60_000);
 
+  it('maps an explicitly selected administrator and preserves other owners', async () => {
+    const selected = await createTestDatabase();
+    try {
+      const inserted = await selected.db
+        .insert(owners)
+        .values([{ displayName: 'Chosen Owner' }, { displayName: 'Preserved Owner' }])
+        .returning();
+      const chosen = inserted[0];
+      const preserved = inserted[1];
+      if (!chosen || !preserved) {
+        throw new Error('legacy owner seed failed');
+      }
+
+      const first = await migrateAccounts(selected.db, { adminOwnerId: chosen.id });
+      expect(first.mappedLegacyOwnerId).toBe(chosen.id);
+      expect(first.created).toHaveLength(4);
+      expect(first.unmappedLegacyOwnerIds).toEqual([preserved.id]);
+      const mapped = await findAccountByLoginName(selected.db, 'sutrasky');
+      expect(mapped?.id).toBe(chosen.id);
+      const rows = await selected.db.select().from(owners);
+      expect(rows).toHaveLength(6);
+      expect(rows.find((row) => row.id === preserved.id)?.loginNameNormalized).toBeNull();
+
+      const repeat = await migrateAccounts(selected.db, { adminOwnerId: chosen.id });
+      expect(repeat.created).toEqual([]);
+      expect(repeat.mappedLegacyOwnerId).toBeNull();
+      expect(repeat.unmappedLegacyOwnerIds).toEqual([preserved.id]);
+      expect(await selected.db.select().from(owners)).toHaveLength(6);
+    } finally {
+      await selected.drop();
+    }
+  }, 60_000);
+
+  it('refuses an explicit administrator id that is not an unmapped owner', async () => {
+    const database = await createTestDatabase();
+    try {
+      await database.db.insert(owners).values({ displayName: 'Only Owner' });
+      await expect(migrateAccounts(database.db, { adminOwnerId: randomUUID() })).rejects.toThrow(
+        /is not an unmapped owner row/,
+      );
+      expect(await database.db.select().from(owners)).toHaveLength(1);
+    } finally {
+      await database.drop();
+    }
+  }, 60_000);
+
   it('stops without writing when several legacy owners are ambiguous', async () => {
     const ambiguous = await createTestDatabase();
     try {

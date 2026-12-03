@@ -42,7 +42,7 @@ import {
   setBootstrapCookie,
   setSessionCookie,
 } from '../auth/cookies';
-import { createAuthenticate } from '../auth/guards';
+import { createAuthenticate, requireAdminUnlocked } from '../auth/guards';
 import { lockAuthState } from '../auth/locks';
 import {
   generateAuthenticationOptionsFor,
@@ -234,61 +234,95 @@ export function registerAuthRoutes(
     });
   });
 
+  const issueLoginChallenge = async (
+    request: FastifyRequest,
+    reply: FastifyReply,
+    account: Owner,
+  ) => {
+    const credentials = await activeCredentials(database, account.id);
+    if (credentials.length === 0) {
+      throw ApiProblem.conflict(
+        'This account requires a passkey but has none; ask the operator for a recovery code',
+      );
+    }
+    const options = await generateAuthenticationOptionsFor(
+      config,
+      credentials.map(toCredentialDescriptor),
+    );
+    const challenge = await createChallenge(database, {
+      kind: 'authentication',
+      purpose: 'login',
+      ownerId: account.id,
+      options: options as unknown as Record<string, unknown>,
+      context: { loginName: account.loginName },
+      ttlMs: config.challengeTtlMs,
+    });
+    request.log.info(
+      { event: 'auth.login_passkey_challenge', account: account.loginName },
+      'name login requires a passkey ceremony',
+    );
+    return sendData(reply, request, {
+      status: 'passkey_required' as const,
+      ceremonyId: challenge.id,
+      optionsJSON: options as unknown as Record<string, unknown>,
+      account: toAccountChoice(account),
+    });
+  };
+
   app.post('/api/v1/auth/accounts/login', async (request, reply) => {
     enforceRateLimit(accountLoginLimiter, clientIp(request));
     const input = parseInput(accountLoginInputSchema, request.body);
-    const account = requireAccount(
+    const initial = requireAccount(
       await findAccountByLoginName(database, input.loginName),
       'Unknown or disabled account',
     );
-    assertAccountLoginAllowed(config, account);
+    assertAccountLoginAllowed(config, initial);
 
-    const credentials = await activeCredentials(database, account.id);
-    if (account.loginVerificationRequired) {
-      if (credentials.length === 0) {
-        throw ApiProblem.conflict(
-          'This account requires a passkey but has none; ask the operator for a recovery code',
-        );
-      }
-      const options = await generateAuthenticationOptionsFor(
-        config,
-        credentials.map(toCredentialDescriptor),
-      );
-      const challenge = await createChallenge(database, {
-        kind: 'authentication',
-        purpose: 'login',
-        ownerId: account.id,
-        options: options as unknown as Record<string, unknown>,
-        context: { loginName: account.loginName },
-        ttlMs: config.challengeTtlMs,
-      });
-      request.log.info(
-        { event: 'auth.login_passkey_challenge', account: account.loginName },
-        'name login requires a passkey ceremony',
-      );
-      return sendData(reply, request, {
-        status: 'passkey_required' as const,
-        ceremonyId: challenge.id,
-        optionsJSON: options as unknown as Record<string, unknown>,
-        account: toAccountChoice(account),
-      });
+    if (initial.loginVerificationRequired) {
+      return issueLoginChallenge(request, reply, initial);
     }
 
-    const created = await sessionService.create({
-      ownerId: account.id,
-      credentialId: null,
-      authMethod: 'name',
-      userAgent: request.headers['user-agent'] ?? null,
+    // Re-read the policy and create the name session under the same lock that
+    // the verification toggle and its session sweep take. A concurrent toggle
+    // therefore either observes this session and revokes it, or this login sees
+    // the enabled policy and returns a passkey challenge instead.
+    const outcome = await database.transaction(async (transaction) => {
+      await lockAuthState(transaction);
+      const [fresh] = await transaction
+        .select()
+        .from(owners)
+        .where(eq(owners.id, initial.id))
+        .limit(1);
+      const account = requireAccount(fresh, 'Account no longer exists');
+      assertAccountLoginAllowed(config, account);
+      if (account.loginVerificationRequired) {
+        return { kind: 'passkey' as const, account };
+      }
+      const created = await sessionService.create(
+        {
+          ownerId: account.id,
+          credentialId: null,
+          authMethod: 'name',
+          userAgent: request.headers['user-agent'] ?? null,
+        },
+        transaction,
+      );
+      return { kind: 'signed_in' as const, account, created };
     });
-    setSessionCookie(reply, config, created.token, created.session.expiresAt);
+
+    if (outcome.kind === 'passkey') {
+      return issueLoginChallenge(request, reply, outcome.account);
+    }
+
+    setSessionCookie(reply, config, outcome.created.token, outcome.created.session.expiresAt);
     request.log.info(
-      { event: 'auth.login', method: 'name', account: account.loginName },
+      { event: 'auth.login', method: 'name', account: outcome.account.loginName },
       'account signed in with a login name',
     );
     return sendData(reply, request, {
       status: 'signed_in' as const,
-      me: await buildMe(database, account, created.session, credentials),
-      expiresAt: created.session.expiresAt.toISOString(),
+      me: await buildMe(database, outcome.account, outcome.created.session),
+      expiresAt: outcome.created.session.expiresAt.toISOString(),
     });
   });
 
@@ -636,6 +670,11 @@ export function registerAuthRoutes(
 
     if (sessionContext) {
       account = requireAccount(sessionContext.owner, 'Signed-in session is no longer valid');
+      // Changing the administrator's own passkeys is a management action, not a
+      // development action: a name-only admin session must unlock first.
+      if (account.role === 'admin') {
+        requireAdminUnlocked(sessionContext);
+      }
       const existing = await activeCredentials(database, account.id);
       if (existing.length === 0) {
         throw ApiProblem.conflict(
@@ -753,6 +792,9 @@ export function registerAuthRoutes(
         throw ApiProblem.unauthorized('Signed-in session no longer matches this ceremony');
       }
       account = requireAccount(sessionContext.owner, 'Signed-in session is no longer valid');
+      if (account.role === 'admin') {
+        requireAdminUnlocked(sessionContext);
+      }
       if (challenge.ownerId !== account.id) {
         throw ApiProblem.unauthorized('Registration ceremony does not match this account');
       }
@@ -974,6 +1016,9 @@ export function registerAuthRoutes(
       }
       const params = request.params as { id?: string };
       const credentialId = parseInput(uuidSchema, params.id);
+      if (auth.owner.role === 'admin') {
+        requireAdminUnlocked(auth);
+      }
 
       const revoked = await database.transaction(async (transaction) => {
         // Count and revoke in one transaction while holding the auth-state lock.

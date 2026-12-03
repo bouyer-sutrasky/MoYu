@@ -2,7 +2,18 @@ CREATE TYPE "public"."account_role" AS ENUM('admin', 'member');--> statement-bre
 CREATE TYPE "public"."account_status" AS ENUM('active', 'disabled');--> statement-breakpoint
 CREATE TYPE "public"."auth_challenge_purpose" AS ENUM('login', 'admin_unlock', 'registration');--> statement-breakpoint
 CREATE TYPE "public"."session_auth_method" AS ENUM('name', 'passkey');--> statement-breakpoint
-ALTER TYPE "public"."bootstrap_code_purpose" ADD VALUE 'enrollment';--> statement-breakpoint
+DO $$
+BEGIN
+  IF NOT EXISTS (
+    SELECT 1
+      FROM pg_enum enum
+      JOIN pg_type type ON type.oid = enum.enumtypid
+     WHERE type.typname = 'bootstrap_code_purpose'
+       AND enum.enumlabel = 'enrollment'
+  ) THEN
+    EXECUTE 'ALTER TYPE "public"."bootstrap_code_purpose" ADD VALUE ''enrollment''';
+  END IF;
+END $$;--> statement-breakpoint
 ALTER TABLE "auth_challenges" ADD COLUMN "purpose" "auth_challenge_purpose";--> statement-breakpoint
 ALTER TABLE "owners" ADD COLUMN "login_name" text;--> statement-breakpoint
 ALTER TABLE "owners" ADD COLUMN "login_name_normalized" text;--> statement-breakpoint

@@ -193,7 +193,7 @@ describe('passkey login racing credential revocation on real PostgreSQL', () => 
   async function seedOwner(label: string): Promise<Owner> {
     const [owner] = await testDatabase.db
       .insert(owners)
-      .values({ displayName: `Race ${label} ${randomUUID()}`, role: 'admin' })
+      .values({ displayName: `Race ${label} ${randomUUID()}` })
       .returning();
     if (!owner) {
       throw new Error('owner seed failed');

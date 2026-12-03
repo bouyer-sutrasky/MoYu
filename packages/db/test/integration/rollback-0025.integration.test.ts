@@ -1,0 +1,177 @@
+import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { readFile } from 'node:fs/promises';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+import { sql } from 'drizzle-orm';
+import { afterEach, beforeAll, describe, expect, it } from 'vitest';
+
+import { migrateAccounts } from '../../src/accounts';
+import { owners } from '../../src/schema';
+import { migrateDatabase } from '../../src/migrate';
+import { createTestDatabase, expectedMigrationCount, type TestDatabase } from './helpers';
+
+const ROOT = fileURLToPath(new URL('../../../../', import.meta.url));
+const FORWARD = path.join(ROOT, 'packages/db/migrations/0025_colossal_star_brand.sql');
+const ROLLBACK = path.join(
+  ROOT,
+  'packages/db/migrations/rollback/0025_colossal_star_brand.down.sql',
+);
+
+let hash = '';
+let latestLedgerTotal = 0;
+const databases: TestDatabase[] = [];
+
+async function readState(database: TestDatabase) {
+  const columns = await database.pool.query<{ table_name: string; column_name: string }>(
+    `select table_name, column_name
+       from information_schema.columns
+      where table_schema = 'public'
+        and (
+          (table_name = 'auth_challenges' and column_name = 'purpose')
+          or (table_name = 'owners' and column_name = 'login_name')
+          or (table_name = 'sessions' and column_name in ('admin_unlocked_at', 'auth_method'))
+        )
+      order by table_name, column_name`,
+  );
+  const enums = await database.pool.query<{ typname: string }>(
+    `select typname from pg_type
+      where typtype = 'e' and typname in (
+        'account_role', 'account_status', 'session_auth_method', 'auth_challenge_purpose'
+      )
+      order by typname`,
+  );
+  const enrollment = await database.pool.query<{ count: number }>(
+    `select count(*)::int as count
+       from pg_enum enum
+       join pg_type type on type.oid = enum.enumtypid
+      where type.typname = 'bootstrap_code_purpose' and enum.enumlabel = 'enrollment'`,
+  );
+  const ledger = await database.pool.query<{ total: number }>(
+    'select count(*)::int as total from drizzle.__drizzle_migrations',
+  );
+  return {
+    columns: columns.rows.map((row) => `${row.table_name}.${row.column_name}`),
+    enums: enums.rows.map((row) => row.typname),
+    enrollmentCount: enrollment.rows[0]?.count ?? -1,
+    ledgerTotal: ledger.rows[0]?.total ?? -1,
+  };
+}
+
+function runRollback(database: TestDatabase) {
+  return spawnSync(
+    'psql',
+    [database.url, '-v', 'ON_ERROR_STOP=1', '-v', `hash=${hash}`, '-f', ROLLBACK],
+    { encoding: 'utf8' },
+  );
+}
+
+afterEach(async () => {
+  while (databases.length > 0) {
+    await databases.pop()?.drop();
+  }
+});
+
+describe('0025 rollback and re-apply on real PostgreSQL', () => {
+  beforeAll(async () => {
+    hash = createHash('sha256')
+      .update(await readFile(FORWARD))
+      .digest('hex');
+    latestLedgerTotal = await expectedMigrationCount();
+  });
+
+  it('re-applies after a rollback even though the enrollment enum value remains', async () => {
+    const database = await createTestDatabase();
+    databases.push(database);
+
+    const before = await readState(database);
+    expect(before.columns).toEqual([
+      'auth_challenges.purpose',
+      'owners.login_name',
+      'sessions.admin_unlocked_at',
+      'sessions.auth_method',
+    ]);
+    expect(before.enrollmentCount).toBe(1);
+    expect(before.ledgerTotal).toBe(latestLedgerTotal);
+
+    const down = runRollback(database);
+    expect(down.stderr).toBe('');
+    expect(down.status).toBe(0);
+    const rolledBack = await readState(database);
+    expect(rolledBack.columns).toEqual([]);
+    expect(rolledBack.enums).toEqual([]);
+    expect(rolledBack.enrollmentCount).toBe(1);
+    expect(rolledBack.ledgerTotal).toBe(latestLedgerTotal - 1);
+
+    await migrateDatabase(database.db);
+    const reapplied = await readState(database);
+    expect(reapplied.columns).toEqual(before.columns);
+    expect(reapplied.enums).toEqual(before.enums);
+    expect(reapplied.enrollmentCount).toBe(1);
+    expect(reapplied.ledgerTotal).toBe(latestLedgerTotal);
+  }, 60_000);
+
+  it('refuses while several accounts exist and preserves their data', async () => {
+    const database = await createTestDatabase();
+    databases.push(database);
+    await migrateAccounts(database.db);
+
+    const down = runRollback(database);
+    expect(down.status).not.toBe(0);
+    expect(down.stderr).toContain('Refusing to reverse 0025');
+    expect(await database.db.select().from(owners)).toHaveLength(5);
+    expect((await readState(database)).columns).not.toEqual([]);
+  }, 60_000);
+
+  it('round-trips a single mapped legacy owner through rollback and re-upgrade', async () => {
+    const database = await createTestDatabase();
+    databases.push(database);
+    const [legacy] = await database.db
+      .insert(owners)
+      .values({ displayName: 'Legacy Owner' })
+      .returning();
+    if (!legacy) {
+      throw new Error('legacy owner seed failed');
+    }
+    // The rollback guard accepts one owner row. Map that row in place the same
+    // way the account migration would, without seeding the four member rows.
+    await database.pool.query(
+      `update owners
+          set display_name = 'sutrasky',
+              login_name = 'sutrasky',
+              login_name_normalized = 'sutrasky',
+              role = 'admin'
+        where id = $1`,
+      [legacy.id],
+    );
+
+    const down = runRollback(database);
+    expect(down.stderr).toBe('');
+    expect(down.status).toBe(0);
+    expect((await readState(database)).columns).toEqual([]);
+
+    await migrateDatabase(database.db);
+    const reapplied = await readState(database);
+    expect(reapplied.columns).toContain('owners.login_name');
+    expect(reapplied.enrollmentCount).toBe(1);
+    const rows = await database.db.select().from(owners);
+    expect(rows).toHaveLength(1);
+    expect(rows[0]?.loginName).toBeNull();
+
+    // Rollback dropped the login names. Re-seeding with an explicit choice maps
+    // the saved UUID and creates the four member rows without losing the owner.
+    const reseeded = await migrateAccounts(database.db, { adminOwnerId: legacy.id });
+    expect(reseeded.mappedLegacyOwnerId).toBe(legacy.id);
+    expect(reseeded.unmappedLegacyOwnerIds).toEqual([]);
+    const reseededRows = await database.db.select().from(owners);
+    expect(reseededRows).toHaveLength(5);
+    expect(reseededRows.find((row) => row.id === legacy.id)?.loginName).toBe('sutrasky');
+
+    // Keep the sql import used for a direct sanity read of the ledger.
+    const ledger = await database.db.execute(
+      sql`select count(*)::int as total from drizzle.__drizzle_migrations`,
+    );
+    expect(Number(ledger.rows[0]?.total)).toBe(latestLedgerTotal);
+  }, 60_000);
+});

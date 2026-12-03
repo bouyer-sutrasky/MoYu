@@ -31,6 +31,10 @@ Chat 权限、Issue/PR 发布、合并与回滚分别属于阶段 2–5。
 - 管理员设置（当前为 `/api/v1/repositories/:id/superagent/*`）要求 `role=admin` 且当前
   会话已用管理员 Passkey 解锁。解锁写入 `sessions.admin_unlocked_at`；退出、撤销凭据或
   换号后不保留。普通成员直接调用返回 403。
+- 管理员凭据的新增、确认与撤销同样要求当前会话已解锁；未解锁的管理员名字会话只能开发、
+  查看和请求合并，不能变更自己的 Passkey。管理员丢失设备时走服务器定向恢复，不放开该限制。
+- 名字登录在创建会话的事务内重新读取登录策略，并与“开启验证 + 撤销名字会话”共用同一把
+  `pg_advisory_xact_lock`；并发开启验证不会留下有效的名字会话。
 - `AUTH_ACCOUNTS_ENABLED` 默认 `false`：阶段 2 的按账号访问控制就绪前，仅 `sutrasky`
   可以建立会话。阶段 2 验收通过后再显式开启五账号入口。
 
@@ -73,7 +77,8 @@ Chat 权限、Issue/PR 发布、合并与回滚分别属于阶段 2–5。
 2. 旧库只有一个无登录名的 owner：原位映射为 `sutrasky`，保留 UUID、Passkey、个人仓库、
    会话和历史数据。
 3. 旧库有多个无登录名候选：事务回滚，打印每个候选的 `id`、`displayName`、`createdAt`，
-   退出码非 0；部署者明确选择后再运行。
+   退出码非 0；部署者用 `-- --admin-owner <uuid>` 明确选定后重跑。未选中的行保留原 UUID、
+   凭据、仓库和历史，不删除、也不自动归给其它账号。
 4. 重复运行不新增重复账号、不重启已停用账号；已存在的账号保留当前状态与显示名。
 
 部署顺序：
@@ -92,8 +97,17 @@ pnpm auth:bootstrap -- --account Xero-Blip
 # 该成员打开 https://<域名>/setup 输入绑定码
 ```
 
+设备或 Passkey 丢失时，数据库里的旧凭据仍显示有效，普通 `auth:bootstrap` 会拒绝出码。
+使用账号定向恢复命令，在同一事务内撤销该账号全部有效凭据与会话，再生成恢复码：
+
+```bash
+pnpm auth:recover -- --account sutrasky
+# 该账号打开 https://<域名>/setup 输入恢复码
+```
+
 `auth:bootstrap` 拒绝为仍有有效 Passkey 的账号生成绑定码；此时应在设置中追加凭据。
-绑定码与注册 token 只存 SHA-256 摘要，明文只打印到终端。
+绑定码与注册 token 只存 SHA-256 摘要，明文只打印到终端。签发新码只作废目标账号未完成的
+绑定码与注册 token，不影响其他账号；签发与作废在同一事务、同一把鉴权锁内完成。
 
 ## 回退
 
@@ -101,12 +115,14 @@ pnpm auth:bootstrap -- --account Xero-Blip
 2. 使用兼容多账号数据的应用版本；不要直接把旧单 owner 程序指向已写入多用户数据的库。
 3. 必要时按 `packages/db/migrations/rollback/0025_colossal_star_brand.down.sql` 回退：
    脚本在 owner 行超过 1 条时拒绝执行，避免把成员历史归给首个 owner；PostgreSQL 不能删除
-   枚举值，`bootstrap_code_purpose` 会保留未使用的 `enrollment`。
+   枚举值，`bootstrap_code_purpose` 会保留未使用的 `enrollment`。正向迁移已对该枚举值做
+   `IF NOT EXISTS` 判断，回退后重新 `db:migrate` 可以再次应用 0025。
 4. 需要恢复旧数据时，用发布前的一致备份还原数据库与制品；重新运行 `db:migrate` 和
    `auth:migrate` 后，已停用账号仍保持停用。
 
 ## 验证记录
 
-见本阶段 PR 描述与 `docs/evidence/org-collab/stage-1/`。真实设备 Passkey、正式目标仓库和
-生产部署不属于本阶段派单，需由所有者在最终域名上补验；自动化使用 Playwright + CDP
-虚拟认证器，仅作为自动化证据。
+见本阶段 PR 描述与 `docs/evidence/org-collab/stage-1/`。浏览器验收在隔离环境逐个登录
+五个固定账号，并覆盖桌面/手机、浅色/深色的登录页与账号设置。真实设备 Passkey、正式目标
+仓库和生产部署不属于本阶段派单，需由所有者在最终域名上补验；自动化使用 Playwright +
+CDP 虚拟认证器，仅作为自动化证据。

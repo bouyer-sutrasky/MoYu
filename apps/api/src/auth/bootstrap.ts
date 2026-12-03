@@ -6,12 +6,14 @@ import {
   findAdminOwner,
   owners,
   passkeyCredentials,
+  sessions,
   type BootstrapCode,
   type Database,
   type Owner,
 } from '@moyu/db';
 
 import { ApiProblem } from '../lib/errors';
+import { lockAuthState } from './locks';
 import { generateBootstrapCode, hashSecret, normalizeBootstrapCode, randomToken } from './crypto';
 
 export interface OwnerAuthState {
@@ -23,7 +25,10 @@ export interface OwnerAuthState {
   recoveryOpen: boolean;
 }
 
-async function activeCredentialCountFor(database: Database, ownerId: string): Promise<number> {
+async function activeCredentialCountFor(
+  database: Pick<Database, 'select'>,
+  ownerId: string,
+): Promise<number> {
   const [row] = await database
     .select({ count: sql<number>`count(*)::int` })
     .from(passkeyCredentials)
@@ -31,7 +36,10 @@ async function activeCredentialCountFor(database: Database, ownerId: string): Pr
   return row?.count ?? 0;
 }
 
-async function everRegisteredCredentialCount(database: Database, ownerId: string): Promise<number> {
+async function everRegisteredCredentialCount(
+  database: Pick<Database, 'select'>,
+  ownerId: string,
+): Promise<number> {
   const [row] = await database
     .select({ count: sql<number>`count(*)::int` })
     .from(passkeyCredentials)
@@ -74,6 +82,65 @@ export interface CreatedBootstrapCode {
  * - enrollment: a member voluntarily enables their first passkey.
  * - recovery: every passkey for that account is revoked; re-register one.
  */
+async function insertBootstrapCode(
+  executor: Pick<Database, 'select' | 'insert' | 'update'>,
+  account: Owner,
+  ttlMs: number,
+): Promise<CreatedBootstrapCode> {
+  const activeCredentialCount = await activeCredentialCountFor(executor, account.id);
+  if (activeCredentialCount > 0) {
+    throw ApiProblem.conflict(
+      'This account already has an active passkey. Sign in and add another passkey from Settings.',
+    );
+  }
+
+  const everRegistered = await everRegisteredCredentialCount(executor, account.id);
+  let purpose: CreatedBootstrapCode['purpose'];
+  if (account.role === 'admin' && everRegistered === 0) {
+    purpose = 'initial';
+  } else if (account.role !== 'admin' && everRegistered === 0) {
+    purpose = 'enrollment';
+  } else {
+    purpose = 'recovery';
+  }
+
+  // A newly printed code supersedes this account's older unused codes and
+  // outstanding registration tokens only; other accounts keep their codes.
+  await executor
+    .update(bootstrapCodes)
+    .set({ expiresAt: sql`now()` })
+    .where(
+      and(
+        eq(bootstrapCodes.ownerId, account.id),
+        isNull(bootstrapCodes.consumedAt),
+        isNull(bootstrapCodes.completedAt),
+      ),
+    );
+  await executor
+    .update(bootstrapCodes)
+    .set({ tokenExpiresAt: sql`now()` })
+    .where(and(eq(bootstrapCodes.ownerId, account.id), isNull(bootstrapCodes.completedAt)));
+
+  const code = generateBootstrapCode();
+  const expiresAt = new Date(Date.now() + ttlMs);
+  await executor.insert(bootstrapCodes).values({
+    purpose,
+    codeHash: hashSecret(normalizeBootstrapCode(code)),
+    ownerId: account.id,
+    expiresAt,
+  });
+
+  return { code, purpose, expiresAt, account };
+}
+
+/**
+ * Server-side binding-code entry point. It is only callable from the operator
+ * CLI with a database connection; the web process never mints codes.
+ *
+ * - initial: the administrator has never registered a passkey.
+ * - enrollment: a member voluntarily enables their first passkey.
+ * - recovery: every passkey for that account is revoked; re-register one.
+ */
 export async function createBootstrapCode(
   database: Database,
   ttlMs: number,
@@ -92,44 +159,80 @@ export async function createBootstrapCode(
     throw ApiProblem.conflict('This account is disabled; enable it before creating a binding code');
   }
 
-  const activeCredentialCount = await activeCredentialCountFor(database, account.id);
-  if (activeCredentialCount > 0) {
-    throw ApiProblem.conflict(
-      'This account already has an active passkey. Sign in and add another passkey from Settings.',
-    );
-  }
-
-  const everRegistered = await everRegisteredCredentialCount(database, account.id);
-  let purpose: CreatedBootstrapCode['purpose'];
-  if (account.role === 'admin' && everRegistered === 0) {
-    purpose = 'initial';
-  } else if (account.role !== 'admin' && everRegistered === 0) {
-    purpose = 'enrollment';
-  } else {
-    purpose = 'recovery';
-  }
-
-  // A newly printed code supersedes older unused codes and outstanding
-  // registration tokens.
-  await database
-    .update(bootstrapCodes)
-    .set({ expiresAt: sql`now()` })
-    .where(and(isNull(bootstrapCodes.consumedAt), isNull(bootstrapCodes.completedAt)));
-  await database
-    .update(bootstrapCodes)
-    .set({ tokenExpiresAt: sql`now()` })
-    .where(isNull(bootstrapCodes.completedAt));
-
-  const code = generateBootstrapCode();
-  const expiresAt = new Date(Date.now() + ttlMs);
-  await database.insert(bootstrapCodes).values({
-    purpose,
-    codeHash: hashSecret(normalizeBootstrapCode(code)),
-    ownerId: account.id,
-    expiresAt,
+  return database.transaction(async (transaction) => {
+    // The same lock that serialises credential registration, revocation and
+    // login-policy changes also serialises code issuance for this account.
+    await lockAuthState(transaction);
+    const [current] = await transaction
+      .select()
+      .from(owners)
+      .where(eq(owners.id, account.id))
+      .limit(1);
+    if (!current || current.status !== 'active') {
+      throw ApiProblem.conflict('This account is no longer active');
+    }
+    return insertBootstrapCode(transaction, current, ttlMs);
   });
+}
 
-  return { code, purpose, expiresAt, account };
+export interface AccountRecoveryResult {
+  account: Owner;
+  revokedCredentialIds: string[];
+  revokedSessionIds: string[];
+  code: CreatedBootstrapCode;
+}
+
+/**
+ * Operator-directed recovery for an account whose device or passkey is lost.
+ *
+ * The database still marks the lost credential active, so `auth:bootstrap`
+ * correctly refuses to mint a code. This explicit command revokes the account's
+ * active credentials and every live session in one transaction, then issues a
+ * recovery code for the same account. History is never deleted.
+ */
+export async function recoverAccountAccess(
+  database: Database,
+  ttlMs: number,
+  options: { loginName: string },
+): Promise<AccountRecoveryResult> {
+  const account = await findAccountByLoginName(database, options.loginName);
+  if (!account) {
+    throw ApiProblem.notFound('No matching account exists; check the login name');
+  }
+  if (account.status !== 'active') {
+    throw ApiProblem.conflict('This account is disabled; enable it before recovery');
+  }
+
+  return database.transaction(async (transaction) => {
+    await lockAuthState(transaction);
+    const [current] = await transaction
+      .select()
+      .from(owners)
+      .where(eq(owners.id, account.id))
+      .limit(1);
+    if (!current || current.status !== 'active') {
+      throw ApiProblem.conflict('This account is no longer active');
+    }
+
+    const revokedCredentials = await transaction
+      .update(passkeyCredentials)
+      .set({ revokedAt: sql`now()` })
+      .where(and(eq(passkeyCredentials.ownerId, current.id), isNull(passkeyCredentials.revokedAt)))
+      .returning({ id: passkeyCredentials.id });
+    const revokedSessions = await transaction
+      .update(sessions)
+      .set({ revokedAt: sql`now()`, adminUnlockedAt: null })
+      .where(and(eq(sessions.ownerId, current.id), isNull(sessions.revokedAt)))
+      .returning({ id: sessions.id });
+
+    const code = await insertBootstrapCode(transaction, current, ttlMs);
+    return {
+      account: current,
+      revokedCredentialIds: revokedCredentials.map((row) => row.id),
+      revokedSessionIds: revokedSessions.map((row) => row.id),
+      code,
+    };
+  });
 }
 
 export interface ExchangedBootstrapCode {

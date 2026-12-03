@@ -1,14 +1,18 @@
 # 阶段 1 视觉证据
 
 基线：`main@d30e86012f9d31dbee5eb59d0d7b1f2ade6acedd`。
-同一场景、视口（1440×900）、浅色主题；基线由该提交的独立构建提供，改动版由本分支构建提供。
+同一场景、视口与主题；基线由该提交的独立构建提供，改动版由本分支构建提供。
 
-| 文件 | 场景 |
-| --- | --- |
-| `before-login.png` | 基线登录页：只有 Passkey 登录按钮 |
-| `after-login.png` | 改动后登录页：只有账号名输入框，无名单/联想 |
-| `before-settings-account.png` | 基线账号设置 |
-| `after-settings-account.png` | 改动后账号设置：账号名/角色/登录方式、登录验证、管理员解锁 |
+| 场景 | 视口 | 浅色 | 深色 |
+| --- | --- | --- | --- |
+| 登录页 Before | 桌面 1440×900 | `before-login-desktop-light.png` | `before-login-desktop-dark.png` |
+| 登录页 After | 桌面 1440×900 | `after-login-desktop-light.png` | `after-login-desktop-dark.png` |
+| 登录页 Before | 手机 390×844 | `before-login-mobile-light.png` | `before-login-mobile-dark.png` |
+| 登录页 After | 手机 390×844 | `after-login-mobile-light.png` | `after-login-mobile-dark.png` |
+| 账号设置 Before | 桌面 1440×900 | `before-settings-desktop-light.png` | `before-settings-desktop-dark.png` |
+| 账号设置 After | 桌面 1440×900 | `after-settings-desktop-light.png` | `after-settings-desktop-dark.png` |
+| 账号设置 Before | 手机 390×844 | `before-settings-mobile-light.png` | `before-settings-mobile-dark.png` |
+| 账号设置 After | 手机 390×844 | `after-settings-mobile-light.png` | `after-settings-mobile-dark.png` |
 
-自动化使用 Playwright + CDP 虚拟认证器与写入的测试会话；不使用 mock 页面。真实设备
-Passkey 仍需所有者补验。
+自动化使用 Playwright + CDP 虚拟认证器与写入的测试会话；不使用 mock 页面。截取时断言
+页面标题、账号设置分区和深色主题属性。真实设备 Passkey 仍需所有者补验。

@@ -3,8 +3,9 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 
-import { eq } from 'drizzle-orm';
+import { and, eq, sql } from 'drizzle-orm';
 import type { FastifyInstance } from 'fastify';
+import { Client } from 'pg';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 
 import {
@@ -20,7 +21,8 @@ import {
 } from '@moyu/db';
 
 import { buildApp } from '../../src/app';
-import { createBootstrapCode } from '../../src/auth/bootstrap';
+import { createBootstrapCode, recoverAccountAccess } from '../../src/auth/bootstrap';
+import { AUTH_STATE_LOCK_KEY } from '../../src/auth/locks';
 import { loadConfig, type ApiConfig } from '../../src/config';
 import { cookiePair, createTestDatabase, type TestDatabase } from './helpers';
 import { seedPasskey, signAssertion, type SeededPasskey } from './webauthn';
@@ -92,6 +94,26 @@ describe('stage 1 fixed accounts, login policy and administrator unlock', () => 
 
   async function me(cookie: string, target = app) {
     return target.inject({ method: 'GET', url: '/api/v1/auth/me', headers: { cookie } });
+  }
+
+  async function waitForAdvisoryWaiter(control: Client): Promise<void> {
+    const deadline = Date.now() + 10_000;
+    for (;;) {
+      const result = await control.query<{ blocked: number }>(
+        `select count(*)::int as blocked
+           from pg_locks
+          where not granted
+            and locktype = 'advisory'
+            and database = (select oid from pg_database where datname = current_database())`,
+      );
+      if ((result.rows[0]?.blocked ?? 0) > 0) {
+        return;
+      }
+      if (Date.now() >= deadline) {
+        throw new Error('timed out waiting for a login blocked on the auth-state lock');
+      }
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
   }
 
   async function challengeRow(ceremonyId: string) {
@@ -434,6 +456,69 @@ describe('stage 1 fixed accounts, login policy and administrator unlock', () => 
     expect(relocked.statusCode).toBe(403);
   });
 
+  it('requires an administrator unlock before adding or revoking administrator passkeys', async () => {
+    const secondAdmin = await seedPasskey(testDatabase.db, admin.id, 'Admin second key');
+    const login = await loginByName('sutrasky');
+    const current = await me(login.cookie);
+    expect(current.json().data.adminUnlocked).toBe(false);
+
+    const lockedOptions = await app.inject({
+      method: 'POST',
+      url: '/api/v1/auth/registration/options',
+      headers: { cookie: login.cookie },
+      payload: {},
+    });
+    expect(lockedOptions.statusCode).toBe(403);
+    expect(lockedOptions.json().error.message).toContain('Unlock');
+
+    const lockedRevoke = await app.inject({
+      method: 'DELETE',
+      url: `/api/v1/auth/credentials/${secondAdmin.credential.id}`,
+      headers: { cookie: login.cookie },
+    });
+    expect(lockedRevoke.statusCode).toBe(403);
+
+    const options = await app.inject({
+      method: 'POST',
+      url: '/api/v1/auth/admin/unlock/options',
+      headers: { cookie: login.cookie },
+      payload: {},
+    });
+    const ceremonyId = options.json().data.ceremonyId as string;
+    const ceremony = await challengeRow(ceremonyId);
+    const unlocked = await app.inject({
+      method: 'POST',
+      url: '/api/v1/auth/admin/unlock/verify',
+      headers: { cookie: login.cookie },
+      payload: {
+        ceremonyId,
+        response: signAssertion(config, { challenge: ceremony.challenge, passkey: adminPasskey }),
+      },
+    });
+    expect(unlocked.statusCode).toBe(200);
+
+    const allowedOptions = await app.inject({
+      method: 'POST',
+      url: '/api/v1/auth/registration/options',
+      headers: { cookie: login.cookie },
+      payload: { label: 'Admin third key' },
+    });
+    expect(allowedOptions.statusCode).toBe(200);
+
+    const allowedRevoke = await app.inject({
+      method: 'DELETE',
+      url: `/api/v1/auth/credentials/${secondAdmin.credential.id}`,
+      headers: { cookie: login.cookie },
+    });
+    expect(allowedRevoke.statusCode).toBe(200);
+    const relocked = await app.inject({
+      method: 'GET',
+      url: `/api/v1/repositories/${repository.id}/superagent/state`,
+      headers: { cookie: login.cookie },
+    });
+    expect(relocked.statusCode).toBe(403);
+  });
+
   it('enforces login verification and revokes name-only sessions', async () => {
     const login = await loginByName('Xero-Blip');
     const enable = await app.inject({
@@ -515,6 +600,108 @@ describe('stage 1 fixed accounts, login policy and administrator unlock', () => 
 
     const nameOnly = await loginByName('Xero-Blip');
     expect(nameOnly.body.data).toMatchObject({ status: 'signed_in' });
+  });
+
+  it('rechecks the login policy inside the name-session transaction', async () => {
+    await testDatabase.db
+      .update(owners)
+      .set({ loginVerificationRequired: false })
+      .where(eq(owners.id, member.id));
+    const [before] = await testDatabase.db
+      .select({ count: sql<number>`count(*)::int` })
+      .from(sessionRows)
+      .where(and(eq(sessionRows.ownerId, member.id), eq(sessionRows.authMethod, 'name')));
+    const nameSessionsBefore = before?.count ?? 0;
+
+    const control = new Client({ connectionString: testDatabase.url });
+    await control.connect();
+    try {
+      await control.query('begin');
+      await control.query('select pg_advisory_xact_lock($1::bigint)', [AUTH_STATE_LOCK_KEY]);
+      await control.query('update owners set login_verification_required = true where id = $1', [
+        member.id,
+      ]);
+
+      const pending = app.inject({
+        method: 'POST',
+        url: '/api/v1/auth/accounts/login',
+        payload: { loginName: 'Xero-Blip' },
+      });
+      await waitForAdvisoryWaiter(control);
+      await control.query('commit');
+
+      const response = await pending;
+      expect(response.statusCode).toBe(200);
+      expect(response.json().data.status).toBe('passkey_required');
+    } finally {
+      await control.query('rollback').catch(() => undefined);
+      await control.end();
+      await testDatabase.db
+        .update(owners)
+        .set({ loginVerificationRequired: false })
+        .where(eq(owners.id, member.id));
+    }
+
+    const [after] = await testDatabase.db
+      .select({ count: sql<number>`count(*)::int` })
+      .from(sessionRows)
+      .where(and(eq(sessionRows.ownerId, member.id), eq(sessionRows.authMethod, 'name')));
+    expect(after?.count ?? 0).toBe(nameSessionsBefore);
+  });
+
+  it('scopes binding-code invalidation to the target account', async () => {
+    const iceCode = await createBootstrapCode(testDatabase.db, config.bootstrapTtlMs, {
+      loginName: 'IceLindesy666',
+    });
+    const okarinCode = await createBootstrapCode(testDatabase.db, config.bootstrapTtlMs, {
+      loginName: 'okarinQAQ',
+    });
+
+    const firstExchange = await app.inject({
+      method: 'POST',
+      url: '/api/v1/auth/bootstrap/exchange',
+      payload: { code: iceCode.code },
+    });
+    expect(firstExchange.statusCode).toBe(200);
+    expect(firstExchange.json().data.account.loginName).toBe('IceLindesy666');
+
+    const secondExchange = await app.inject({
+      method: 'POST',
+      url: '/api/v1/auth/bootstrap/exchange',
+      payload: { code: okarinCode.code },
+    });
+    expect(secondExchange.statusCode).toBe(200);
+    expect(secondExchange.json().data.account.loginName).toBe('okarinQAQ');
+  });
+
+  it('recovers a lost passkey through an account-directed revocation and new code', async () => {
+    const target = await findAccountByLoginName(testDatabase.db, 'Rikkanary');
+    if (!target) {
+      throw new Error('Rikkanary account missing');
+    }
+    await seedPasskey(testDatabase.db, target.id, 'Lost Rikkanary key');
+    const login = await loginByName('Rikkanary');
+    expect(login.status).toBe(200);
+    const session = (await me(login.cookie)).json().data.session.id as string;
+
+    const recovered = await recoverAccountAccess(testDatabase.db, config.bootstrapTtlMs, {
+      loginName: 'Rikkanary',
+    });
+    expect(recovered.code.purpose).toBe('recovery');
+    expect(recovered.revokedCredentialIds.length).toBeGreaterThanOrEqual(1);
+    expect(recovered.revokedSessionIds).toContain(session);
+    expect((await me(login.cookie)).statusCode).toBe(401);
+
+    const exchange = await app.inject({
+      method: 'POST',
+      url: '/api/v1/auth/bootstrap/exchange',
+      payload: { code: recovered.code.code },
+    });
+    expect(exchange.statusCode).toBe(200);
+    expect(exchange.json().data).toMatchObject({
+      purpose: 'recovery',
+      account: { loginName: 'Rikkanary' },
+    });
   });
 
   it('revokes sessions and closes protected attachment access immediately', async () => {

@@ -7,8 +7,8 @@
 | --- | --- |
 | `pnpm check` | 通过（lint、Prettier、typecheck、单元测试、构建） |
 | `pnpm build` | 通过（Web、API、dispatcher、supervisor） |
-| `pnpm test:integration` | 通过：db 64、API 152、dispatcher 125（1 skip）、supervisor 4 |
-| `pnpm test:e2e`（本机 `http://localhost:4300`） | 通过：首次绑定、开启登录验证、Passkey 登录、challenge 重放拒绝、会话撤销关闭 SSE、撤销后附件 401、恢复绑定 |
+| `pnpm test:integration` | 通过：db 67、API 158、dispatcher 125（1 skip）、supervisor 4 |
+| `pnpm test:e2e`（本机 `http://localhost:4300`） | 通过：首次绑定、五账号浏览器名字登录、开启登录验证、Passkey 登录、challenge 重放拒绝、管理员解锁后变更凭据、会话撤销关闭 SSE、撤销后附件 401、真实遗失凭据状态的定向恢复 |
 
 补充验证：
 
@@ -16,9 +16,13 @@
   账号名归一、绑定码 enrollment/initial、首次 Passkey 必须走绑定码、登录验证开启后撤销
   name 会话、错误用途/跨会话/他人凭据/重放 challenge 均不能解锁、管理员设置 403、
   管理员 Passkey 解锁后进入依赖检查、登出清理解锁。
+- 返修新增：管理员未解锁时注册发起/确认/撤销凭据全部 403；解锁后可追加/撤销；
+  登录与“开启验证并撤销名字会话”共用鉴权锁的并发回归；账号定向恢复撤销旧凭据与会话；
+  两个账号的绑定码互不作废；多旧 owner 用 `--admin-owner` 选定并保留其余行；0025
+  升级→回退→再升级在真实 PostgreSQL 通过。
 - 旧库迁移测试证明：单个旧 owner 的 UUID、Passkey、仓库、会话历史消息在原位保留；
   多个候选时迁移事务回滚并报告候选；空库重复运行不重复、不重启停用账号。
-- 浏览器证据：`docs/evidence/org-collab/stage-1/`。
+- 浏览器证据：`docs/evidence/org-collab/stage-1/`，含登录页与账号设置的桌面/手机 × 浅色/深色 Before/After 各 8 张。
 
 ## 未验证项
 

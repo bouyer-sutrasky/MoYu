@@ -284,6 +284,28 @@ async function main() {
     await pageA.getByLabel('工作台导航').waitFor({ state: 'visible', timeout: 20_000 });
     checks.refreshKeepsLogin = true;
 
+    // Browser-level coverage of all five fixed accounts, not only the admin.
+    for (const loginName of ['sutrasky', 'Xero-Blip', 'IceLindesy666', 'Rikkanary', 'okarinQAQ']) {
+      const accountContext = await browser.newContext({
+        viewport: { width: 1200, height: 820 },
+        colorScheme: 'light',
+        locale: 'zh-CN',
+      });
+      const accountPage = await accountContext.newPage();
+      await accountPage.goto(baseUrl, { waitUntil: 'domcontentloaded' });
+      await accountPage.locator('#login-name').fill(loginName);
+      await accountPage.getByRole('button', { name: '进入工作台' }).click();
+      await accountPage.getByLabel('工作台导航').waitFor({ state: 'visible', timeout: 20_000 });
+      const accountMe = await fetchJson(accountPage, '/api/v1/auth/me');
+      assert(accountMe.status === 200, `${loginName} name login did not authenticate.`);
+      assert(
+        accountMe.body?.data?.owner?.loginName === loginName,
+        `${loginName} logged into the wrong account.`,
+      );
+      await accountContext.close();
+    }
+    checks.fiveAccountBrowserLogin = true;
+
     const anonymousContext = await browser.newContext({
       viewport: { width: 1100, height: 760 },
       colorScheme: 'light',
@@ -434,6 +456,14 @@ async function main() {
     const meB = await fetchJson(pageB, '/api/v1/auth/me');
     assert(meB.status === 200, 'The second browser session is not authenticated.');
 
+    // Administrator passkey changes require the separate administrator unlock.
+    const adminSettings = await openSettings(pageB, '账号管理');
+    await adminSettings.getByRole('button', { name: '用 Passkey 解锁管理员设置' }).click();
+    await adminSettings
+      .getByText('管理员设置已解锁，仅对当前浏览器会话有效。')
+      .waitFor({ state: 'visible', timeout: 20_000 });
+    checks.adminUnlock = true;
+
     const settingsB = await openSettings(pageB, 'Passkey 凭据');
     const credentialRow = settingsB
       .locator('li')
@@ -547,35 +577,34 @@ async function main() {
     const meAfterLogout = await fetchJson(pageB, '/api/v1/auth/me');
     assert(meAfterLogout.status === 401, 'Logout did not revoke the current session.');
 
-    const lossDb = new Client({ connectionString: database.url });
-    await lossDb.connect();
-    try {
-      await lossDb.query(
-        `update passkey_credentials set revoked_at = now()
-         where owner_id = (select id from owners where login_name = 'sutrasky')
-           and revoked_at is null`,
-      );
-    } finally {
-      await lossDb.end();
-    }
+    // Recover from the real lost-device state: the old credential is still
+    // marked active, so the operator-directed command must revoke it and the
+    // related sessions before printing a recovery code.
+    const recoveryOutput = run(
+      'pnpm',
+      ['--filter', '@moyu/api', 'auth:recover', '--', '--account', 'sutrasky'],
+      {
+        DATABASE_URL: database.url,
+        AUTH_BOOTSTRAP_TTL_MINUTES: '10',
+      },
+    );
+    assert(
+      /recovery binding code/i.test(recoveryOutput),
+      'The recovery CLI did not report a recovery-purpose binding code.',
+    );
+    assert(
+      /Revoked active credentials: [1-9]/i.test(recoveryOutput),
+      'The recovery CLI did not revoke the lost active credential.',
+    );
+    const recoveryMatch = recoveryOutput.match(/\b[A-Z0-9]{4}-[A-Z0-9]{4}-[A-Z0-9]{4}\b/);
+    assert(recoveryMatch, 'The recovery CLI did not print a usable code.');
+    checks.recoveryCode = true;
 
     const recoveryState = await fetchJson(pageB, '/api/v1/auth/state');
     assert(
       recoveryState.body?.data?.recoveryOpen === true,
       'Losing the last passkey did not open the recovery state.',
     );
-
-    const recoveryOutput = run('pnpm', ['--filter', '@moyu/api', 'auth:bootstrap'], {
-      DATABASE_URL: database.url,
-      AUTH_BOOTSTRAP_TTL_MINUTES: '10',
-    });
-    assert(
-      /recovery|恢复/i.test(recoveryOutput),
-      'The CLI did not report a recovery-purpose binding code.',
-    );
-    const recoveryMatch = recoveryOutput.match(/\b[A-Z0-9]{4}-[A-Z0-9]{4}-[A-Z0-9]{4}\b/);
-    assert(recoveryMatch, 'The recovery CLI did not print a usable code.');
-    checks.recoveryCode = true;
 
     const contextC = await browser.newContext({
       viewport: { width: 1200, height: 820 },
