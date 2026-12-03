@@ -11,14 +11,13 @@ import styles from './AuthPage.module.css';
 interface SetupPageProps {
   authState: AuthStateData;
   onRegistered: () => Promise<void>;
-  onGoLogin: () => void;
 }
 
 type Step = 'code' | 'passkey';
 
-export function SetupPage({ authState, onRegistered, onGoLogin }: SetupPageProps) {
-  const closed = authState.initialized && authState.activeCredentialCount > 0;
+export function SetupPage({ authState, onRegistered }: SetupPageProps) {
   const mode = authState.recoveryOpen ? 'recovery' : 'initial';
+  const entryClosed = authState.initialized && authState.activeCredentialCount > 0;
   const [step, setStep] = useState<Step>('code');
   const [code, setCode] = useState('');
   const [label, setLabel] = useState('');
@@ -65,36 +64,6 @@ export function SetupPage({ authState, onRegistered, onGoLogin }: SetupPageProps
     }
   }
 
-  if (closed) {
-    return (
-      <main className={styles.page}>
-        <section className={styles.card} aria-labelledby="setup-closed-title">
-          <div className={styles.brandRow}>
-            <span className={styles.mark} aria-hidden="true" />
-            <div>
-              <p className={styles.eyebrow}>MoYu · 初始化入口</p>
-              <p className={styles.phase}>已关闭</p>
-            </div>
-          </div>
-          <h1 id="setup-closed-title" className={styles.title}>
-            初始化已完成
-          </h1>
-          <p className={styles.lead}>
-            首个 Passkey 登记后，公开的首次绑定入口已关闭。请使用已登记的 Passkey
-            登录；如需新增凭据，请登录后在设置中添加。
-          </p>
-          <button type="button" className={styles.primary} onClick={onGoLogin}>
-            <Icon name="key" />
-            前往登录
-          </button>
-          <p className={styles.hint}>
-            全部 Passkey 丢失时，由服务器命令生成一次性恢复码；普通用户无法从网页重新打开初始化。
-          </p>
-        </section>
-      </main>
-    );
-  }
-
   return (
     <main className={styles.page}>
       <section className={styles.card} aria-labelledby="setup-title">
@@ -113,9 +82,14 @@ export function SetupPage({ authState, onRegistered, onGoLogin }: SetupPageProps
         </h1>
         <p className={styles.lead}>
           {mode === 'initial'
-            ? '绑定码由服务器命令生成，短期有效且只能使用一次。首次 Passkey 登记完成后，此入口自动关闭。'
-            : '所有可用 Passkey 都已丢失。请输入服务器侧生成的一次性恢复码，登记新的 Passkey。'}
+            ? '绑定码由服务器命令生成，短期有效且只能使用一次。管理员首次 Passkey 登记完成后，公开初始化入口自动关闭。'
+            : '请输入服务器侧为指定账号生成的一次性绑定码，为该账号登记或恢复 Passkey。'}
         </p>
+        {entryClosed ? (
+          <p className={styles.hint}>
+            公开初始化入口已关闭。成员启用或恢复 Passkey、管理员恢复凭据仍需服务器一次性绑定码。
+          </p>
+        ) : null}
 
         <ol className={styles.steps} aria-label="绑定步骤">
           <li className={step === 'code' ? styles.stepActive : styles.stepDone}>
@@ -163,7 +137,8 @@ export function SetupPage({ authState, onRegistered, onGoLogin }: SetupPageProps
         ) : (
           <div className={styles.form}>
             <p className={styles.success} role="status">
-              绑定码已消费。请在{' '}
+              绑定码已消费
+              {exchanged ? `（账号 ${exchanged.account.displayName}）` : ''}。请在{' '}
               {exchanged ? formatTime(exchanged.registrationExpiresAt) : '限定时间'}
               前完成 Passkey 登记。
             </p>

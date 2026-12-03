@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { afterEach, beforeAll, describe, expect, it } from 'vitest';
 
 import { migrateDatabase } from '../../src/migrate';
-import { createTestDatabase, createTestDatabaseUpTo, type TestDatabase } from './helpers';
+import { createTestDatabaseUpTo, type TestDatabase } from './helpers';
 
 const ROOT = fileURLToPath(new URL('../../../../', import.meta.url));
 let hash = '';
@@ -78,7 +78,7 @@ describe('0018 rollback script on real PostgreSQL', () => {
   });
 
   it('drops the audit table and the column, refuses a second rollback, and re-applies cleanly', async () => {
-    const database = await createTestDatabase();
+    const database = await createTestDatabaseUpTo(24);
     databases.push(database);
     expect(await read(database)).toEqual({
       audit_present: true,
@@ -115,7 +115,7 @@ describe('0018 rollback script on real PostgreSQL', () => {
   }, 30_000);
 
   it('refuses to roll back underneath a later migration and keeps the new schema', async () => {
-    const database = await createTestDatabase();
+    const database = await createTestDatabaseUpTo(24);
     databases.push(database);
     await database.pool.query(
       `insert into drizzle.__drizzle_migrations (hash, created_at) values ('test-later-migration-fixture-0018', 1)`,

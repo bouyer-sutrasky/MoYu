@@ -125,24 +125,36 @@ describe('M2 authentication contracts', () => {
       activeCredentialCount: 1,
       setupOpen: false,
       recoveryOpen: false,
+      accountsEnabled: true,
       rpId: 'moyu.sutrasky.com',
       origin: 'https://moyu.sutrasky.com',
     });
     expect(state.setupOpen).toBe(false);
 
     const me = authMeDataSchema.parse({
-      owner: { id: '00000000-0000-4000-8000-000000000001', displayName: 'MoYu Owner' },
+      owner: {
+        id: '00000000-0000-4000-8000-000000000001',
+        loginName: 'sutrasky',
+        displayName: 'sutrasky',
+        role: 'admin',
+        status: 'active',
+        loginVerificationRequired: false,
+      },
       session: {
         id: '00000000-0000-4000-8000-000000000002',
         userAgent: null,
+        authMethod: 'name',
         createdAt: '2026-11-03T08:00:00.000Z',
         lastUsedAt: '2026-11-03T08:00:00.000Z',
         expiresAt: '2027-02-01T08:00:00.000Z',
         current: true,
       },
       credentials: [],
+      adminUnlocked: false,
+      adminUnlockable: true,
     });
     expect(me.session.current).toBe(true);
+    expect(me.owner.role).toBe('admin');
   });
 
   it('requires a sufficiently long binding code', () => {

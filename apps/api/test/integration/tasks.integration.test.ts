@@ -31,7 +31,10 @@ interface Harness {
 
 async function seedHarness(testDatabase: TestDatabase): Promise<Harness> {
   const database = testDatabase.db;
-  const [owner] = await database.insert(owners).values({ displayName: 'M4 Owner' }).returning();
+  const [owner] = await database
+    .insert(owners)
+    .values({ displayName: 'M4 Owner', role: 'admin' })
+    .returning();
   if (!owner) {
     throw new Error('owner insert returned no row');
   }
@@ -51,6 +54,7 @@ async function seedHarness(testDatabase: TestDatabase): Promise<Harness> {
   await database.insert(sessions).values({
     ownerId: owner.id,
     tokenHash: hashSecret(token),
+    adminUnlockedAt: new Date(),
     expiresAt: new Date(Date.now() + 86_400_000),
   });
   const config = loadConfig({

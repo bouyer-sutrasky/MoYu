@@ -176,6 +176,13 @@
       "when": 1795104810692,
       "tag": "0024_deletion_operation_id",
       "breakpoints": true
+    },
+    {
+      "idx": 25,
+      "version": "7",
+      "when": 1796275974078,
+      "tag": "0025_colossal_star_brand",
+      "breakpoints": true
     }
   ]
 }

@@ -2,6 +2,7 @@ import { sql } from 'drizzle-orm';
 import { index, pgTable, text, timestamp, uniqueIndex, uuid } from 'drizzle-orm/pg-core';
 
 import { passkeyCredentials } from './credentials';
+import { sessionAuthMethod } from './enums';
 import { owners } from './owners';
 
 /**
@@ -9,6 +10,10 @@ import { owners } from './owners';
  * stored, so a database read does not expose a usable cookie. expiresAt is
  * rolled forward on authenticated activity; there is no fixed re-verification
  * timer, matching the long-lived-login product decision.
+ *
+ * `credentialId` stays null for name-only sessions. `adminUnlockedAt` is the
+ * server-side administrator unlock bound to this session; it starts null and is
+ * cleared by logout or by creating a different session.
  */
 export const sessions = pgTable(
   'sessions',
@@ -20,6 +25,8 @@ export const sessions = pgTable(
     credentialId: uuid('credential_id').references(() => passkeyCredentials.id, {
       onDelete: 'set null',
     }),
+    authMethod: sessionAuthMethod('auth_method').notNull().default('passkey'),
+    adminUnlockedAt: timestamp('admin_unlocked_at', { withTimezone: true }),
     tokenHash: text('token_hash').notNull(),
     userAgent: text('user_agent'),
     createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),

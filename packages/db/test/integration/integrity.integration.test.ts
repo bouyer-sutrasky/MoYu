@@ -9,7 +9,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 
 import type { Database } from '../../src/client';
 import { migrateDatabase } from '../../src/migrate';
-import { messages, owners, taskLinks } from '../../src/schema';
+import { messages, taskLinks } from '../../src/schema';
 import {
   captureError,
   createTestDatabase,
@@ -31,11 +31,13 @@ interface SeededData {
 }
 
 async function seedConversations(database: Database): Promise<SeededData> {
-  const [owner] = await database
-    .insert(owners)
-    .values({ displayName: `Integrity Owner ${randomUUID()}` })
-    .returning();
-  if (!owner) {
+  // The 0003 database predates the account columns; use raw SQL with only the
+  // columns that schema has.
+  const ownerResult = await database.execute(
+    sql`insert into owners (display_name) values (${`Integrity Owner ${randomUUID()}`}) returning id`,
+  );
+  const owner = { id: String(ownerResult.rows[0]?.id ?? '') };
+  if (!owner.id) {
     throw new Error('owner insert returned no row');
   }
 

@@ -1,7 +1,7 @@
 import { eq } from 'drizzle-orm';
 
 import type { Repository } from '@moyu/db';
-import { owners, repositories, repositoryAuditEvents, type Database } from '@moyu/db';
+import { findAdminOwner, repositories, repositoryAuditEvents, type Database } from '@moyu/db';
 
 import type { ApiConfig } from '../config';
 import { REPOSITORY_HISTORY_RETENTION_DAYS } from '@moyu/contracts';
@@ -21,7 +21,7 @@ export async function ensureConfiguredRepository(
   if (!fullName) {
     return null;
   }
-  const [owner] = await database.select().from(owners).orderBy(owners.createdAt).limit(1);
+  const owner = await findAdminOwner(database);
   if (!owner) {
     return null;
   }

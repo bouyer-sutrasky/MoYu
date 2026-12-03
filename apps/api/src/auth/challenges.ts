@@ -4,8 +4,12 @@ import { authChallenges, type AuthChallenge, type Database } from '@moyu/db';
 
 import { ApiProblem } from '../lib/errors';
 
+export type ChallengeKind = 'registration' | 'authentication';
+export type ChallengePurpose = 'login' | 'admin_unlock' | 'registration';
+
 export interface CreateChallengeInput {
-  kind: 'registration' | 'authentication';
+  kind: ChallengeKind;
+  purpose: ChallengePurpose;
   ownerId?: string | null;
   options: Record<string, unknown>;
   context?: Record<string, unknown>;
@@ -21,6 +25,7 @@ export async function createChallenge(
     .values({
       ownerId: input.ownerId ?? null,
       kind: input.kind,
+      purpose: input.purpose,
       challenge: String(input.options.challenge ?? ''),
       options: input.options,
       context: input.context ?? {},
@@ -37,12 +42,15 @@ export async function createChallenge(
 /**
  * Consumes a challenge exactly once. The conditional UPDATE is the concurrency
  * boundary: a replay sees consumedAt set and gets a conflict instead of a second
- * success. Verification failures also burn the challenge by design.
+ * success. Verification failures also burn the challenge by design. The kind and
+ * purpose are part of the predicate, so a login ceremony cannot be replayed as
+ * an administrator unlock and vice versa.
  */
 export async function consumeChallenge(
   database: Database,
   id: string,
-  kind: 'registration' | 'authentication',
+  kind: ChallengeKind,
+  purpose: ChallengePurpose,
 ): Promise<AuthChallenge> {
   const [row] = await database
     .update(authChallenges)
@@ -51,8 +59,9 @@ export async function consumeChallenge(
       and(
         eq(authChallenges.id, id),
         eq(authChallenges.kind, kind),
+        eq(authChallenges.purpose, purpose),
         isNull(authChallenges.consumedAt),
-        sql`${authChallenges.expiresAt} > now()`,
+        sql`${authChallenges.expiresAt} > clock_timestamp()`,
       ),
     )
     .returning();

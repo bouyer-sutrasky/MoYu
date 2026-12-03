@@ -10,7 +10,7 @@ import { sql } from 'drizzle-orm';
 
 import type { Database } from '../../src/client';
 import { migrateDatabase } from '../../src/migrate';
-import { messages, owners } from '../../src/schema';
+import { messages } from '../../src/schema';
 import { createTestDatabaseUpTo, expectedMigrationCount, type TestDatabase } from './helpers';
 
 const REPOSITORY_ROOT = fileURLToPath(new URL('../../../../', import.meta.url));
@@ -93,15 +93,15 @@ async function readState(database: TestDatabase): Promise<IntegrityState> {
 }
 
 async function seedBusinessData(database: Database): Promise<void> {
-  const [owner] = await database
-    .insert(owners)
-    .values({ displayName: `Rollback Owner ${randomUUID()}` })
-    .returning();
-  if (!owner) {
-    throw new Error('owner insert returned no row');
-  }
   // This database intentionally predates later migrations; use the columns
   // that schema actually has instead of a current-schema insert.
+  const ownerResult = await database.execute(
+    sql`insert into owners (display_name) values (${`Rollback Owner ${randomUUID()}`}) returning id`,
+  );
+  const owner = { id: String(ownerResult.rows[0]?.id ?? '') };
+  if (!owner.id) {
+    throw new Error('owner insert returned no row');
+  }
   const repositoryResult = await database.execute(
     sql`insert into repositories (owner_id, full_name, status)
         values (${owner.id}, ${`sutrasky/rollback-${randomUUID()}`}, 'active') returning id`,

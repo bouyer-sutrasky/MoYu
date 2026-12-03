@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { afterEach, beforeAll, describe, expect, it } from 'vitest';
 
 import { migrateDatabase } from '../../src/migrate';
-import { createTestDatabase, type TestDatabase } from './helpers';
+import { createTestDatabaseUpTo, type TestDatabase } from './helpers';
 
 const ROOT = fileURLToPath(new URL('../../../../', import.meta.url));
 let hash = '';
@@ -86,7 +86,7 @@ describe('0015 rollback script on real PostgreSQL', () => {
   });
 
   it('refuses a second rollback instead of silently deleting nothing', async () => {
-    const database = await createTestDatabase();
+    const database = await createTestDatabaseUpTo(24);
     databases.push(database);
 
     // Later migrations are newer: the supported order is to roll them back first.
@@ -111,7 +111,7 @@ describe('0015 rollback script on real PostgreSQL', () => {
   }, 30_000);
 
   it('re-applies the attachment link and rejects an unknown message id', async () => {
-    const database = await createTestDatabase();
+    const database = await createTestDatabaseUpTo(24);
     databases.push(database);
     expect(await read(database)).toEqual({ column_present: true, ledger_present: true });
 
