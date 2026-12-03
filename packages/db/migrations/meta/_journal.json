@@ -190,6 +190,13 @@
       "when": 1796296939577,
       "tag": "0026_brief_ink",
       "breakpoints": true
+    },
+    {
+      "idx": 27,
+      "version": "7",
+      "when": 1796301274968,
+      "tag": "0027_broken_naoko",
+      "breakpoints": true
     }
   ]
 }

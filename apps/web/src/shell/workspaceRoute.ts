@@ -53,6 +53,8 @@ export interface WorkspaceRoute {
   repositories?: { repositoryId: string | null } | undefined;
   /** The team activity organisation page. Independent from Work deep links. */
   organization?: boolean;
+  /** One published team-activity row to restore from an in-app link. */
+  activityId?: string | null;
 }
 
 const EMPTY_ROUTE: WorkspaceRoute = { repositoryId: null, conversationId: null, settings: null };
@@ -93,7 +95,13 @@ export function parseWorkspaceRoute(search: string): WorkspaceRoute {
     };
   }
   if (params.get('view') === 'organization') {
-    return { ...EMPTY_ROUTE, repositoryId, conversationId, organization: true };
+    return {
+      ...EMPTY_ROUTE,
+      repositoryId,
+      conversationId,
+      organization: true,
+      activityId: uuidValue(params, 'activity'),
+    };
   }
   if (!isSettingsSection(settingsName)) {
     return { ...EMPTY_ROUTE, repositoryId, conversationId };
@@ -124,6 +132,7 @@ export function workspaceRouteSearch(route: WorkspaceRoute): string {
     if (route.repositories.repositoryId) params.set('manageRepo', route.repositories.repositoryId);
   } else if (route.organization) {
     params.set('view', 'organization');
+    if (route.activityId) params.set('activity', route.activityId);
   } else if (route.settings) {
     params.set('settings', route.settings.section);
     if (route.settings.repositoryId) params.set('settingsRepo', route.settings.repositoryId);
@@ -157,7 +166,8 @@ export function isBareWorkspaceRoute(route: WorkspaceRoute): boolean {
     !route.conversationId &&
     !route.settings &&
     !route.repositories &&
-    !route.organization
+    !route.organization &&
+    !route.activityId
   );
 }
 

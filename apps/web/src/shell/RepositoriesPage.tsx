@@ -50,6 +50,7 @@ export function RepositoriesPage({
   onReload,
   onRepositoryAction,
   onSaved,
+  canManage,
   onSessionLost,
 }: {
   repositories: RepositorySummary[];
@@ -67,6 +68,8 @@ export function RepositoriesPage({
   onReload: () => Promise<void>;
   onRepositoryAction: (action: RepositoryAction) => void;
   onSaved: (repository: RepositorySummary) => void;
+  /** Deployment identity inventory and repository configuration are admin-only. */
+  canManage: boolean;
   onSessionLost: () => void;
 }) {
   const dragRef = useRef<RepositoryDragState | null>(null);
@@ -262,7 +265,9 @@ export function RepositoriesPage({
                     <div className={styles.preparationLine}>
                       <span>{label}</span>
                       {elapsed ? <span>已用时 {elapsed}</span> : null}
-                      {retryAction && !repositoryActionBusy ? (
+                      {retryAction &&
+                      !repositoryActionBusy &&
+                      (canManage || retryAction !== 'prepare') ? (
                         <button
                           type="button"
                           className={styles.textButton}
@@ -338,18 +343,20 @@ export function RepositoriesPage({
                 )}
               </div>
               <div className={styles.runtimeActions}>
-                {runtime.actions.map((action) => (
-                  <button
-                    key={action.action}
-                    type="button"
-                    className={styles.textButton}
-                    disabled={!action.enabled || repositoryActionBusy}
-                    title={action.unavailableReason ?? action.label}
-                    onClick={() => onRepositoryAction(action.action)}
-                  >
-                    {repositoryActionBusy ? '处理中…' : action.label}
-                  </button>
-                ))}
+                {runtime.actions
+                  .filter((action) => canManage || action.action !== 'prepare')
+                  .map((action) => (
+                    <button
+                      key={action.action}
+                      type="button"
+                      className={styles.textButton}
+                      disabled={!action.enabled || repositoryActionBusy}
+                      title={action.unavailableReason ?? action.label}
+                      onClick={() => onRepositoryAction(action.action)}
+                    >
+                      {repositoryActionBusy ? '处理中…' : action.label}
+                    </button>
+                  ))}
               </div>
               {repositoryActionError ? (
                 <p className={styles.runtimeError} role="alert">
@@ -358,16 +365,20 @@ export function RepositoriesPage({
               ) : null}
             </div>
           ) : null}
-          <RepositoryCheckCommands
-            repository={repository}
-            onSaved={onSaved}
-            onSessionLost={onSessionLost}
-          />
-          <RepositoryRemoval
-            repository={repository}
-            onReload={onReload}
-            onSessionLost={onSessionLost}
-          />
+          {canManage ? (
+            <>
+              <RepositoryCheckCommands
+                repository={repository}
+                onSaved={onSaved}
+                onSessionLost={onSessionLost}
+              />
+              <RepositoryRemoval
+                repository={repository}
+                onReload={onReload}
+                onSessionLost={onSessionLost}
+              />
+            </>
+          ) : null}
         </div>
       ) : (
         <p className={styles.sectionHint}>{loading ? '正在读取仓库…' : '尚未添加仓库。'}</p>

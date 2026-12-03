@@ -5,6 +5,7 @@ import {
   deliverWebNotification,
   ensureNotificationServiceWorker,
   notificationPermission,
+  stopOwnerNotifications,
 } from './notifications.ts';
 
 const REPOSITORY = '11111111-1111-4111-8111-111111111111';
@@ -211,6 +212,7 @@ test('a page-level notification routes its click and claims the event once', asy
   assert.equal(created[0].title, 'Bouyer12/alpha-fixture · 已完成');
   assert.equal(created[0].options.body, '任务已完成');
   assert.deepEqual(created[0].options.data, {
+    ownerId: OWNER,
     conversationId: CONVERSATION,
     repositoryId: REPOSITORY,
     eventId: 'e-window',
@@ -218,7 +220,9 @@ test('a page-level notification routes its click and claims the event once', asy
   assert.equal(debug().delivered[0].via, 'window');
 
   created[0].onclick();
-  assert.deepEqual(opened, [{ conversationId: CONVERSATION, repositoryId: REPOSITORY }]);
+  assert.deepEqual(opened, [
+    { ownerId: OWNER, conversationId: CONVERSATION, repositoryId: REPOSITORY },
+  ]);
   assert.equal(created[0].closed, true);
 
   const duplicate = await deliverWebNotification({
@@ -338,6 +342,7 @@ test('a mobile constructor failure falls back to the Service Worker and retries 
   assert.equal(shown.length, 1);
   assert.equal(shown[0].title, 'Bouyer12/alpha-fixture · 已完成');
   assert.deepEqual(shown[0].options.data, {
+    ownerId: OWNER,
     conversationId: CONVERSATION,
     repositoryId: REPOSITORY,
     eventId: 'e-worker',
@@ -348,4 +353,48 @@ test('a mobile constructor failure falls back to the Service Worker and retries 
   assert.equal(await ensureNotificationServiceWorker(), registration);
   assert.equal(await ensureNotificationServiceWorker(), registration);
   assert.equal(registrations, 1);
+});
+
+test('stopping an owner closes its visible notifications before the next account', async () => {
+  reset();
+  const created = [];
+  class Visible {
+    static permission = 'granted';
+    constructor(title, options) {
+      this.title = title;
+      this.options = options;
+      this.closed = false;
+      created.push(this);
+    }
+    close() {
+      this.closed = true;
+    }
+  }
+  installNotification(Visible);
+
+  const delivered = await deliverWebNotification({
+    ownerId: OWNER,
+    event: event('e-owner-stop'),
+    settings,
+    repositories,
+    onOpen() {},
+  });
+  assert.deepEqual(delivered, { delivered: true, reason: 'delivered' });
+  assert.equal(created.length, 1);
+  assert.equal(created[0].options.tag.startsWith(`moyu:${OWNER}:`), true);
+
+  stopOwnerNotifications(OWNER);
+  assert.equal(created[0].closed, true);
+
+  // A later event for the same account is a new generation and is delivered
+  // normally; only the previous account's notifications were abandoned.
+  const after = await deliverWebNotification({
+    ownerId: OWNER,
+    event: event('e-owner-after-switch'),
+    settings,
+    repositories,
+    onOpen() {},
+  });
+  assert.deepEqual(after, { delivered: true, reason: 'delivered' });
+  assert.equal(created.length, 2);
 });

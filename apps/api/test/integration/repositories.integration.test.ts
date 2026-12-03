@@ -217,7 +217,10 @@ describe('multi-repository lifecycle API on real PostgreSQL', () => {
   beforeAll(async () => {
     testDatabase = await createTestDatabase();
     const database = testDatabase.db;
-    const [owner] = await database.insert(owners).values({ displayName: 'M5 Owner' }).returning();
+    const [owner] = await database
+      .insert(owners)
+      .values({ role: 'admin', displayName: 'M5 Owner' })
+      .returning();
     if (!owner) throw new Error('owner insert returned no row');
 
     const tempDir = mkdtempSync(join(tmpdir(), 'moyu-m5-gh-'));
@@ -292,6 +295,7 @@ describe('multi-repository lifecycle API on real PostgreSQL', () => {
     await database.insert(sessions).values({
       ownerId: owner.id,
       tokenHash: hashSecret(token),
+      adminUnlockedAt: new Date(),
       expiresAt: new Date(Date.now() + 86_400_000),
     });
     const app = buildApp({ config, database });
@@ -1016,13 +1020,14 @@ describe('multi-repository lifecycle API on real PostgreSQL', () => {
 
     const [otherOwner] = await harness.database
       .insert(owners)
-      .values({ displayName: 'Other Re-add Owner' })
+      .values({ role: 'admin', displayName: 'Other Re-add Owner' })
       .returning();
     if (!otherOwner) throw new Error('other owner insert returned no row');
     const token = randomToken(32);
     await harness.database.insert(sessions).values({
       ownerId: otherOwner.id,
       tokenHash: hashSecret(token),
+      adminUnlockedAt: new Date(),
       expiresAt: new Date(Date.now() + 86_400_000),
     });
     const readd = await request(
@@ -1125,13 +1130,14 @@ describe('multi-repository lifecycle API on real PostgreSQL', () => {
   it('does not let another owner remove a repository', async () => {
     const [otherOwner] = await harness.database
       .insert(owners)
-      .values({ displayName: 'Other Removal Owner' })
+      .values({ role: 'admin', displayName: 'Other Removal Owner' })
       .returning();
     if (!otherOwner) throw new Error('other owner insert returned no row');
     const token = randomToken(32);
     await harness.database.insert(sessions).values({
       ownerId: otherOwner.id,
       tokenHash: hashSecret(token),
+      adminUnlockedAt: new Date(),
       expiresAt: new Date(Date.now() + 86_400_000),
     });
     const response = await request(
@@ -1146,13 +1152,14 @@ describe('multi-repository lifecycle API on real PostgreSQL', () => {
   it('does not let another owner change a repository check-command override', async () => {
     const [otherOwner] = await harness.database
       .insert(owners)
-      .values({ displayName: 'Other Owner' })
+      .values({ role: 'admin', displayName: 'Other Owner' })
       .returning();
     if (!otherOwner) throw new Error('other owner insert returned no row');
     const token = randomToken(32);
     await harness.database.insert(sessions).values({
       ownerId: otherOwner.id,
       tokenHash: hashSecret(token),
+      adminUnlockedAt: new Date(),
       expiresAt: new Date(Date.now() + 86_400_000),
     });
 

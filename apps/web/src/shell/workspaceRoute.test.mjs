@@ -129,6 +129,7 @@ test('the organisation page is its own canonical view and keeps the Work deep li
     conversationId: C,
     settings: null,
     organization: true,
+    activityId: null,
   });
   assert.equal(workspaceRouteSearch(route), search);
   assert.deepEqual(parseWorkspaceRoute(search), route);
@@ -164,4 +165,29 @@ test('legacy SuperAgent URLs retain the Work conversation and in-group focus', (
     undefined,
   );
   assert.equal(parseWorkspaceRoute('?settings=account&source=github').settings.source, undefined);
+});
+
+test('an organisation activity deep link round-trips and restores one public row', () => {
+  const search = `?repo=${A}&view=organization&activity=${B}`;
+  const route = parseWorkspaceRoute(search);
+  assert.deepEqual(route, {
+    repositoryId: A,
+    conversationId: null,
+    settings: null,
+    organization: true,
+    activityId: B,
+  });
+  assert.equal(workspaceRouteSearch(route), search);
+  assert.equal(isBareWorkspaceRoute(route), false);
+
+  const withoutActivity = parseWorkspaceRoute(`?view=organization`);
+  assert.deepEqual(withoutActivity, {
+    repositoryId: null,
+    conversationId: null,
+    settings: null,
+    organization: true,
+    activityId: null,
+  });
+  assert.equal(workspaceRouteSearch(withoutActivity), '?view=organization');
+  assert.equal(parseWorkspaceRoute('?view=organization&activity=not-a-uuid').activityId, null);
 });

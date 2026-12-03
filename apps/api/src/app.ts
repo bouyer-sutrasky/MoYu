@@ -168,7 +168,12 @@ export function buildApp({
     const authenticateAdmin = createAdminAuthenticate({ config, sessions: sessionService });
     const machineAuthenticate = createMachineAuthenticate(config);
     registerAuthRoutes(app, { config, database, sessions: sessionService });
-    registerRepositoryRoutes(app, { config, database, authenticate });
+    registerRepositoryRoutes(app, {
+      config,
+      database,
+      authenticate,
+      authenticateAdmin,
+    });
     registerSuperagentSettingsRoutes(app, {
       config,
       database,

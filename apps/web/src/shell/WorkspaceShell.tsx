@@ -22,7 +22,7 @@ import {
   saveNotificationSettings,
   type NotificationSettings,
 } from '../lib/activity';
-import { deliverWebNotification } from '../lib/notifications';
+import { deliverWebNotification, stopOwnerNotifications } from '../lib/notifications';
 import { clearOwnerDrafts, moveDraftToAlias } from '../lib/drafts';
 import { clearOwnerDraftFiles } from '../lib/attachmentDrafts';
 import { describeApiError } from '../lib/errors';
@@ -452,6 +452,9 @@ export function WorkspaceShell({
   );
 
   const handleLogout = useCallback(async () => {
+    // Close this account's visible notifications and invalidate in-flight
+    // deliveries before the next account can render on the same device.
+    stopOwnerNotifications(me.owner.id);
     try {
       await api.logout();
     } catch {
@@ -499,6 +502,7 @@ export function WorkspaceShell({
       ...current,
       settings: null,
       organization: undefined,
+      activityId: null,
       repositories: current.repositories ?? { repositoryId: selectedRepositoryIdRef.current },
     });
     setSidebarOpen(false);
@@ -570,6 +574,7 @@ export function WorkspaceShell({
       settings: null,
       repositories: undefined,
       organization: undefined,
+      activityId: null,
     });
   }
 
@@ -583,6 +588,21 @@ export function WorkspaceShell({
       settings: null,
       repositories: undefined,
       organization: true,
+      activityId: null,
+    });
+  }
+
+  function openOrganizationActivity(activityId: string) {
+    setMode('work');
+    setCreatingTask(false);
+    setRouteNotice(null);
+    setSidebarOpen(false);
+    commitRoute({
+      ...routeRef.current,
+      settings: null,
+      repositories: undefined,
+      organization: true,
+      activityId,
     });
   }
 
@@ -1509,7 +1529,16 @@ export function WorkspaceShell({
       if (typeof payload !== 'object' || payload === null) return;
       const message = payload as Record<string, unknown>;
       if (message.type !== 'moyu:notification-open') return;
-      if (typeof message.repositoryId !== 'string' || typeof message.conversationId !== 'string') {
+      if (
+        message.ownerId !== me.owner.id ||
+        typeof message.repositoryId !== 'string' ||
+        typeof message.conversationId !== 'string'
+      ) {
+        // A notification produced by the previous account must not routable
+        // after a switch. Acknowledge so the worker does not re-navigate to it.
+        const ignoredPort = event.ports[0];
+        ignoredPort?.postMessage({ type: 'moyu:notification-consumed' });
+        ignoredPort?.close();
         return;
       }
       window.focus();
@@ -2009,7 +2038,7 @@ export function WorkspaceShell({
     setCreatingTask(false);
     setSelectedRepositoryId(id);
     setSelectedConversationId(null);
-    commitRoute({ repositoryId: id, conversationId: null, settings: null });
+    commitRoute({ repositoryId: id, conversationId: null, settings: null, activityId: null });
     setSidebarOpen(false);
   }
 
@@ -2352,6 +2381,8 @@ export function WorkspaceShell({
                     adminUnlocked={adminUnlocked}
                     onAdminUnlock={() => ensureAdminUnlocked('绑定共享仓库')}
                     onRepositoryBound={() => void loadRepositories(true)}
+                    onOpenActivity={openOrganizationActivity}
+                    targetActivityId={route.activityId ?? null}
                     onSessionLost={onSessionLost}
                   />
                 ) : page === 'repositories' ? (
@@ -2376,6 +2407,7 @@ export function WorkspaceShell({
                     onUseInWork={selectRepository}
                     onBack={() => closeManagement('work')}
                     onAdd={() => setAddRepositoryOpen(true)}
+                    canManage={chatAvailable}
                     onReload={() => loadRepositories(true)}
                     onRepositoryAction={(action) => {
                       if (managedRuntimeId) void handleRepositoryAction(managedRuntimeId, action);

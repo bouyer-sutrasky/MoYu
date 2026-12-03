@@ -45,6 +45,8 @@ export function TeamActivityPage({
   adminUnlocked,
   onAdminUnlock,
   onRepositoryBound,
+  onOpenActivity,
+  targetActivityId,
   onSessionLost,
 }: {
   isAdmin: boolean;
@@ -52,6 +54,10 @@ export function TeamActivityPage({
   onAdminUnlock: () => Promise<boolean>;
   /** Refresh the shell's repository list after the shared repo is bound. */
   onRepositoryBound: () => void;
+  /** Writes the row's in-app location into the address. */
+  onOpenActivity: (activityId: string) => void;
+  /** Row to restore from the address after login or refresh. */
+  targetActivityId: string | null;
   onSessionLost: () => void;
 }) {
   const [organizations, setOrganizations] = useState<OrganizationSummary[]>([]);
@@ -150,6 +156,47 @@ export function TeamActivityPage({
     }
     void loadActivity(organizationId);
   }, [organizationId, loadActivity]);
+
+  // A deep link names a published row that may be outside the first page. Fetch
+  // it explicitly and place it first so the restored address is useful even
+  // when the activity list has grown.
+  useEffect(() => {
+    if (!organizationId || !targetActivityId) return;
+    if (activity?.items.some((item) => item.id === targetActivityId)) return;
+    let cancelled = false;
+    void (async () => {
+      try {
+        const restored = await api.organizationActivity(organizationId, {
+          activityId: targetActivityId,
+        });
+        if (cancelled || restored.items.length === 0) return;
+        const item = restored.items[0]!;
+        setActivity((current) =>
+          current
+            ? {
+                ...current,
+                items: [item, ...current.items.filter((entry) => entry.id !== item.id)],
+                empty: false,
+              }
+            : restored,
+        );
+      } catch {
+        // A missing publication row is not a page failure; the normal list is
+        // still usable and the highlighted row simply cannot be restored.
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [activity, organizationId, targetActivityId]);
+
+  useEffect(() => {
+    if (!targetActivityId || !activity?.items.some((item) => item.id === targetActivityId)) {
+      return;
+    }
+    const element = document.getElementById(`team-activity-${targetActivityId}`);
+    element?.scrollIntoView({ block: 'center', behavior: 'smooth' });
+  }, [activity, targetActivityId]);
 
   async function bindRepository(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -377,7 +424,12 @@ export function TeamActivityPage({
             ) : (
               <ul className={styles.teamList}>
                 {items.map((item) => (
-                  <TeamActivityRow key={item.id} item={item} />
+                  <TeamActivityRow
+                    key={item.id}
+                    item={item}
+                    highlighted={item.id === targetActivityId}
+                    onOpenActivity={onOpenActivity}
+                  />
                 ))}
               </ul>
             )}
@@ -388,10 +440,22 @@ export function TeamActivityPage({
   );
 }
 
-function TeamActivityRow({ item }: { item: TeamActivityItem }) {
+function TeamActivityRow({
+  item,
+  highlighted,
+  onOpenActivity,
+}: {
+  item: TeamActivityItem;
+  highlighted: boolean;
+  onOpenActivity: (activityId: string) => void;
+}) {
   const pullRequest = item.pullRequest;
   return (
-    <li className={styles.teamRow}>
+    <li
+      id={`team-activity-${item.id}`}
+      className={styles.teamRow}
+      data-highlighted={highlighted ? 'true' : undefined}
+    >
       <div className={styles.teamRowTop}>
         <a className={styles.teamIssueLink} href={item.issue.url} target="_blank" rel="noreferrer">
           <span className={styles.teamIssueNumber}>#{item.issue.number}</span>
@@ -416,6 +480,14 @@ function TeamActivityRow({ item }: { item: TeamActivityItem }) {
           <span>PR 未创建</span>
         )}
         <span>更新于 {formatUpdatedAt(item.updatedAt)}</span>
+        <button
+          type="button"
+          className={styles.teamRowLink}
+          aria-label={`定位 Issue #${item.issue.number} 的团队动态`}
+          onClick={() => onOpenActivity(item.id)}
+        >
+          站内定位
+        </button>
       </div>
     </li>
   );

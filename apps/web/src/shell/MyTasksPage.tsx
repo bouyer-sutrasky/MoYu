@@ -1,11 +1,12 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
-import type { ConversationSummary, RepositorySummary, TaskState } from '@moyu/contracts';
+import type { ConversationSummary, RepositorySummary } from '@moyu/contracts';
 
 import { Icon } from '../components/Icon';
 import { api, ApiClientError } from '../lib/api';
 import { describeApiError } from '../lib/errors';
 import { formatUpdatedAt, taskStateLabel } from '../lib/format';
+import { attentionFor, attentionTasks, recentTasks, taskState } from './myTasks';
 import styles from './WorkspaceShell.module.css';
 
 const OWNER_PAGE_SIZE = 100;
@@ -15,57 +16,8 @@ const OWNER_PAGE_SIZE = 100;
  * activity order: a failed check or a conflict is more actionable than a task
  * that is already waiting for review.
  */
-const ATTENTION_RANK: Partial<Record<TaskState, number>> = {
-  waiting_input: 0,
-  failed: 1,
-  blocked: 2,
-  awaiting_review: 3,
-};
-
-const ATTENTION_LABELS: Partial<Record<TaskState, string>> = {
-  waiting_input: '待补充',
-  failed: '检查失败',
-  blocked: '有冲突',
-  awaiting_review: '待审查',
-};
-
-const RECENT_STATES = new Set(['queued', 'running', 'stopping']);
-
-function taskState(conversation: ConversationSummary): TaskState | null {
-  return conversation.task?.state ?? null;
-}
-
-function attentionConversations(conversations: ConversationSummary[]): ConversationSummary[] {
-  return conversations
-    .filter((conversation) => {
-      const state = taskState(conversation);
-      return state !== null && ATTENTION_RANK[state] !== undefined;
-    })
-    .sort((left, right) => {
-      const rank =
-        (ATTENTION_RANK[taskState(left)!] ?? 0) - (ATTENTION_RANK[taskState(right)!] ?? 0);
-      if (rank !== 0) return rank;
-      return left.updatedAt === right.updatedAt
-        ? left.id.localeCompare(right.id)
-        : left.updatedAt < right.updatedAt
-          ? 1
-          : -1;
-    });
-}
-
-function recentConversations(conversations: ConversationSummary[]): ConversationSummary[] {
-  return conversations.filter((conversation) => {
-    const state = taskState(conversation);
-    return state !== null && RECENT_STATES.has(state);
-  });
-}
-
 function conversationTitle(conversation: ConversationSummary): string {
   return conversation.title ?? conversation.task?.question ?? '未命名任务';
-}
-
-function attentionLabel(state: TaskState): string {
-  return ATTENTION_LABELS[state] ?? taskStateLabel(state);
 }
 
 export function MyTasksPage({
@@ -125,8 +77,8 @@ export function MyTasksPage({
     () => new Map(repositories.map((repository) => [repository.id, repository.fullName])),
     [repositories],
   );
-  const attention = useMemo(() => attentionConversations(pending), [pending]);
-  const recent = useMemo(() => recentConversations(all).slice(0, 12), [all]);
+  const attention = useMemo(() => attentionTasks(pending), [pending]);
+  const recent = useMemo(() => recentTasks(all).slice(0, 12), [all]);
   const loading = status === 'loading' && pending.length === 0 && all.length === 0;
   const newTaskDisabledReason = selectedRepositoryId
     ? null
@@ -257,9 +209,7 @@ function TaskRow({
 }) {
   const state = taskState(conversation);
   const label = attention
-    ? state
-      ? attentionLabel(state)
-      : '待处理'
+    ? (attentionFor(conversation)?.label ?? '待处理')
     : taskStateLabel(state, conversation.task?.decision);
   return (
     <li className={styles.taskRow}>

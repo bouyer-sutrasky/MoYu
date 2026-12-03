@@ -3378,6 +3378,24 @@
   color: var(--dsw-alias-state-error-primary);
 }
 
+.teamRow[data-highlighted='true'] {
+  border-color: var(--dsw-alias-state-business-primary);
+  box-shadow: 0 0 0 1px var(--dsw-alias-state-business-primary);
+}
+
+.teamRowLink {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--dsw-alias-link);
+  font: inherit;
+  cursor: pointer;
+}
+
+.teamRowLink:hover {
+  text-decoration: underline;
+}
+
 .teamPullRequest [data-checks='passed'] {
   color: var(--dsw-alias-state-success-primary);
 }

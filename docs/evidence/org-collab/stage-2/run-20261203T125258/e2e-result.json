@@ -1,5 +1,5 @@
 {
-  "runAt": "2026-12-03T11:54:38.742Z",
+  "runAt": "2026-12-03T12:53:26.468Z",
   "afterPort": 4412,
   "beforePort": 4414,
   "checks": {
@@ -14,9 +14,32 @@
     "memberChatTabAbsent": true,
     "memberManagementRejected": true,
     "sharedRepositoryId": true,
+    "fiveAccounts": {
+      "Xero-Blip": {
+        "sharedRepositoryId": "fe3413ad-d0ad-46d4-86ba-2a9d091135ba",
+        "chatVisible": false
+      },
+      "IceLindesy666": {
+        "sharedRepositoryId": "fe3413ad-d0ad-46d4-86ba-2a9d091135ba",
+        "chatVisible": false
+      },
+      "Rikkanary": {
+        "sharedRepositoryId": "fe3413ad-d0ad-46d4-86ba-2a9d091135ba",
+        "chatVisible": false
+      },
+      "okarinQAQ": {
+        "sharedRepositoryId": "fe3413ad-d0ad-46d4-86ba-2a9d091135ba",
+        "chatVisible": false
+      },
+      "sutrasky": {
+        "sharedRepositoryId": "fe3413ad-d0ad-46d4-86ba-2a9d091135ba",
+        "chatVisible": true
+      }
+    },
     "memberPrivateDiscussion": true,
     "crossAccountIsolation": true,
     "teamActivityVisible": true,
+    "teamActivityDeepLink": true,
     "beforeWorkbench": true
   },
   "screenshots": [
@@ -32,7 +55,10 @@
     "after-account-drawer-mobile-light.png",
     "after-team-published-desktop-dark.png",
     "after-my-tasks-member-desktop-dark.png",
+    "after-admin-my-tasks-desktop-dark.png",
+    "after-admin-drawer-mobile-dark.png",
     "before-work-admin-desktop-light.png",
+    "before-work-drawer-mobile-dark.png",
     "before-work-admin-desktop-dark.png",
     "before-member-sidebar-desktop-light.png",
     "before-work-drawer-mobile-light.png"

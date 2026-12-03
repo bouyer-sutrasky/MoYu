@@ -278,6 +278,9 @@ async function startApi({ port, databaseUrl, webDist, cwd = repoRoot, extraEnv =
   api.stdout.on('data', (chunk) => log.push(chunk.toString()));
   api.stderr.on('data', (chunk) => log.push(chunk.toString()));
   await waitForHealth(`http://127.0.0.1:${port}`);
+  if (api.exitCode !== null) {
+    throw new Error(`API on port ${port} exited before serving: ${log.join('').slice(-2000)}`);
+  }
   return { api, log };
 }
 
@@ -470,12 +473,13 @@ async function main() {
     checks.memberManagementRejected = true;
     await screenshot(memberPage, 'after-my-tasks-member-desktop-light.png');
 
-    // Shared repository id is the same for the five accounts.
-    const adminRepositories = await json(adminPage, '/api/v1/repositories');
-    const memberRepositories = await json(memberPage, '/api/v1/repositories');
-    const adminShared = adminRepositories.body.data.repositories.find(
+    // Shared repository id is the same for the five accounts. The administrator
+    // listing was captured before the same-browser switch, so it is still the
+    // administrator's own session evidence.
+    const adminShared = afterRepositories.body.data.repositories.find(
       (repository) => repository.fullName === 'acme/widgets',
     );
+    const memberRepositories = await json(memberPage, '/api/v1/repositories');
     const memberShared = memberRepositories.body.data.repositories.find(
       (repository) => repository.fullName === 'acme/widgets',
     );
@@ -483,6 +487,34 @@ async function main() {
     assert(adminShared.id === memberShared.id, 'members see different shared repository ids');
     assert(adminShared.organizationId, 'shared repository is not marked as organisation owned');
     checks.sharedRepositoryId = true;
+
+    const fiveAccountChecks = {};
+    for (const loginName of ['Xero-Blip', 'IceLindesy666', 'Rikkanary', 'okarinQAQ', 'sutrasky']) {
+      const accountContext = await browser.newContext({
+        viewport: { width: 1200, height: 820 },
+        locale: 'zh-CN',
+      });
+      const accountPage = await accountContext.newPage();
+      await login(accountPage, afterBase, loginName);
+      const listed = await json(accountPage, '/api/v1/repositories');
+      const shared = listed.body.data.repositories.find(
+        (repository) => repository.fullName === 'acme/widgets',
+      );
+      assert(
+        listed.status === 200 && shared?.id === adminShared.id,
+        `${loginName} does not see the same shared repository id`,
+      );
+      const tabCount = await accountPage.getByRole('tab').count();
+      if (loginName !== 'sutrasky') {
+        assert(tabCount === 1, `${loginName} unexpectedly has a Chat tab`);
+      }
+      fiveAccountChecks[loginName] = {
+        sharedRepositoryId: shared.id,
+        chatVisible: tabCount > 1,
+      };
+      await accountContext.close();
+    }
+    checks.fiveAccounts = fiveAccountChecks;
 
     // A member can start a private discussion on the shared repository; another
     // member cannot read its detail or find it in search.
@@ -528,6 +560,41 @@ async function main() {
     checks.teamActivityVisible = true;
     await screenshot(memberPage, 'after-team-published-member-desktop-light.png');
 
+    // The published row has an in-app location: opening the address while
+    // signed out restores it after login and a refresh keeps the highlight.
+    const activityApi = await json(
+      memberPage,
+      `/api/v1/organizations/${await memberPage.evaluate(async () => {
+        const response = await fetch('/api/v1/organizations');
+        const body = await response.json();
+        return body.data.organizations[0].id;
+      })}/activity`,
+    );
+    const activityRowId = activityApi.body.data.items[0].id;
+    const deepLinkContext = await browser.newContext({
+      viewport: { width: 1440, height: 900 },
+      colorScheme: 'light',
+      locale: 'zh-CN',
+    });
+    const deepLinkPage = await deepLinkContext.newPage();
+    const deepLink = `${afterBase}/?view=organization&activity=${activityRowId}`;
+    await deepLinkPage.goto(deepLink, { waitUntil: 'domcontentloaded' });
+    await login(deepLinkPage, deepLink, 'Xero-Blip');
+    await deepLinkPage.getByRole('heading', { name: '团队动态' }).waitFor();
+    await deepLinkPage
+      .locator(`#team-activity-${activityRowId}[data-highlighted='true']`)
+      .waitFor({ timeout: 15_000 });
+    assert(
+      deepLinkPage.url().includes(`activity=${activityRowId}`),
+      'team-activity deep link was not preserved',
+    );
+    await deepLinkPage.reload({ waitUntil: 'domcontentloaded' });
+    await deepLinkPage
+      .locator(`#team-activity-${activityRowId}[data-highlighted='true']`)
+      .waitFor({ timeout: 15_000 });
+    checks.teamActivityDeepLink = true;
+    await deepLinkContext.close();
+
     // Mobile entry and the account/switch drawer.
     const memberMobile = await browser.newContext({
       viewport: { width: 390, height: 844 },
@@ -549,6 +616,27 @@ async function main() {
       colorScheme: 'dark',
       locale: 'zh-CN',
     });
+    const adminDark = await browser.newContext({
+      viewport: { width: 1440, height: 900 },
+      colorScheme: 'dark',
+      locale: 'zh-CN',
+    });
+    const adminDarkPage = await adminDark.newPage();
+    await login(adminDarkPage, afterBase, 'sutrasky');
+    await adminDarkPage.getByRole('heading', { name: '我的任务' }).waitFor();
+    await screenshot(adminDarkPage, 'after-admin-my-tasks-desktop-dark.png');
+    const adminDarkMobile = await browser.newContext({
+      viewport: { width: 390, height: 844 },
+      colorScheme: 'dark',
+      locale: 'zh-CN',
+      isMobile: true,
+    });
+    const adminDarkMobilePage = await adminDarkMobile.newPage();
+    await login(adminDarkMobilePage, afterBase, 'sutrasky');
+    await adminDarkMobilePage.getByRole('heading', { name: '我的任务' }).waitFor();
+    await adminDarkMobilePage.getByRole('button', { name: '打开导航' }).click();
+    await screenshot(adminDarkMobilePage, 'after-admin-drawer-mobile-dark.png');
+
     const darkPage = await memberDark.newPage();
     await login(darkPage, afterBase, 'Xero-Blip');
     await darkPage.getByRole('heading', { name: '我的任务' }).waitFor();
@@ -598,6 +686,20 @@ async function main() {
     await beforeDarkPage.getByRole('heading', { name: 'widgets' }).waitFor({ timeout: 20_000 });
     await screenshot(beforeDarkPage, 'before-work-admin-desktop-dark.png');
 
+    const beforeDarkMobile = await browser.newContext({
+      viewport: { width: 390, height: 844 },
+      colorScheme: 'dark',
+      locale: 'zh-CN',
+      isMobile: true,
+    });
+    const beforeDarkMobilePage = await beforeDarkMobile.newPage();
+    await login(beforeDarkMobilePage, beforeBase, 'sutrasky');
+    await beforeDarkMobilePage.getByRole('heading', { name: 'widgets' }).waitFor({
+      timeout: 20_000,
+    });
+    await beforeDarkMobilePage.getByRole('button', { name: '打开导航' }).click();
+    await screenshot(beforeDarkMobilePage, 'before-work-drawer-mobile-dark.png');
+
     const beforeMobile = await browser.newContext({
       viewport: { width: 390, height: 844 },
       colorScheme: 'light',
@@ -629,7 +731,10 @@ async function main() {
         'after-account-drawer-mobile-light.png',
         'after-team-published-desktop-dark.png',
         'after-my-tasks-member-desktop-dark.png',
+        'after-admin-my-tasks-desktop-dark.png',
+        'after-admin-drawer-mobile-dark.png',
         'before-work-admin-desktop-light.png',
+        'before-work-drawer-mobile-dark.png',
         'before-work-admin-desktop-dark.png',
         'before-member-sidebar-desktop-light.png',
         'before-work-drawer-mobile-light.png',

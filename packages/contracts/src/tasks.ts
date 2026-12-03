@@ -160,6 +160,10 @@ export const taskSummarySchema = z.object({
   stopEvidence: z.record(z.string(), z.unknown()),
   /** Why an admission was ignored, and where a routed message was handed off. */
   decision: taskDecisionSchema.nullable(),
+  /** Latest persisted review check outcome, when a conversation list exposes it. */
+  checkState: z.enum(['passed', 'failed', 'unknown']).optional(),
+  /** Explicit conflict signal recorded by the runtime, when available. */
+  conflict: z.boolean().optional(),
   /** The latest owner command for this task, so the UI can show a pending stop or start. */
   lastOperation: taskOperationSummarySchema.nullable(),
   version: z.number().int().nonnegative(),

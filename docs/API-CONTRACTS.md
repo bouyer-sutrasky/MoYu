@@ -56,9 +56,11 @@ Cookie：https origin 使用 `__Host-moyu_session` 与 `__Host-moyu_bootstrap`�
 | --- | --- | --- |
 | GET /api/v1/organizations | 无 | 当前账号所属组织：`id`、`displayName`、GitHub 组织 login/数字 ID、当前成员角色、成员名单（uuid/loginName/displayName/role）与绑定仓库摘要（`id/fullName/githubRepositoryId/defaultBranch/status`）；非成员看不到该组织。 |
 | POST /api/v1/organizations/:id/repository | `{fullName}` | 仅 `role=admin` 且当前会话已用管理员 Passkey 解锁；服务端调用 GitHub 读取仓库，要求 owner 是 GitHub 组织，保存并比对组织数字 ID（后续绑定不能改到另一组织）。同名仓库行原位复用并设置 `organization_id`，不新建第二行/实例；个人仓库、非组织仓库、已绑定其它组织或数字 ID 不一致返回 409/422。 |
-| GET /api/v1/organizations/:id/activity | `cursor`/`limit` | 仅组织成员。只读取 `organization_publications` 中已发布的 Issue/PR 字段，按 Issue 聚合，`pr_state=open`（待审查）排在 merged/closed 之前，再按更新时间倒序。空团队动态返回 `items: []`、`empty: true`。不 join 会话、任务、消息或附件，因此共享 PR 行不会带出私人任务资料。`organization_publications` 由阶段 3 的发布流程写入；阶段 2 只提供契约、排序、分页与空状态。 |
+| GET /api/v1/organizations/:id/activity | `cursor`/`limit`/`activityId` | 仅组织成员。只读取 `organization_publications` 中已发布的 Issue/PR 字段，按 Issue 聚合，`pr_state=open`（待审查）排在 merged/closed 之前，再按更新时间倒序。空团队动态返回 `items: []`、`empty: true`。`activityId` 按已发布行 ID 恢复单行（未知/非本组织行 404），供站内深链接登录后定位和刷新保留。不 join 会话、任务、消息或附件，因此共享 PR 行不会带出私人任务资料。`organization_publications` 由阶段 3 的发布流程写入；阶段 2 只提供契约、排序、分页与空状态。 |
 
-访问边界（服务端逐请求判断，客户端隐藏只作 UX）：仓库读取/运行控制、会话与消息、草稿附件、附件下载/撤销、历史搜索、活动中心、清理候选、SSE 回放与实时事件都先要求对象 owner 匹配；涉及仓库时再要求 `repositories.owner_id=当前账号` 或当前账号是 `organization_id` 的有效成员。非成员即使知道 UUID 也得到与不存在相同的 404。SSE 只发送当前账号自己的会话/任务事件，以及当前账号可访问仓库的仓库级事件；不要用浏览器传来的账号名或正文署名推导权限。
+访问边界（服务端逐请求判断，客户端隐藏只作 UX）：仓库读取/运行控制、会话与消息、草稿附件、附件下载/撤销、历史搜索、活动中心、清理候选、SSE 回放与实时事件都先要求对象 owner 匹配；涉及仓库时再要求 `repositories.owner_id=当前账号` 或当前账号是 `organization_id` 的有效成员。非成员即使知道 UUID 也得到与不存在相同的 404。SSE 在事件写入时持久化 `owner_id`（从会话/任务解析）：只发送当前账号自己的事件；清除会话/任务后外键置空，但 `owner_id` 仍保留，不能把原私人事件变成组织广播。仅 `runtime.state_changed` 这类明确仓库级、无 owner 的事件或其仓库成员可见；无任何归属的全局系统事件只用于平台自身。不要用浏览器传来的账号名或正文署名推导权限。GitHub 导入会话的唯一键为 `(repository_id, owner_id, source, external_key)`，同一公开 Issue 被两个成员导入时各自保留私人会话。
+
+部署专用 GitHub 身份与仓库配置只对已解锁管理员开放：`GET /api/v1/github/repositories`、`POST /api/v1/repositories`、`POST /api/v1/repositories/:id/prepare`、`PATCH /api/v1/repositories/:id`、`DELETE /api/v1/repositories/:id` 统一使用管理员解锁守卫；普通成员只能使用已授权目标，旧个人仓库归属不变。
 
 `/api/v1/chat/*` 的全部读写和 `/api/v1/repositories/:id/superagent/*` 管理接口统一使用管理员守卫：`role=admin` 且当前 session 的 `admin_unlocked_at` 非空，否则在触达 chat-agent/supervisor 前返回 403。普通成员看不到 Chat 与 Superagent 管理入口，旧 `?settings=chat` 链接由客户端回到 Work；服务端不依赖该隐藏。管理员取消 Passkey 时留在 Work，解锁成功后回到原入口。
 

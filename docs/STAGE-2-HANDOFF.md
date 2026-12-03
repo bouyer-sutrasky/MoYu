@@ -7,7 +7,7 @@
 
 | 项目 | 位置 |
 | --- | --- |
-| 数据库迁移与回退 | `packages/db/migrations/0026_brief_ink.sql`、`packages/db/migrations/rollback/0026_brief_ink.down.sql` |
+| 数据库迁移与回退 | `0026_brief_ink`（组织/绑定/公开投影）、`0027_broken_naoko`（事件 owner、按 owner 的导入唯一键）及各自 rollback |
 | 组织、成员、已发布动态 schema | `packages/db/src/schema/organizations.ts`、`packages/db/src/schema/organization-publications.ts` |
 | 组织 seed 与查询 | `packages/db/src/organizations.ts`、`apps/api/src/cli/migrate-accounts.ts` |
 | 绑定、团队动态、访问域 | `apps/api/src/domain/organizations.ts`、`apps/api/src/domain/repositories.ts` |
@@ -28,7 +28,8 @@
 - 绑定接口只接受已解锁管理员：`POST /api/v1/organizations/:id/repository {fullName}`。服务端用
   专用 GitHub 账号读取仓库，要求 owner 是 GitHub 组织；首次绑定保存组织 login 与**数字 ID**，
   后续绑定必须匹配同一数字 ID（登录名改名不能重定向共享仓库）。同名仓库行原位复用，不新建
-  第二行或第二个实例；个人仓库、非组织仓库、已绑定其它组织或数字 ID 不一致返回 422/409。
+  第二行或第二个实例；个人仓库、非组织仓库、已绑定其它组织、数字 ID 不一致或**同一组织已有
+  另一个共享目标**均返回 422/409，组织页目标不会被悄悄留在旧仓库。
 - 未绑定时组织读接口返回 `repository:null`，界面显示「等待管理员绑定仓库」；成员仍能访问旧
   个人仓库，旧个人范围不变。
 
@@ -42,9 +43,9 @@
 | 读取/使用仓库、运行控制、分支/模型、搜索、清理候选 | `repositories.owner_id=当前账号`，或当前账号是 `organization_id` 的有效成员 |
 | 会话、消息、附件上传/下载/撤销、任务控制、偏好、通知/活动、清理运行 | 对象 owner 必须是当前账号；涉及仓库时再校验仓库可访问 |
 | 团队动态 | 只读 `organization_publications` 的已发布字段，按 Issue 聚合；不 join 会话/消息/附件/任务 |
-| 管理员绑定、Superagent 管理 | `role=admin` 且当前 session 已用管理员 Passkey 解锁 |
+| 管理员绑定、Superagent 管理、部署身份仓库目录/入库/实例准备/检查命令/移除 | `role=admin` 且当前 session 已用管理员 Passkey 解锁；普通成员返回 403 |
 | `/api/v1/chat/*` 全部读写 | 同上；未解锁或普通成员在触达 chat-agent 前 403 |
-| SSE 实时与回放 | 仅发送当前账号自己的会话/任务事件，以及当前账号可访问仓库的仓库级事件；无归属的全局系统事件仅用于平台自身事件 |
+| SSE 实时与回放 | 事件创建时持久化 `owner_id`；仅发送当前账号自己的事件。会话/任务被清理后外键置空但 owner 仍在，不会变成仓库广播；只有明确仓库级、无 owner 的 `runtime.state_changed` 等事件按仓库可访问性共享 |
 
 跨账号使用已知 UUID 访问详情、消息、附件、搜索、任务控制与 SSE 回放均返回与不存在相同的
 404/空结果。普通成员仍可在共享仓库的 Work 发起「先讨论」，讨论数据按 owner 隔离。
@@ -58,9 +59,11 @@
   Passkey 解锁，取消留在 Work，成功后继续进入原入口。
 - 「团队动态」页显示组织名、GitHub 组织、成员数与绑定仓库；未绑定显示等待态，无已发布数据
   显示空状态。已发布行展示 Issue 编号/标题/链接、发起账号、PR 链接、状态与检查结果，待审查
-  优先。共享行没有理由包含私人任务资料。
-- 草稿、附件草稿、通知去重和活动已读按 owner 分区；登出/换号后旧 SSE 随会话撤销关闭，页面
-  重新加载，不展示上一账号的通知、草稿或 Chat 内容。
+  优先。共享行没有理由包含私人任务资料。每行提供站内定位链接
+  `?view=organization&activity=<id>`：未登录打开、登录后恢复目标行、刷新保留位置；未知行 404。
+- 草稿、附件草稿、通知去重和活动已读按 owner 分区；登出/换号会关闭旧账号的页面与 Service
+  Worker 通知、使在途投递失效，并核对通知跳转的 owner；旧 SSE 随会话撤销关闭，页面重新加载，
+  不展示上一账号的通知、草稿或 Chat 内容。
 
 ## 数据库迁移与回退
 
@@ -71,19 +74,39 @@ pnpm db:migrate
 pnpm auth:migrate
 ```
 
-`0026` 只新增表和 `repositories.organization_id`，不重写历史数据；`auth:migrate` 负责组织与
-成员 seed。回退必须与 0025 逆序：
+`0026` 新增组织、成员、公开投影和 `repositories.organization_id`；`0027` 为事件增加持久化
+`owner_id`（按会话/任务回填）并把导入会话唯一键改为 `(repository_id, owner_id, source,
+external_key)`。两者都不重写业务历史；`auth:migrate` 负责组织与成员 seed。
+
+回退必须按 0027 → 0026 → 0025 逆序。0027/0026 都保留数据保护：0027 在发现同一仓库同一导入键
+属于多个 owner 时拒绝，0026 在仍有共享绑定或已发布动态时拒绝。可执行步骤：
+
+1. **停写与备份**：停止 API、dispatcher、supervisor（或进入维护页），
+   `pg_dump -Fc "$DATABASE_URL" > moyu-before-rollback.dump`，记录 `sha256sum` 并用
+   `pg_restore --list` 校验可读。
+2. **导出与授权清退**：导出 `organizations`、`organization_members`、
+   `organization_publications` 和带 `organization_id` 的 `repositories`；由所有者确认后，
+   删除 `organization_publications`，并执行
+   `update repositories set organization_id = null where organization_id is not null;`。
+   交接脚本在步骤完成后才允许 0026 回退。
+3. **逆序回退**：
 
 ```bash
-# 先解绑仓库并导出 organization_publications
+psql "$DATABASE_URL" -v ON_ERROR_STOP=1 \
+  -v hash="$(sha256sum packages/db/migrations/0027_broken_naoko.sql | cut -d' ' -f1)" \
+  -f packages/db/migrations/rollback/0027_broken_naoko.down.sql
 psql "$DATABASE_URL" -v ON_ERROR_STOP=1 \
   -v hash="$(sha256sum packages/db/migrations/0026_brief_ink.sql | cut -d' ' -f1)" \
   -f packages/db/migrations/rollback/0026_brief_ink.down.sql
-# 再按 0025 的原有步骤回退
+# 需要回到阶段 1 时再按 0025 原有步骤回退
 ```
 
-`0026` 回退在仍有仓库绑定或已发布动态时拒绝执行，避免旧单 owner 版本把共享仓库当成个人仓库或
-丢失发布索引。回退后重新 `db:migrate`/`auth:migrate` 可再次应用并重建组织与成员。
+4. **恢复**：优先把备份 `pg_restore` 到新数据库，运行 `db:migrate`、`auth:migrate` 后切换；
+   或在同一库重新 `db:migrate` 重建 0026/0027。0027 回退会丢失事件 owner，回退前必须导出事件
+   并确认旧版本不会再向共享仓库广播历史私人事件。
+
+`packages/db/test/integration/rollback-0026.integration.test.ts` 覆盖“有绑定/发布行时拒绝 →
+按上述清退后成功 → 逆序 0027 后重新迁移恢复”。
 
 ## 阶段 3 复用接口与查询范围
 
@@ -92,6 +115,7 @@ psql "$DATABASE_URL" -v ON_ERROR_STOP=1 \
 | 目标仓库 | `organizations.repository`（id/fullName/githubRepositoryId/defaultBranch/status）即发布目标；写入时仍只按服务端解析的仓库与绑定关系 |
 | 发起账号 | 发布事务记录当前 `ownerId`；PR 正文署名只作展示，不能反推权限 |
 | 私人任务 | `GET /api/v1/conversations`（可按 `repositoryId`/`pending`）、会话详情/消息均按 `conversations.owner_id` 过滤；成员可继续在 Work 讨论 |
+| 导入会话 | 同一公开 Issue 的导入唯一键已按 `(repository, owner)` 分开；阶段 3 的机器人导入必须按远端对象 ID 关联已知任务，不能跨 owner 合并私人会话 |
 | 已发布动态 | 阶段 3 在 Issue/PR 成功发布后写 `organization_publications`（Issue 数字编号、URL、标题、发起账号；PR 编号/URL/head SHA/状态/检查）。`GET /api/v1/organizations/:id/activity` 负责排序、分页和空状态，不读取私人任务 |
 | 团队动态 | 按 Issue 聚合一行；`pr_state=open` 展示为待审查并优先；关闭/合并分别展示；阶段 4 可在同一契约上扩展 diff/审批字段 |
 | 桌面/手机 | `MyTasksPage`、`TeamActivityPage`、`Sidebar` 已提供入口、空状态、未绑定状态与账号切换 |
@@ -105,12 +129,12 @@ psql "$DATABASE_URL" -v ON_ERROR_STOP=1 \
 | --- | --- |
 | `pnpm check` | 通过（lint、Prettier、全仓 typecheck、单元与脚本测试） |
 | `pnpm build` | 通过（Web、API、dispatcher、supervisor） |
-| `pnpm test:integration` | 通过：db 67、API 175、dispatcher 125（1 skip）、supervisor 4 |
-| `node scripts/e2e-stage2.mjs` | 通过：14 张 Before/After 桌面/手机、浅色/深色截图与检查记录 |
+| `pnpm test:integration` | 通过：db 68、API 177、dispatcher 125（1 skip）、supervisor 4 |
+| `node scripts/e2e-stage2.mjs` | 通过：19 张 Before/After 桌面/手机、浅色/深色截图；五账号、深链接与同浏览器换号检查全部通过 |
 | `pnpm test:e2e`（阶段 1 回归） | 通过：首次绑定、五账号登录、Passkey、管理员解锁、会话撤销关闭 SSE、附件失效与定向恢复 |
 
 细节见 `docs/evidence/org-collab/stage-2/README.md` 与 `VERIFICATION.md`，运行制品位于
-`docs/evidence/org-collab/stage-2/run-20261203T115414/`。Before 使用阶段 1 基线真实构建，
+`docs/evidence/org-collab/stage-2/run-20261203T125258/`。Before 使用阶段 1 基线真实构建，
 After 使用本阶段构建；两者都连接隔离数据库。
 
 ## 未验证项

@@ -135,33 +135,24 @@ export function registerEventRoutes(
             .where(
               and(
                 sql`${events.seq} > ${lastWritten.toString()}`,
-                // Personal events are visible only to the account that owns the
-                // conversation (or task's conversation). Repository-level events
-                // without a conversation are visible to every account with access
-                // to that repository, including organisation members.
+                // Visibility is the owner persisted when the event was created.
+                // Deleting the conversation/task during cleanup nulls those foreign
+                // keys but must not turn the event into a repository broadcast.
+                // Only explicitly repository-scoped types without an owner may be
+                // shared with members who can access the repository. Events with
+                // no owner and no link at all are platform/test system events.
                 sql`(
-                  exists (
-                    select 1 from conversations c
-                     where c.id = ${events.conversationId}
-                       and c.owner_id = ${auth.owner.id}
-                  )
+                  ${events.ownerId} = ${auth.owner.id}
                   or (
-                    ${events.conversationId} is null
-                    and exists (
-                      select 1 from task_links t
-                        join conversations tc on tc.id = t.conversation_id
-                       where t.id = ${events.taskId}
-                         and tc.owner_id = ${auth.owner.id}
-                    )
-                  )
-                  or (
-                    ${events.conversationId} is null
+                    ${events.ownerId} is null
+                    and ${events.conversationId} is null
                     and ${events.taskId} is null
                     and ${events.repositoryId} is null
                   )
                   or (
-                    ${events.conversationId} is null
-                    and ${events.taskId} is null
+                    ${events.ownerId} is null
+                    and ${events.repositoryId} is not null
+                    and ${events.type} = 'runtime.state_changed'
                     and exists (
                       select 1 from repositories r
                        where r.id = ${events.repositoryId}

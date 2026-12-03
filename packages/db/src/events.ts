@@ -12,6 +12,8 @@ export interface AppendEventInput {
   repositoryId?: string | null;
   conversationId?: string | null;
   taskId?: string | null;
+  /** Explicit owner scope; otherwise it is derived from the conversation/task. */
+  ownerId?: string | null;
   payload: Record<string, unknown>;
   occurredAt?: Date;
 }
@@ -36,6 +38,17 @@ export async function appendEvent(
       repositoryId: input.repositoryId ?? null,
       conversationId: input.conversationId ?? null,
       taskId: input.taskId ?? null,
+      // Persist the visibility scope at creation time. Cleanup may later null
+      // the conversation/task foreign keys; the owner must survive that.
+      ownerId:
+        input.ownerId ??
+        sql<string | null>`coalesce(
+          (select owner_id from conversations where id = ${input.conversationId ?? null}::uuid),
+          (select c.owner_id
+             from task_links t
+             join conversations c on c.id = t.conversation_id
+            where t.id = ${input.taskId ?? null}::uuid)
+        )`,
       payload: input.payload,
       occurredAt: input.occurredAt ?? new Date(),
     })

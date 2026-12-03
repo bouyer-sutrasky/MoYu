@@ -80,6 +80,8 @@ export type BindOrganizationRepositoryInput = z.infer<typeof bindOrganizationRep
 export const teamActivityQuerySchema = z.object({
   cursor: pageCursorSchema.optional(),
   limit: z.coerce.number().int().min(1).max(100).optional(),
+  /** Restores one published row from an in-app deep link. */
+  activityId: uuidSchema.optional(),
 });
 
 export type TeamActivityQuery = z.infer<typeof teamActivityQuerySchema>;

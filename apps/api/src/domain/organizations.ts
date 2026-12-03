@@ -139,6 +139,26 @@ export async function bindOrganizationRepository(
       );
     }
 
+    // One organisation has exactly one shared target. Reject a second row
+    // instead of silently leaving the organisation page pointing at the oldest
+    // binding while members can see both.
+    const [otherBinding] = await transaction
+      .select({ id: repositories.id, fullName: repositories.fullName })
+      .from(repositories)
+      .where(
+        and(
+          eq(repositories.organizationId, organizationId),
+          sql`${repositories.fullName} <> ${binding.fullName}`,
+          sql`${repositories.deletionState} <> 'removed'`,
+        ),
+      )
+      .limit(1);
+    if (otherBinding) {
+      throw ApiProblem.conflict(
+        `该组织已绑定共享仓库 ${otherBinding.fullName}；一个组织只能有一个共享目标`,
+      );
+    }
+
     const [existing] = await transaction
       .select()
       .from(repositories)
@@ -236,7 +256,7 @@ export async function listTeamActivity(
   database: Database,
   organizationId: string,
   repositoryId: string | null,
-  query: { cursor?: string; limit?: number },
+  query: { cursor?: string; limit?: number; activityId?: string },
 ): Promise<TeamActivityData> {
   if (!repositoryId) {
     return { items: [], nextCursor: null, hasMore: false, empty: true };
@@ -248,7 +268,9 @@ export async function listTeamActivity(
     eq(organizationPublications.organizationId, organizationId),
     eq(organizationPublications.repositoryId, repositoryId),
   ];
-  if (query.cursor) {
+  if (query.activityId) {
+    conditions.push(eq(organizationPublications.id, query.activityId));
+  } else if (query.cursor) {
     const position = decodeCursorValue(query.cursor, { kind: 'activity', scope });
     const rank = position.rank ?? 0;
     conditions.push(
@@ -291,8 +313,11 @@ export async function listTeamActivity(
       : [];
   const requesterById = new Map(requesters.map((row) => [row.id, row]));
 
-  const hasMore = rows.length > limit;
-  const page = rows.slice(0, limit);
+  if (query.activityId && rows.length === 0) {
+    throw ApiProblem.notFound('Team activity row not found');
+  }
+  const hasMore = query.activityId ? false : rows.length > limit;
+  const page = query.activityId ? rows : rows.slice(0, limit);
   const oldest = page[page.length - 1];
   const items: TeamActivityData['items'] = page.map((row) => {
     const publication = row.publication;
@@ -339,7 +364,7 @@ export async function listTeamActivity(
           })
         : null,
     hasMore,
-    empty: items.length === 0 && !query.cursor,
+    empty: items.length === 0 && !query.cursor && !query.activityId,
   };
 }
 

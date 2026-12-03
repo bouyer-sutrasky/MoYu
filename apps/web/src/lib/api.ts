@@ -322,11 +322,12 @@ export const api = {
   },
   organizationActivity(
     organizationId: string,
-    options: { cursor?: string; limit?: number } = {},
+    options: { cursor?: string; limit?: number; activityId?: string } = {},
   ): Promise<TeamActivityData> {
     const query = new URLSearchParams();
     if (options.cursor) query.set('cursor', options.cursor);
     if (options.limit) query.set('limit', String(options.limit));
+    if (options.activityId) query.set('activityId', options.activityId);
     const suffix = query.toString() ? `?${query.toString()}` : '';
     return request(
       `/api/v1/organizations/${encodeURIComponent(organizationId)}/activity${suffix}`,

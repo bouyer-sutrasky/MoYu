@@ -13,6 +13,7 @@ export type NotificationPermissionState = 'unsupported' | 'default' | 'granted' 
 export type NotificationDeliveryPath = 'window' | 'service-worker';
 
 export interface NotificationTarget {
+  ownerId: string;
   conversationId: string;
   repositoryId: string;
 }
@@ -27,6 +28,7 @@ export interface DeliveryResult {
     | 'no-permission'
     | 'duplicate'
     | 'unsupported'
+    | 'stale-owner'
     | 'error';
 }
 
@@ -46,6 +48,80 @@ const lockName = (ownerId: string) => `${LOCK_NAME_PREFIX}:${ownerId}`;
 const NOTIFICATION_SW_URL = '/sw.js';
 const NOTIFICATION_SW_TIMEOUT_MS = 10_000;
 const DEBUG_CAP = 100;
+
+/**
+ * Per-account delivery generation and live window notifications. Signing out
+ * or switching accounts increments the account's generation, closes its visible
+ * notifications and makes every in-flight delivery capture fail closed. The
+ * browser is shared, so a notification from the previous account must never
+ * remain clickable after the next account signs in.
+ */
+const ownerGeneration = new Map<string, number>();
+const liveNotifications = new Map<string, Set<Notification>>();
+
+function currentGeneration(ownerId: string): number {
+  return ownerGeneration.get(ownerId) ?? 0;
+}
+
+function isCurrentGeneration(ownerId: string, generation: number): boolean {
+  return currentGeneration(ownerId) === generation;
+}
+
+function rememberNotification(ownerId: string, notification: Notification): void {
+  const set = liveNotifications.get(ownerId) ?? new Set<Notification>();
+  set.add(notification);
+  liveNotifications.set(ownerId, set);
+}
+
+function forgetNotification(ownerId: string, notification: Notification): void {
+  const set = liveNotifications.get(ownerId);
+  if (!set) return;
+  set.delete(notification);
+  if (set.size === 0) liveNotifications.delete(ownerId);
+}
+
+function notificationTag(ownerId: string, eventId: string): string {
+  return `moyu:${ownerId}:${eventId}`;
+}
+
+/**
+ * Closes every notification this account caused in this browser and stops any
+ * delivery that is already awaiting the notification API. Called on logout and
+ * on an account/session change before the next account can render.
+ */
+export function stopOwnerNotifications(ownerId: string): void {
+  const next = currentGeneration(ownerId) + 1;
+  ownerGeneration.set(ownerId, next);
+
+  const visible = liveNotifications.get(ownerId);
+  liveNotifications.delete(ownerId);
+  for (const notification of visible ?? []) {
+    try {
+      notification.close();
+    } catch {
+      // Closing an already-dismissed notification is not an error.
+    }
+  }
+
+  if (typeof navigator === 'undefined' || !('serviceWorker' in navigator)) return;
+  const closePersistent = async () => {
+    try {
+      const registrations = await navigator.serviceWorker.getRegistrations();
+      for (const registration of registrations) {
+        const shown = await registration.getNotifications();
+        for (const notification of shown) {
+          const data = notification.data as { ownerId?: unknown } | undefined;
+          if (data?.ownerId === ownerId || notification.tag.startsWith(`moyu:${ownerId}:`)) {
+            notification.close();
+          }
+        }
+      }
+    } catch {
+      // A browser without getNotifications still had the live set closed above.
+    }
+  };
+  void closePersistent();
+}
 
 interface NotificationDebug {
   attempts?: Array<{
@@ -276,9 +352,12 @@ export async function deliverWebNotification(input: {
   if (!(await claimEvent(input.ownerId, input.event.id))) return record('duplicate');
 
   const title = titleFor(input.event, category, input.repositories);
+  const generation = currentGeneration(input.ownerId);
+  if (!isCurrentGeneration(input.ownerId, generation)) return record('stale-owner');
   const body = summaryForEvent(input.event) || '任务状态已更新';
-  const tag = `moyu:${input.event.id}`;
+  const tag = notificationTag(input.ownerId, input.event.id);
   const data = {
+    ownerId: input.ownerId,
     conversationId: input.event.conversationId,
     repositoryId: input.event.repositoryId,
     eventId: input.event.id,
@@ -287,17 +366,25 @@ export async function deliverWebNotification(input: {
   // Desktop browsers construct a page-level notification and route the click
   // without leaving the document.
   try {
+    if (!isCurrentGeneration(input.ownerId, generation)) return record('stale-owner');
     const notification = new Notification(title, { body, tag, data });
+    rememberNotification(input.ownerId, notification);
     notification.onclick = () => {
+      if (!isCurrentGeneration(input.ownerId, generation)) {
+        notification.close();
+        return;
+      }
       window.focus();
       if (input.event.conversationId && input.event.repositoryId) {
         input.onOpen({
+          ownerId: input.ownerId,
           conversationId: input.event.conversationId,
           repositoryId: input.event.repositoryId,
         });
       }
       notification.close();
     };
+    notification.onclose = () => forgetNotification(input.ownerId, notification);
     pushBounded(debug().delivered, { id: input.event.id, title, body, tag, via: 'window' });
     return record('delivered', 'window');
   } catch {
@@ -308,6 +395,7 @@ export async function deliverWebNotification(input: {
   const registration = await ensureNotificationServiceWorker();
   if (registration) {
     try {
+      if (!isCurrentGeneration(input.ownerId, generation)) return record('stale-owner');
       await registration.showNotification(title, { body, tag, data });
       pushBounded(debug().delivered, {
         id: input.event.id,

@@ -92,6 +92,7 @@ export function toTaskSummary(
   lastOperation: TaskOperation | null = null,
 ): TaskSummary {
   const identity = decodeModelId(task.modelId);
+  const decision = toTaskDecision(task);
   return {
     id: task.id,
     conversationId: task.conversationId,
@@ -117,7 +118,8 @@ export function toTaskSummary(
     stopRequestedAt: task.stopRequestedAt?.toISOString() ?? null,
     stoppedAt: task.stoppedAt?.toISOString() ?? null,
     stopEvidence: task.stopEvidence,
-    decision: toTaskDecision(task),
+    decision,
+    conflict: decision?.reason?.some((reason) => /conflict/i.test(reason.code)) ?? false,
     lastOperation: lastOperation ? toTaskOperationSummary(lastOperation) : null,
     version: task.version,
     createdAt: task.createdAt.toISOString(),

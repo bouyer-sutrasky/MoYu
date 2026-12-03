@@ -20,7 +20,6 @@ import type { ApiConfig } from '../config';
 import {
   ensureConfiguredRepository,
   findAccessibleRepository,
-  findOwnedRepository,
   listAccessibleRepositories,
   setRepositoryCheckCommands,
 } from '../domain/repositories';
@@ -45,6 +44,8 @@ export interface RepositoryRouteDependencies {
   config: ApiConfig;
   database: Database;
   authenticate: Authenticate;
+  /** Deployment identity inventory and repository configuration require unlock. */
+  authenticateAdmin: Authenticate;
 }
 
 async function summarize(
@@ -76,7 +77,7 @@ export function registerRepositoryRoutes(
   app: FastifyInstance,
   dependencies: RepositoryRouteDependencies,
 ): void {
-  const { config, database, authenticate } = dependencies;
+  const { config, database, authenticate, authenticateAdmin } = dependencies;
 
   app.get('/api/v1/repositories', { preHandler: authenticate }, async (request, reply) => {
     const auth = request.auth;
@@ -99,17 +100,21 @@ export function registerRepositoryRoutes(
     );
   });
 
-  app.get('/api/v1/github/repositories', { preHandler: authenticate }, async (request, reply) => {
-    if (!request.auth) throw ApiProblem.unauthorized();
-    const query = parseInput(githubRepositoryListQuerySchema, request.query);
-    const result = await listGithubRepositories(config, {
-      ...(query.q ? { q: query.q } : {}),
-      limit: query.limit ?? 50,
-    });
-    return sendData(reply, request, githubRepositoryListDataSchema.parse(result));
-  });
+  app.get(
+    '/api/v1/github/repositories',
+    { preHandler: authenticateAdmin },
+    async (request, reply) => {
+      if (!request.auth) throw ApiProblem.unauthorized();
+      const query = parseInput(githubRepositoryListQuerySchema, request.query);
+      const result = await listGithubRepositories(config, {
+        ...(query.q ? { q: query.q } : {}),
+        limit: query.limit ?? 50,
+      });
+      return sendData(reply, request, githubRepositoryListDataSchema.parse(result));
+    },
+  );
 
-  app.post('/api/v1/repositories', { preHandler: authenticate }, async (request, reply) => {
+  app.post('/api/v1/repositories', { preHandler: authenticateAdmin }, async (request, reply) => {
     const auth = request.auth;
     if (!auth) throw ApiProblem.unauthorized();
     const input = parseInput(createRepositoryInputSchema, request.body);
@@ -261,27 +266,31 @@ export function registerRepositoryRoutes(
    * the column directly; the platform does not forward commands to it. `null`
    * restores the process-wide REVIEW_CHECK_COMMANDS default.
    */
-  app.patch('/api/v1/repositories/:id', { preHandler: authenticate }, async (request, reply) => {
-    const auth = request.auth;
-    if (!auth) throw ApiProblem.unauthorized();
-    const params = request.params as { id?: string };
-    const input = parseInput(updateRepositoryInputSchema, request.body);
-    const repository = await findOwnedRepository(database, auth.owner.id, params.id ?? '');
-    if (!repository) throw ApiProblem.notFound('Repository not found');
-    const updated = await setRepositoryCheckCommands({
-      database,
-      repository,
-      actorOwnerId: auth.owner.id,
-      commands: input.checkCommands,
-    });
-    return sendData(
-      reply,
-      request,
-      repositoryDataSchema.parse({
-        repository: await summarize(database, config, updated),
-      }),
-    );
-  });
+  app.patch(
+    '/api/v1/repositories/:id',
+    { preHandler: authenticateAdmin },
+    async (request, reply) => {
+      const auth = request.auth;
+      if (!auth) throw ApiProblem.unauthorized();
+      const params = request.params as { id?: string };
+      const input = parseInput(updateRepositoryInputSchema, request.body);
+      const repository = await findAccessibleRepository(database, auth.owner.id, params.id ?? '');
+      if (!repository) throw ApiProblem.notFound('Repository not found');
+      const updated = await setRepositoryCheckCommands({
+        database,
+        repository,
+        actorOwnerId: auth.owner.id,
+        commands: input.checkCommands,
+      });
+      return sendData(
+        reply,
+        request,
+        repositoryDataSchema.parse({
+          repository: await summarize(database, config, updated),
+        }),
+      );
+    },
+  );
 
   app.get(
     '/api/v1/repositories/:id/runtime',
@@ -309,7 +318,7 @@ export function registerRepositoryRoutes(
    */
   app.post(
     '/api/v1/repositories/:id/prepare',
-    { preHandler: authenticate },
+    { preHandler: authenticateAdmin },
     async (request, reply) => {
       const auth = request.auth;
       if (!auth) throw ApiProblem.unauthorized();
@@ -347,39 +356,43 @@ export function registerRepositoryRoutes(
    * repository's local resources. Repeating the request while a removal is in
    * progress or failed retries it.
    */
-  app.delete('/api/v1/repositories/:id', { preHandler: authenticate }, async (request, reply) => {
-    const auth = request.auth;
-    if (!auth) throw ApiProblem.unauthorized();
-    const params = request.params as { id?: string };
-    const id = uuidSchema.safeParse(params.id);
-    if (!id.success) throw ApiProblem.notFound('Repository not found');
-    const [repository] = await database
-      .select()
-      .from(repositories)
-      .where(eq(repositories.id, id.data))
-      .limit(1);
-    if (!repository || repository.ownerId !== auth.owner.id) {
-      throw ApiProblem.notFound('Repository not found');
-    }
-    const result = await removeRepository(database, config, repository.id, auth.owner.id, {
-      log: request.log,
-    });
-    const [refreshed] = await database
-      .select()
-      .from(repositories)
-      .where(eq(repositories.id, repository.id))
-      .limit(1);
-    const status =
-      result.outcome === 'failed' ? 503 : result.outcome === 'already-removed' ? 200 : 202;
-    return sendData(
-      reply,
-      request,
-      repositoryDataSchema.parse({
-        repository: await summarize(database, config, refreshed ?? result.repository),
-      }),
-      status,
-    );
-  });
+  app.delete(
+    '/api/v1/repositories/:id',
+    { preHandler: authenticateAdmin },
+    async (request, reply) => {
+      const auth = request.auth;
+      if (!auth) throw ApiProblem.unauthorized();
+      const params = request.params as { id?: string };
+      const id = uuidSchema.safeParse(params.id);
+      if (!id.success) throw ApiProblem.notFound('Repository not found');
+      const [repository] = await database
+        .select()
+        .from(repositories)
+        .where(eq(repositories.id, id.data))
+        .limit(1);
+      if (!repository || repository.ownerId !== auth.owner.id) {
+        throw ApiProblem.notFound('Repository not found');
+      }
+      const result = await removeRepository(database, config, repository.id, auth.owner.id, {
+        log: request.log,
+      });
+      const [refreshed] = await database
+        .select()
+        .from(repositories)
+        .where(eq(repositories.id, repository.id))
+        .limit(1);
+      const status =
+        result.outcome === 'failed' ? 503 : result.outcome === 'already-removed' ? 200 : 202;
+      return sendData(
+        reply,
+        request,
+        repositoryDataSchema.parse({
+          repository: await summarize(database, config, refreshed ?? result.repository),
+        }),
+        status,
+      );
+    },
+  );
 
   app.post(
     '/api/v1/repositories/:id/wake',

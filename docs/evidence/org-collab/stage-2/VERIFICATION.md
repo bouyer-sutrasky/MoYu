@@ -7,10 +7,10 @@ Playwright 1.56.1 Chromium + CDP 虚拟认证器。基线：
 
 | 命令 | 结果 |
 | --- | --- |
-| `pnpm check` | 通过：ESLint（仅 1 条既有 warning）、Prettier、全仓 typecheck、包内单元测试与脚本测试（Web 31、API 28、dispatcher 7、contracts 26、runtime-client 13、supervisor 153、脚本 66） |
+| `pnpm check` | 通过：ESLint（仅 1 条既有 warning）、Prettier、全仓 typecheck、包内单元测试与脚本测试（Web 35、API 28、dispatcher 7、contracts 26、runtime-client 13、supervisor 153、脚本 66） |
 | `pnpm build` | 通过：Web、API、dispatcher、supervisor 全部构建 |
-| `pnpm test:integration` | 通过：db 67、API 175、dispatcher 125（1 skip）、supervisor 4，全部在真实 PostgreSQL |
-| `node scripts/e2e-stage2.mjs` | 通过：见 `docs/evidence/org-collab/stage-2/`，14 张桌面/手机、浅色/深色 Before/After 截图与 `e2e-result.json` |
+| `pnpm test:integration` | 通过：db 68、API 177、dispatcher 125（1 skip）、supervisor 4，全部在真实 PostgreSQL |
+| `node scripts/e2e-stage2.mjs` | 通过：见 `docs/evidence/org-collab/stage-2/`，19 张桌面/手机、浅色/深色 Before/After 截图与 `e2e-result.json` |
 | `pnpm test:e2e`（阶段 1 回归，隔离数据库与本地回环） | 通过：首次绑定、五账号登录、Passkey 开启与登录、管理员解锁、会话撤销关闭 SSE、撤销后附件 401、登出与定向恢复等检查全部为 true |
 
 ## 新增/修改测试覆盖
@@ -30,6 +30,22 @@ Playwright 1.56.1 Chromium + CDP 虚拟认证器。基线：
    为 503，不再是 403）；普通成员读取 Superagent 设置 403。
 8. 组织成员 seed 恰好 5 条，组织行恰好 1 条。
 
+补充回归（复审修复）：
+
+- 共享仓库内另一账号引用同一公开 Issue 时不会并入对方的导入会话；沿用同一账号自己的
+  合并别名，消息与 clientMessageId 不跨 owner；导入唯一键已包含 owner。
+- SSE 在会话/任务清理后仍按持久化 `owner_id` 隔离：另一成员重放不到原私人事件，原 owner
+  仍可收到；仓库级广播只允许明确无 owner 的 `runtime.state_changed`。
+- 普通成员访问部署身份仓库目录、入库、实例准备、检查命令、移除均 403；未解锁管理员同样
+  403；解锁管理员可以正常使用并保留旧个人仓库归属。
+- 同一组织绑定第二个仓库返回 409，组织页仍指向首个目标，数据库中只有一条共享行。
+- 会话列表携带持久化 `checkState`（来自真实 `check_report` artifact）；待审但检查失败的
+  任务在「我的任务」显示为「检查失败」并优先于「待审查」，通用 blocked/failed 不被改写。
+- 团队动态行支持 `?view=organization&activity=<uuid>` 深链接；未知 ID 404；登录后恢复、
+  刷新保留。
+- 0026 在存在绑定/发布行时拒绝回退；按停写、备份、导出、授权清退后成功，逆序 0027 后
+  重新迁移恢复。
+
 `packages/db` 测试同步更新：迁移表清单包含三个新表；0025 回退测试先逆序回退 0026 再回退 0025，
 并验证重新迁移恢复。
 
@@ -40,11 +56,12 @@ Playwright 1.56.1 Chromium + CDP 虚拟认证器。基线：
 - 已解锁管理员绑定 `acme/widgets`；接口回读共享仓库行、`organizationId` 与 GitHub 组织数字 ID。
 - 管理员进入 Chat，聊天机器人返回就绪消息；另开未解锁管理员会话调用 Chat API 返回 403。
 - 普通成员登录进入「我的任务」，无 Chat 页签；Chat 与绑定接口 403。
-- 五个账号看到同一个共享仓库 ID；普通成员发起私人讨论成功；另一个普通成员读详情 404、
-  历史搜索为空。
+- 五个账号逐个登录，均看到同一个共享仓库 ID；四个普通成员无 Chat 页签，管理员保留。
+- 普通成员发起私人讨论成功；另一个普通成员读详情 404、历史搜索为空。
 - 发布投影写入后，普通成员与深色主题页面都能看到该 Issue/PR 行，页面文本不含私人讨论内容。
+- 团队动态行有站内深链接：未登录打开地址、登录后恢复并高亮目标行、刷新保留位置。
 - 同一浏览器从已解锁管理员点「换号」登录普通成员：Chat 页签与管理员聊天内容均不残留。
-- 手机 390×844：我的任务页、打开导航抽屉后的当前账号与「换号」。
+- 手机 390×844 浅色/深色：我的任务页、打开导航抽屉后的当前账号与「换号」；深色 Before/After 为同一管理员账号与场景。
 - Before 使用阶段 1 基线的真实构建和独立数据库；桌面浅色/深色与手机浅色均抓取同一账号、
   同一视口、同一主题的界面。
 
