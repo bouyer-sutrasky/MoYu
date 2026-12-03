@@ -61,7 +61,7 @@ export async function consumeChallenge(
         eq(authChallenges.kind, kind),
         eq(authChallenges.purpose, purpose),
         isNull(authChallenges.consumedAt),
-        sql`${authChallenges.expiresAt} > now()`,
+        sql`${authChallenges.expiresAt} > clock_timestamp()`,
       ),
     )
     .returning();

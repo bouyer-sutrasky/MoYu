@@ -1,5 +1,6 @@
 import { eq } from 'drizzle-orm';
 import type { FastifyInstance } from 'fastify';
+import { Client } from 'pg';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 
 import {
@@ -229,4 +230,95 @@ describe('operator recovery closes only the target SSE stream', () => {
       .where(eq(sessionRows.ownerId, member.id));
     expect(memberSessions.every((row) => row.revokedAt === null)).toBe(true);
   }, 30_000);
+
+  it('does not leak a post-recovery event into an in-flight replay batch', async () => {
+    const adminSession = await service.create({
+      ownerId: admin.id,
+      authMethod: 'passkey',
+      userAgent: 'in-flight replay admin',
+    });
+    const replayCookie = `${sessionCookieName(config)}=${adminSession.token}`;
+
+    const preRow = await testDatabase.db.transaction(async (transaction) =>
+      appendEvent(transaction, {
+        type: 'task.progress',
+        source: 'test',
+        payload: {
+          ticketId: 'ticket-replay',
+          text: 'before-recovery',
+          at: new Date().toISOString(),
+        },
+      }),
+    );
+    if (!preRow) {
+      throw new Error('pre-recovery event insert failed');
+    }
+
+    const control = new Client({ connectionString: testDatabase.url });
+    await control.connect();
+    const marker = `in-flight-recovery-${Date.now()}`;
+    try {
+      await control.query('begin');
+      await control.query('lock table events in access exclusive mode');
+
+      const adminResponse = await fetch(`${baseUrl}/api/v1/events`, {
+        headers: { cookie: replayCookie, accept: 'text/event-stream' },
+      });
+      expect(adminResponse.status).toBe(200);
+
+      // The replay transaction has read the live session and is now blocked on
+      // the event rows, so its repeatable-read snapshot predates recovery.
+      const deadline = Date.now() + 10_000;
+      for (;;) {
+        const blocked = await control.query<{ count: number }>(
+          `select count(*)::int as count
+             from pg_stat_activity
+            where datname = current_database()
+              and pid <> pg_backend_pid()
+              and state = 'active'
+              and wait_event_type = 'Lock'
+              and query ilike '%from "events"%'`,
+        );
+        if ((blocked.rows[0]?.count ?? 0) > 0) {
+          break;
+        }
+        if (Date.now() >= deadline) {
+          throw new Error('event replay did not block on the events table lock');
+        }
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+
+      await recoverAccountAccess(testDatabase.db, config.bootstrapTtlMs, {
+        loginName: 'sutrasky',
+      });
+
+      await control.query(
+        `insert into events (type, source, payload)
+         values ('task.progress', 'test', $1::jsonb)`,
+        [
+          JSON.stringify({
+            ticketId: 'ticket-replay',
+            text: marker,
+            at: new Date().toISOString(),
+          }),
+        ],
+      );
+      await control.query('commit');
+
+      const adminResult = await readUntilClose(adminResponse, 3000);
+      expect(adminResult.closed).toBe(true);
+      expect(adminResult.text).not.toContain(marker);
+
+      const memberResponse = await fetch(`${baseUrl}/api/v1/events`, {
+        headers: { cookie: memberCookie, accept: 'text/event-stream' },
+      });
+      expect(memberResponse.status).toBe(200);
+      const memberText = await readUntilContains(memberResponse, marker, 5000);
+      expect(memberText).toContain(marker);
+      await memberResponse.body?.cancel().catch(() => undefined);
+    } finally {
+      await control.query('rollback').catch(() => undefined);
+      await control.end();
+    }
+  }, 60_000);
 });

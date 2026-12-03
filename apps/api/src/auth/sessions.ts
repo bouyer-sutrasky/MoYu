@@ -83,7 +83,7 @@ export class SessionService {
           eq(sessions.tokenHash, hashSecret(token)),
           eq(owners.status, 'active'),
           isNull(sessions.revokedAt),
-          sql`${sessions.expiresAt} > now()`,
+          sql`${sessions.expiresAt} > clock_timestamp()`,
         ),
       )
       .limit(1);
@@ -130,7 +130,7 @@ export class SessionService {
           eq(sessions.id, sessionId),
           eq(owners.status, 'active'),
           isNull(sessions.revokedAt),
-          sql`${sessions.expiresAt} > now()`,
+          sql`${sessions.expiresAt} > clock_timestamp()`,
         ),
       )
       .limit(1);
@@ -241,8 +241,11 @@ export class SessionService {
     }
   }
 
-  async isActive(sessionId: string): Promise<boolean> {
-    const [row] = await this.database
+  async isActive(
+    sessionId: string,
+    executor: Pick<Database, 'select'> = this.database,
+  ): Promise<boolean> {
+    const [row] = await executor
       .select({ id: sessions.id })
       .from(sessions)
       .innerJoin(owners, eq(sessions.ownerId, owners.id))
@@ -251,7 +254,7 @@ export class SessionService {
           eq(sessions.id, sessionId),
           eq(owners.status, 'active'),
           isNull(sessions.revokedAt),
-          sql`${sessions.expiresAt} > now()`,
+          sql`${sessions.expiresAt} > clock_timestamp()`,
         ),
       )
       .limit(1);

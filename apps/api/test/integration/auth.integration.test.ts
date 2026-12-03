@@ -831,6 +831,91 @@ describe('stage 1 fixed accounts, login policy and administrator unlock', () => 
     expect(await resolveBootstrapToken(testDatabase.db, 'unused-token')).toBeNull();
   });
 
+  it('rejects an exchange whose code expires while it waits for the lock', async () => {
+    const code = await createBootstrapCode(testDatabase.db, 300, { loginName: 'okarinQAQ' });
+    const [codeRow] = await testDatabase.db
+      .select()
+      .from(bootstrapCodes)
+      .where(eq(bootstrapCodes.codeHash, hashSecret(normalizeBootstrapCode(code.code))));
+    if (!codeRow) {
+      throw new Error('binding code row missing');
+    }
+
+    const control = new Client({ connectionString: testDatabase.url });
+    await control.connect();
+    let status = 0;
+    try {
+      await control.query('begin');
+      await control.query('select pg_advisory_xact_lock($1::bigint)', [AUTH_STATE_LOCK_KEY]);
+      const pending = app.inject({
+        method: 'POST',
+        url: '/api/v1/auth/bootstrap/exchange',
+        payload: { code: code.code },
+      });
+      await waitForAdvisoryWaiter(control);
+      // The transaction started before the TTL; PostgreSQL now() would still be
+      // that start time. The wall-clock check must reject after the wait.
+      await new Promise((resolve) => setTimeout(resolve, 500));
+      await control.query('commit');
+      status = (await pending).statusCode;
+    } finally {
+      await control.query('rollback').catch(() => undefined);
+      await control.end();
+    }
+
+    expect(status).toBe(401);
+    const [after] = await testDatabase.db
+      .select()
+      .from(bootstrapCodes)
+      .where(eq(bootstrapCodes.id, codeRow.id));
+    expect(after?.tokenHash).toBeNull();
+    expect(after?.consumedAt).toBeNull();
+  });
+
+  it('checks expiry with wall time after the lock, not earlier transaction time', async () => {
+    const code = await createBootstrapCode(testDatabase.db, 5_000, { loginName: 'okarinQAQ' });
+    const [codeRow] = await testDatabase.db
+      .select()
+      .from(bootstrapCodes)
+      .where(eq(bootstrapCodes.codeHash, hashSecret(normalizeBootstrapCode(code.code))));
+    if (!codeRow) {
+      throw new Error('binding code row missing');
+    }
+
+    const early = new Client({ connectionString: testDatabase.url });
+    const invalidator = new Client({ connectionString: testDatabase.url });
+    await early.connect();
+    await invalidator.connect();
+    try {
+      // `early` starts its transaction first, so its now() is before the
+      // invalidation. `invalidator` acquires the lock later and expires the
+      // code. The predicate must use the post-lock wall clock.
+      await early.query('begin');
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      await invalidator.query('begin');
+      await invalidator.query('select pg_advisory_xact_lock($1::bigint)', [AUTH_STATE_LOCK_KEY]);
+      await invalidator.query(
+        'update bootstrap_codes set expires_at = clock_timestamp() where id = $1',
+        [codeRow.id],
+      );
+      await invalidator.query('commit');
+
+      await early.query('select pg_advisory_xact_lock($1::bigint)', [AUTH_STATE_LOCK_KEY]);
+      const result = await early.query<{ transaction_now: boolean; wall_now: boolean }>(
+        `select (expires_at > now()) as transaction_now,
+                (expires_at > clock_timestamp()) as wall_now
+           from bootstrap_codes where id = $1`,
+        [codeRow.id],
+      );
+      expect(result.rows[0]?.transaction_now).toBe(true);
+      expect(result.rows[0]?.wall_now).toBe(false);
+    } finally {
+      await early.query('rollback').catch(() => undefined);
+      await early.end();
+      await invalidator.end();
+    }
+  });
+
   it('rejects a binding registration whose token was reissued while verification ran', async () => {
     const target = await findAccountByLoginName(testDatabase.db, 'IceLindesy666');
     if (!target) {

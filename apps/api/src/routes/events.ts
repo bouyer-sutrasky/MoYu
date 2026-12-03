@@ -1,8 +1,8 @@
-import { sql } from 'drizzle-orm';
+import { and, sql } from 'drizzle-orm';
 import type { FastifyInstance } from 'fastify';
 
 import { type WorkspaceEvent } from '@moyu/contracts';
-import { events, type Database } from '@moyu/db';
+import { events, owners as ownerTable, sessions as sessionTable, type Database } from '@moyu/db';
 
 import type { Authenticate } from '../auth/guards';
 import type { SessionService } from '../auth/sessions';
@@ -94,25 +94,27 @@ export function registerEventRoutes(
       );
     };
 
-    const ensureActive = async (): Promise<boolean> => {
-      try {
-        if (await sessions.isActive(auth.session.id)) {
-          return true;
-        }
-      } catch {
-        // Fail closed: an unverifiable session must not receive more events.
+    const close = () => {
+      if (closed) {
+        return;
       }
-      close();
-      return false;
+      closed = true;
+      if (heartbeat) {
+        clearInterval(heartbeat);
+      }
+      if (pollTimer) {
+        clearInterval(pollTimer);
+      }
+      unsubscribeRevocation();
+      unsubscribeWorkspace();
+      streams.delete(close);
+      if (!reply.raw.writableEnded) {
+        reply.raw.end();
+      }
     };
 
     const flush = async (): Promise<void> => {
       if (closed) {
-        return;
-      }
-      // Every push path (initial replay, bus wake-up, poll) revalidates the
-      // session, not only the polling timer.
-      if (!(await ensureActive())) {
         return;
       }
       if (flushing) {
@@ -123,13 +125,35 @@ export function registerEventRoutes(
       try {
         for (;;) {
           flushAgain = false;
+          // The session gate and event rows are read by one SQL statement, so
+          // they share a snapshot: a recovery committed before the statement
+          // suppresses the batch, and a recovery after it cannot add newer
+          // events to this batch. Every push path goes through this check.
           const rows = await database
             .select()
             .from(events)
-            .where(sql`${events.seq} > ${lastWritten.toString()}`)
+            .where(
+              and(
+                sql`${events.seq} > ${lastWritten.toString()}`,
+                sql`exists (
+                  select 1
+                    from ${sessionTable} as session_gate
+                    join ${ownerTable} as owner_gate
+                      on owner_gate.id = session_gate.owner_id
+                   where session_gate.id = ${auth.session.id}
+                     and session_gate.revoked_at is null
+                     and session_gate.expires_at > clock_timestamp()
+                     and owner_gate.status = 'active'
+                )`,
+              ),
+            )
             .orderBy(events.seq)
             .limit(REPLAY_LIMIT);
           if (closed) {
+            return;
+          }
+          if (rows.length === 0 && !(await sessions.isActive(auth.session.id))) {
+            close();
             return;
           }
           for (const row of rows) {
@@ -153,26 +177,12 @@ export function registerEventRoutes(
       }
     };
 
-    const close = () => {
-      if (closed) {
-        return;
-      }
-      closed = true;
-      if (heartbeat) {
-        clearInterval(heartbeat);
-      }
-      if (pollTimer) {
-        clearInterval(pollTimer);
-      }
-      unsubscribeRevocation();
-      unsubscribeWorkspace();
-      streams.delete(close);
-      if (!reply.raw.writableEnded) {
-        reply.raw.end();
-      }
-    };
-
     await flush();
+    // A failed first authorization check closes the response before any timers
+    // or subscriptions are installed.
+    if (closed) {
+      return;
+    }
 
     // The bus only wakes the stream; the durable table is read in sequence
     // order. Writing the notified event directly could skip a row whose larger

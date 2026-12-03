@@ -43,7 +43,8 @@ Cookie：https origin 使用 `__Host-moyu_session` 与 `__Host-moyu_bootstrap`�
 - 绑定码与注册 token 都只存摘要，完成登记后 `bootstrap_codes.completed_at` 关闭该次绑定。用途为 `initial`（管理员首次）、`enrollment`（成员首次自愿启用）或 `recovery`（凭据全部撤销后的定向恢复），每行绑定一个 owner。签发新码只作废目标账号未完成的码/token，并与签发同事务。
 - `auth_challenges` 的 `owner_id`、`purpose`（`login`/`admin_unlock`/`registration`）与 `context` 在服务端绑定账号、用途和会话，不返回给浏览器；challenge 在验证前原子消费，用途不符、失败或重放都不会得到第二次成功。
 - WebAuthn 校验固定使用 `expectedChallenge`、`expectedOrigin`、`expectedRPID` 与 `requireUserVerification: true`。
-- 会话解析与 SSE 活性检查要求账号 `status=active`；SSE 的初始回放、事件通知和每秒轮询都走同一授权检查，跨进程的定向恢复会在约 1 秒内关闭目标连接，恢复后发布的事件不会推送给它，其他账号不受影响。
+- 会话解析与 SSE 活性检查要求账号 `status=active`；SSE 的初始回放、事件通知和每秒轮询都走同一授权检查，且会话门与每批事件在同一条 SQL 语句快照读取，跨进程的定向恢复会在约 1 秒内关闭目标连接，恢复后发布的事件不会推送给它，其他账号不受影响。首次授权失败关闭后不再安装定时器或订阅。
+- 绑定码、注册 token、会话和 challenge 的有效期使用获锁/读取时的 `clock_timestamp()` 复核，避免 PostgreSQL `now()` 的事务开始时间让等锁期间过期的授权继续通过。
 - 管理员管理接口（当前为 `/api/v1/repositories/:id/superagent/*`）要求 `role=admin` 且当前会话已有管理员 Passkey 解锁；普通成员即使知道地址也返回 403。管理员可用名字登录开发、合并和查看，但读设置前必须单独解锁。
 - 旧库只有一个无登录名的 owner 时，`auth:migrate` 原位映射为 `sutrasky`，保留 UUID、Passkey、个人仓库和历史；多个候选时停止且不写入，由部署者选择后再迁移。阶段 2 完成前保持多账号入口默认关闭，旧单 owner 特权路径不会被成员会话使用。
 

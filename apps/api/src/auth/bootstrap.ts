@@ -108,7 +108,7 @@ async function insertBootstrapCode(
   // outstanding registration tokens only; other accounts keep their codes.
   await executor
     .update(bootstrapCodes)
-    .set({ expiresAt: sql`now()` })
+    .set({ expiresAt: sql`clock_timestamp()` })
     .where(
       and(
         eq(bootstrapCodes.ownerId, account.id),
@@ -118,7 +118,7 @@ async function insertBootstrapCode(
     );
   await executor
     .update(bootstrapCodes)
-    .set({ tokenExpiresAt: sql`now()` })
+    .set({ tokenExpiresAt: sql`clock_timestamp()` })
     .where(and(eq(bootstrapCodes.ownerId, account.id), isNull(bootstrapCodes.completedAt)));
 
   const code = generateBootstrapCode();
@@ -270,7 +270,7 @@ export async function exchangeBootstrapCode(
         and(
           eq(bootstrapCodes.codeHash, hashSecret(normalized)),
           isNull(bootstrapCodes.consumedAt),
-          sql`${bootstrapCodes.expiresAt} > now()`,
+          sql`${bootstrapCodes.expiresAt} > clock_timestamp()`,
         ),
       )
       .returning();
@@ -312,7 +312,7 @@ export async function exchangeBootstrapCode(
           isNull(bootstrapCodes.completedAt),
           // A newer reissue/recovery in another process may already have set a
           // past token expiry; never overwrite that invalidation.
-          sql`(${bootstrapCodes.tokenExpiresAt} is null or ${bootstrapCodes.tokenExpiresAt} > now())`,
+          sql`(${bootstrapCodes.tokenExpiresAt} is null or ${bootstrapCodes.tokenExpiresAt} > clock_timestamp())`,
         ),
       )
       .returning();
@@ -340,7 +340,7 @@ export async function resolveBootstrapToken(
         eq(bootstrapCodes.tokenHash, hashSecret(token)),
         sql`${bootstrapCodes.consumedAt} is not null`,
         isNull(bootstrapCodes.completedAt),
-        sql`${bootstrapCodes.tokenExpiresAt} > now()`,
+        sql`${bootstrapCodes.tokenExpiresAt} > clock_timestamp()`,
       ),
     )
     .limit(1);
