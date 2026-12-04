@@ -9,7 +9,7 @@ Playwright 1.56.1 Chromium + CDP 虚拟认证器。基线：
 | --- | --- |
 | `pnpm check` | 通过：ESLint（仅 1 条既有 warning）、Prettier、全仓 typecheck、包内单元测试与脚本测试（Web 35、API 28、dispatcher 7、contracts 26、runtime-client 13、supervisor 153、脚本 66） |
 | `pnpm build` | 通过：Web、API、dispatcher、supervisor 全部构建 |
-| `pnpm test:integration` | 通过：db 68、API 180、dispatcher 128（1 skip）、supervisor 4，全部在真实 PostgreSQL |
+| `pnpm test:integration` | 通过：db 68、API 181、dispatcher 128（1 skip）、supervisor 4，全部在真实 PostgreSQL |
 | `node scripts/e2e-stage2.mjs` | 通过：见 `docs/evidence/org-collab/stage-2/`，19 张桌面/手机、浅色/深色 Before/After 截图与 `e2e-result.json` |
 | 固定上游 attach 回归 | 通过：`pnpm exec vitest run tests/core-engine.spec.ts -t "attach ownership guard"`，见 `attach-owner-runtime.txt` |
 | `pnpm test:e2e`（阶段 1 回归，隔离数据库与本地回环） | 通过：首次绑定、五账号登录、Passkey 开启与登录、管理员解锁、会话撤销关闭 SSE、撤销后附件 401、登出与定向恢复等检查全部为 true |
@@ -62,6 +62,18 @@ Playwright 1.56.1 Chromium + CDP 虚拟认证器。基线：
   再授权清退 0026 数据，然后 0027 → 0026；阶段 1 停点保留 0025。回退命令块用
   `set -euo pipefail` + `&&`，0027 失败不会继续 0026。
 
+第六轮复审回归（待解析回执与个人仓库续写）：
+
+- runtime 回执若只命中 `task_links.routing_target_ticket_id`，先用该 ticket 查找目标 task 并
+  核对源/目标会话 owner；目标尚未投影或 owner 不一致时 409，且不写消息、不发事件；同一
+  owner 的目标投影出现后回执成功。回归覆盖“回执先于目标解析”、跨账号拒绝和同账号成功。
+- Bridge 定向收件区分实例：共享实例（`sharedRepository=true`）拒绝非 workspace/不同 actor；
+  旧单 owner 实例（false/省略）保留 GitHub 工单续写。Bridge 契约回归同时覆盖两种实例。
+- 固定上游日志补齐应用前 0001..0032 的 143 项契约测试与应用后 0001..0033 的 148 项测试，
+  并记录全量 patch 应用和 typecheck。
+- 头像换号先断言旧的非空头像是已加载图片（`complete && naturalWidth > 0`），再在换号后断言
+  同选择器消失。
+
 第四轮复审回归（runtime 挂载与转交结果）：
 
 - 固定上游补丁 `0033-attach-owner-guard.patch` 覆盖共享实例的真实写入入口：`Engine.attach`
@@ -70,8 +82,8 @@ Playwright 1.56.1 Chromium + CDP 虚拟认证器。基线：
   `receive` 前校验目标 origin actor，非 workspace origin 暂关闭。跨账号或无法确认时拒绝且不落
   输入/订阅/停止，同账号保持可用。真实 Runtime 装配回归 `tests/runtime-accounts.spec.ts`
   覆盖同仓两账号的收件 fanout 与 stop，`tests/bridge-control.spec.ts` 覆盖定向收件拒绝；
-  `core-engine` 覆盖 attach。证据 `attach-owner-runtime.txt`（0001..0033 全量应用、typecheck、
-  147 个上游测试）。
+  `core-engine` 覆盖 attach。证据 `attach-owner-runtime.txt` 先记录 0001..0032 的基线
+  143 项契约测试，再记录 0001..0033 全量应用、typecheck 与 148 项上游测试。
 - 转交决定把未解析目标放在不暴露的 `task_links.routing_target_ticket_id`（0028）。直接拒绝、
   迟到目标、已有旧投影三种情况都会清除 `targetTicketId`/`targetTaskId`/`targetTitle`/
   `reason.values.ticket` 并把结果改为 `not_accepted`；后续 runtime 回执 409、routed 通知因

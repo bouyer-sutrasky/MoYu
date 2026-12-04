@@ -1,16 +1,26 @@
 diff --git a/src/app/bridge.ts b/src/app/bridge.ts
-index 2029768..f77b41d 100644
+index 2029768..171c47f 100644
 --- a/src/app/bridge.ts
 +++ b/src/app/bridge.ts
-@@ -984,6 +984,13 @@ export class Bridge {
+@@ -260,6 +260,8 @@ const TriggerRequestSchema = z.object({
+   // Attach the message to an existing Ticket (a GitHub-imported conversation continuing on the Web): use its origin threads,
+   // workspace Channel, and frozen model/base/mode instead of creating a new Ticket.
+   targetTicketId: z.string().trim().min(1).max(200).optional(),
++  // Set by a shared-account instance; legacy single-owner instances omit it.
++  sharedRepository: z.boolean().optional(),
+   executionSpec: ExecutionSpecSchema,
+   admission: AdmissionSchema.optional(),
+   // The message's sent attachments, verified by the Runtime before any Ticket exists; the bytes stay on the platform.
+@@ -984,6 +986,14 @@ export class Bridge {
      if (ticket.ended) return json(res, 409, { error: 'ticket_ended', code: 'ticketEnded' })
      const origin = this.host.store.triggers.get(ticket.origin.triggerId)
      if (!origin || !origin.threads.length) return json(res, 409, { error: 'ticket_origin_missing' })
 +    // Reusing the target's origin thread fans the Trigger straight into intake,
-+    // bypassing attach authorization. Only a workspace-origin ticket carries a
-+    // trustworthy account actor; other origins stay closed until stage 3 maps
-+    // published objects to accounts.
-+    if (origin.actor.source !== 'workspace' || origin.actor.id !== request.actor.id) {
++    // bypassing attach authorization. A shared instance only trusts a
++    // workspace-origin ticket whose actor is the sender; a legacy single-owner
++    // instance keeps its existing GitHub-origin continuation.
++    if (request.sharedRepository === true
++      && (origin.actor.source !== 'workspace' || origin.actor.id !== request.actor.id)) {
 +      return json(res, 403, { error: 'owner_mismatch', code: 'attachOwnerMismatch' })
 +    }
      const spec = request.executionSpec
@@ -133,11 +143,15 @@ index 3f4552d..7bdbed9 100644
    requireAdmission?: boolean
    now?: () => string
 diff --git a/tests/bridge-control.spec.ts b/tests/bridge-control.spec.ts
-index 36e33b7..cd5b826 100644
+index 36e33b7..e5cb52c 100644
 --- a/tests/bridge-control.spec.ts
 +++ b/tests/bridge-control.spec.ts
-@@ -465,33 +465,55 @@ describe('POST /bridge/v1/triggers with targetTicketId', () => {
-     targetTicketId: 'g1',
+@@ -462,36 +462,70 @@ describe('POST /bridge/v1/triggers with targetTicketId', () => {
+   const body = (overrides: Record<string, unknown> = {}) => ({
+     triggerId: 'workspace:followup', conversationId: 'c9', messageId: 'm9', replyToMessageId: null,
+     actor: { id: 'owner', name: 'MoYu Owner' }, text: 'Also update the docs', at: '2026-11-03T13:00:00.000Z',
+-    targetTicketId: 'g1',
++    targetTicketId: 'g1', sharedRepository: true,
      executionSpec: { repository: 'acme/widgets', baseBranch: 'main', baseCommit: 'abc1234', model: MODEL, mode: 'execute' }, ...overrides,
    })
 -  /** A GitHub-imported ticket with its origin Trigger and frozen execution fields. */
@@ -170,6 +184,18 @@ index 36e33b7..cd5b826 100644
          spec: { repository: 'acme/widgets', baseBranch: 'main', baseCommit: 'abc1234', model: MODEL, modelSource: 'spec', mode: 'execute' } } })
    })
  
++  it('keeps GitHub-origin continuation on a legacy single-owner instance', async () => {
++    const h = harness()
++    const origin = githubTrigger()
++    h.repo.triggers.save(origin)
++    h.repo.tickets.save(frozen(ticket('g1', { origin: { triggerId: origin.id, triggerIds: [origin.id] },
++      channels: [origin.channel as ChannelRef], mode: 'execute', base: { repository: 'acme/widgets', branch: 'main', commit: 'abc1234' } })))
++    const { call } = await serve(h)
++    expect(await call('POST', '/bridge/v1/triggers', body({ sharedRepository: false })))
++      .toMatchObject({ status: 200 })
++    expect(h.received[0]?.threads).toEqual([{ source: 'github', id: '7' }])
++  })
++
 +  it('refuses an unconfirmable GitHub-origin target before receiving the trigger', async () => {
 +    const h = harness()
 +    const origin = githubTrigger()
@@ -201,7 +227,7 @@ index 36e33b7..cd5b826 100644
      const { call } = await serve(h)
      expect(await call('POST', '/bridge/v1/triggers', body())).toMatchObject({ status: 409, body: { error: expect.stringMatching(/discuss mode/) } })
      // The same request with the ticket's mode is accepted and the frozen mode wins.
-@@ -502,9 +524,9 @@ describe('POST /bridge/v1/triggers with targetTicketId', () => {
+@@ -502,9 +536,9 @@ describe('POST /bridge/v1/triggers with targetTicketId', () => {
  
    it('refuses a conflicting model, branch, or commit, and a ticket that ended', async () => {
      const h = harness()

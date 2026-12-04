@@ -140,8 +140,10 @@ external_key)`；`0028` 增加不暴露给客户端的 `task_links.routing_targe
   在固定 pristine 上游依次应用 `0001..0033`，运行
   `tests/core-engine.spec.ts`、`tests/bridge-control.spec.ts`、`tests/runtime-accounts.spec.ts`，
   并确认 `authorizeTicket`/`authorizeAttach` 已传入 `Runtime` 的 `Engine` 装配。
-- 当前 `targetTicketId` 只接受 workspace origin（actor 即 MoYu owner）；GitHub-origin 的
-  Web 续接在阶段 3 建立远端对象→账号映射前保持关闭，不能以成员可访问仓库作为归属证明。
+- 共享实例的 `targetTicketId` 只接受 workspace origin（actor 即 MoYu owner）；
+  GitHub-origin 的 Web 续接在阶段 3 建立远端对象→账号映射前保持关闭，不能以成员可访问仓库
+  作为归属证明。dispatcher 对共享仓库发送 `sharedRepository=true`；个人仓库省略该字段，
+  保留旧单 owner 的 GitHub 工单续写。共享实例构建必须包含这一判定。
 - 完成上述构建与回归、真实 PostgreSQL 迁移/恢复演练和五账号浏览器验收后，才允许打开生产
   `AUTH_ACCOUNTS_ENABLED`。
 
@@ -166,12 +168,12 @@ external_key)`；`0028` 增加不暴露给客户端的 `task_links.routing_targe
 | --- | --- |
 | `pnpm check` | 通过（lint、Prettier、全仓 typecheck、单元与脚本测试） |
 | `pnpm build` | 通过（Web、API、dispatcher、supervisor） |
-| `pnpm test:integration` | 通过：db 68、API 180、dispatcher 128（1 skip）、supervisor 4 |
+| `pnpm test:integration` | 通过：db 68、API 181、dispatcher 128（1 skip）、supervisor 4 |
 | `node scripts/e2e-stage2.mjs` | 通过：19 张 Before/After 桌面/手机、浅色/深色截图；五账号、深链接与同浏览器换号检查全部通过 |
 | `pnpm test:e2e`（阶段 1 回归） | 通过：首次绑定、五账号登录、Passkey、管理员解锁、会话撤销关闭 SSE、附件失效与定向恢复 |
 
 细节见 `docs/evidence/org-collab/stage-2/README.md` 与 `VERIFICATION.md`，运行制品位于
-`docs/evidence/org-collab/stage-2/run-20261203T163139/`。Before 使用阶段 1 基线真实构建，
+`docs/evidence/org-collab/stage-2/run-20261204T063348/`。Before 使用阶段 1 基线真实构建，
 After 使用本阶段构建；两者都连接隔离数据库。
 
 ## 未验证项

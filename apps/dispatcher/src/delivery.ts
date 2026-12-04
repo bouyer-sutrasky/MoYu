@@ -45,6 +45,7 @@ interface DeliveryDetailRow {
   ownerName: string;
   ownerId: string;
   fullName: string;
+  organizationId: string | null;
   conversationSource: 'web' | 'github';
   taskId: string | null;
   taskState: string | null;
@@ -133,7 +134,8 @@ async function loadDetail(pool: pg.Pool, messageId: string): Promise<DeliveryDet
     `select m.id as "messageId", m.body, m.created_at as "createdAt", m.reply_to_message_id as "replyToMessageId",
             c.id as "conversationId", c.repository_id as "repositoryId", c.base_branch as "baseBranch",
             c.base_commit as "baseCommit", c.model_id as "modelId", c.model_reasoning_effort as "modelReasoningEffort",
-            c.execution_mode as "executionMode", o.display_name as "ownerName", o.id as "ownerId", r.full_name as "fullName",
+            c.execution_mode as "executionMode", o.display_name as "ownerName", o.id as "ownerId",
+            r.full_name as "fullName", r.organization_id as "organizationId",
             c.source as "conversationSource",
             t.id as "taskId", t.state as "taskState", t.upstream_ticket_id as "taskUpstreamTicketId",
             t.plan_revision as "taskPlanRevision", t.stopped_at as "taskStoppedAt",
@@ -428,7 +430,12 @@ export async function deliverOnce(
       // An imported GitHub conversation continues its existing ticket; every
       // other conversation opens its own workspace ticket.
       ...(detail.conversationSource === 'github' && detail.taskUpstreamTicketId
-        ? { targetTicketId: detail.taskUpstreamTicketId }
+        ? {
+            targetTicketId: detail.taskUpstreamTicketId,
+            // The shared runtime must reject unconfirmable GitHub-origin
+            // continuation; the legacy single-owner instance keeps it.
+            sharedRepository: detail.organizationId !== null,
+          }
         : {}),
       ...(admissionSupported
         ? { admission: { leaseId: account.lease.id, fencingToken: account.lease.fencingToken } }

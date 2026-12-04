@@ -112,6 +112,29 @@ export function registerRuntimeRoutes(
       if (routingRefused && input.ticketId) {
         throw ApiProblem.conflict('This Ticket belongs to another account; routing was refused');
       }
+      // An unresolved internal reference is only a lookup key. Before writing a
+      // callback into this conversation, both sides must resolve to the same
+      // confirmed owner; unknown or mismatched targets write nothing.
+      let targetOwnerConfirmed = false;
+      if (targetTicketId) {
+        const [target] = await database
+          .select({ ownerId: conversations.ownerId })
+          .from(taskLinks)
+          .innerJoin(conversations, eq(conversations.id, taskLinks.conversationId))
+          .where(
+            and(
+              eq(taskLinks.repositoryId, conversation.repositoryId),
+              eq(taskLinks.upstreamTicketId, targetTicketId),
+            ),
+          )
+          .limit(1);
+        targetOwnerConfirmed = target?.ownerId === conversation.ownerId;
+      }
+      if (sourceDecision?.outcome === 'routed' && targetTicketId && !targetOwnerConfirmed) {
+        throw ApiProblem.conflict(
+          'The routed target belongs to another account; refusing the reply',
+        );
+      }
       const routedSource =
         sourceDecision?.outcome === 'routed' &&
         input.ticketId !== null &&

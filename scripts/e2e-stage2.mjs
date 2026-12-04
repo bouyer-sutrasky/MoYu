@@ -156,7 +156,7 @@ async function startFakeChat(socketPath) {
   );
   const server = createServer((request, response) => {
     const url = new URL(request.url, 'http://chat.test');
-    if (url.pathname.includes('/images/')) {
+    if (url.pathname.includes('/images/') || url.pathname.includes('/media/')) {
       response.setHeader('content-type', 'image/png');
       response.end(png);
       return;
@@ -453,6 +453,23 @@ async function main() {
       'admin Chat write was not read back',
     );
     await screenshot(adminPage, 'after-admin-chat-desktop-light.png');
+
+    // The non-empty avatar must render before the switch, so its later absence
+    // proves the account change cleared it rather than the fixture being empty.
+    await adminPage.getByRole('button', { name: '设置', exact: true }).click();
+    await adminPage.getByRole('heading', { name: '设置', exact: true }).waitFor();
+    await adminPage.getByRole('button', { name: '聊天头像', exact: true }).click();
+    await adminPage.locator('img[alt="我的头像"]').first().waitFor({ state: 'attached' });
+    await adminPage.waitForFunction(() => {
+      const image = document.querySelector('img[alt="我的头像"]');
+      return Boolean(image && image.complete && image.naturalWidth > 0);
+    });
+    assert(
+      (await adminPage.locator('img[alt="我的头像"]').count()) > 0,
+      'non-empty avatar did not render before the account switch',
+    );
+    await adminPage.getByRole('tab', { name: 'Work' }).click();
+    await adminPage.getByRole('heading', { name: 'widgets' }).waitFor();
 
     // Cancelling the unlock closes the write surface again.
     const relock = await json(adminPage, '/api/v1/auth/admin/lock', { method: 'POST' });
