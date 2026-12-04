@@ -93,7 +93,7 @@ index 2029768..0671876 100644
      let result: ReceiveResult
      try { result = this.host.receive(trigger) }
 diff --git a/src/app/runtime.ts b/src/app/runtime.ts
-index f61bd71..3d85177 100644
+index f61bd71..efeee8a 100644
 --- a/src/app/runtime.ts
 +++ b/src/app/runtime.ts
 @@ -13,7 +13,7 @@ import type {} from '@deepseek-ai/dsh-subprocess'
@@ -152,20 +152,21 @@ index f61bd71..3d85177 100644
          configured: () => setup.configured(),
          get deployment() { return setup.deployment },
          receive: trigger => passes.receive(trigger),
-+        setSharedRepositoryMode: shared => { if (shared) runtime.sharedRepositoryMode = true },
++        setSharedRepositoryMode: shared => runtime.setSharedRepositoryMode(shared),
 +        sharedRepositoryMode: () => runtime.sharedRepositoryMode,
          models: () => ctx.sessionController.modelCatalog(),
          verifyModel: async model => { await resolveRoleModel(ctx, model) },
          executorModel: () => store.settings().executor.model,
-@@ -215,6 +239,12 @@ export class Runtime extends Service implements SourceHost {
+@@ -215,6 +239,13 @@ export class Runtime extends Service implements SourceHost {
    }
    checkSetup(): void { this.setup.check() }
    receive(trigger: Trigger): ReceiveResult { return this.passes.receive(trigger) }
 +  /** Latches shared-account rules and persists them so a restart starts shared. */
 +  setSharedRepositoryMode(shared: boolean): void {
-+    if (!shared || this.sharedRepositoryMode) return
-+    this.sharedRepositoryMode = true
++    if (!shared) return
++    // Persist first: a failed write must not let a binding report success.
 +    this.store.set(KV.runtime.sharedRepository, true)
++    this.sharedRepositoryMode = true
 +  }
    idle(): Promise<void> { return this.passes.idle() }
    pump(): Promise<void> { return this.passes.pump() }
@@ -423,12 +424,39 @@ index 3d70615..db2c966 100644
 +    expect(h.repo.tickets.get(ticketId)!.inputs).toContainEqual(expect.objectContaining({ kind: 'trigger', triggerId: '3' }))
 +  })
 +})
+diff --git a/tests/fixtures/host.ts b/tests/fixtures/host.ts
+index eb3fa7c..a360322 100644
+--- a/tests/fixtures/host.ts
++++ b/tests/fixtures/host.ts
+@@ -132,8 +132,8 @@ export function subagentRuntime(agents: Map<string, FakeAgent>) {
+ }
+ 
+ /** @param seed - writes to the database before the Runtime opens it, such as records an earlier version stored. */
+-export async function startRuntime(seed?: (store: Store) => void) {
+-  const directory = mkdtempSync(join(tmpdir(), 'orchestrator-host-'))
++export async function startRuntime(seed?: (store: Store) => void, options: { stateDir?: string } = {}) {
++  const directory = options.stateDir ?? mkdtempSync(join(tmpdir(), 'orchestrator-host-'))
+   const AGENT = join(directory, 'agent-gh'), BOT = join(directory, 'lark-bot')
+   const repository = { default_branch: 'master', permissions: { push: true } }
+   vi.spyOn(Commands.prototype, 'gh').mockImplementation(async args => args[1] === 'user' ? { login: 'agent-bot' } : repository)
+@@ -297,7 +297,10 @@ export async function startRuntime(seed?: (store: Store) => void) {
+     await http(req, { writeHead: (code: number) => { status = code }, end: (data: string) => { text = data } })
+     return { status, body: JSON.parse(text) as Record<string, unknown> }
+   }
+-  async function stop() { await runtime.stop(); vi.restoreAllMocks(); rmSync(directory, { recursive: true, force: true }) }
++  async function stop(options: { keepDirectory?: boolean } = {}) {
++    await runtime.stop(); vi.restoreAllMocks()
++    if (!options.keepDirectory) rmSync(directory, { recursive: true, force: true })
++  }
+   /** The Session's model takes its next step, which takes the messages steered in since its last. */
+   const step = (sessionId: string) => { steps.get(sessionId)!() }
+   /** A step of the worker claims what waits for it, and is cut off before the Session took it. */
 diff --git a/tests/runtime-accounts.spec.ts b/tests/runtime-accounts.spec.ts
 new file mode 100644
-index 0000000..f256b8f
+index 0000000..cbeedfa
 --- /dev/null
 +++ b/tests/runtime-accounts.spec.ts
-@@ -0,0 +1,156 @@
+@@ -0,0 +1,195 @@
 +import { afterEach, describe, expect, it } from 'vitest'
 +import { threadKey, type Ticket, type Trigger } from '../src/core/index.ts'
 +import { KV } from '../src/kv.ts'
@@ -564,7 +592,8 @@ index 0000000..f256b8f
 +  it('starts shared from the persisted flag before any delivery and still allows the same account', async () => {
 +    const workspaceOrigin: Trigger = { id: 'workspace:owner', source: 'workspace',
 +      threads: [{ source: 'workspace', id: 'owner-thread' }], actor: { source: 'workspace', id: 'owner' },
-+      human: true, at, text: 'Owner work', channel: { source: 'workspace', thread: 'workspace:owner', address: { conversationId: 'owner' } } }
++      human: true, at, text: 'Owner work', channel: { source: 'workspace', thread: 'workspace:owner', address: { conversationId: 'owner' } },
++      meta: {} }
 +    host = await startRuntime(store => {
 +      store.set(KV.runtime.sharedRepository, true)
 +      store.triggers.save(workspaceOrigin)
@@ -582,6 +611,44 @@ index 0000000..f256b8f
 +
 +    // The same account still works after the persisted shared mode is restored.
 +    host.runtime.engine.receive({ ...workspaceOrigin, id: 'workspace:owner-follow', meta: { sharedRepository: false } })
++    expect(host.runtime.store.tickets.get('owner-ticket')!.inputs.length).toBe(before + 1)
++  }, 30_000)
++})
++
++
++describe('Bridge mode confirmation survives restart', () => {
++  it('persists /mode through production assembly and restores it before any business delivery', async () => {
++    process.env.MOYU_BRIDGE_TOKEN = 'runtime-accounts-bridge-token-0123456789'
++    process.env.MOYU_BRIDGE_HOST = '127.0.0.1'
++    process.env.MOYU_BRIDGE_PORT = '0'
++    const workspaceOrigin: Trigger = { id: 'workspace:owner', source: 'workspace',
++      threads: [{ source: 'workspace', id: 'owner-thread' }], actor: { source: 'workspace', id: 'owner' },
++      human: true, at, text: 'Owner work', channel: { source: 'workspace', thread: 'workspace:owner', address: { conversationId: 'owner' } },
++      meta: {} }
++    host = await startRuntime(store => {
++      store.triggers.save(workspaceOrigin)
++      store.tickets.save(ticket('owner-ticket', workspaceOrigin))
++      store.threads.save({ key: 'workspace:owner-thread', ref: { source: 'workspace', id: 'owner-thread' }, createdAt: at,
++        subscriptions: ['owner-ticket'], correlated: [], pending: [], meta: {} })
++    })
++    const port = (host.runtime as unknown as { bridge: { boundPort?: number } }).bridge.boundPort!
++    const confirmed = await fetch(`http://127.0.0.1:${port}/bridge/v1/mode`, {
++      method: 'POST', headers: { authorization: 'Bearer runtime-accounts-bridge-token-0123456789', 'content-type': 'application/json' },
++      body: JSON.stringify({ sharedRepository: true }),
++    })
++    expect(confirmed.status).toBe(200)
++    await expect(confirmed.json()).resolves.toEqual({ sharedRepository: true })
++    expect(host.runtime.store.get(KV.runtime.sharedRepository)).toBe(true)
++
++    const directory = host.directory
++    await host.stop({ keepDirectory: true })
++    host = await startRuntime(undefined, { stateDir: directory })
++    expect(host.runtime.store.get(KV.runtime.sharedRepository)).toBe(true)
++    const before = host.runtime.store.tickets.get('owner-ticket')!.inputs.length
++    host.runtime.engine.receive({ ...workspaceOrigin, id: 'workspace:mallory', actor: { source: 'workspace', id: 'mallory' },
++      meta: { sharedRepository: false } } as never)
++    expect(host.runtime.store.tickets.get('owner-ticket')!.inputs.length).toBe(before)
++    host.runtime.engine.receive({ ...workspaceOrigin, id: 'workspace:owner-follow', meta: { sharedRepository: false } } as never)
 +    expect(host.runtime.store.tickets.get('owner-ticket')!.inputs.length).toBe(before + 1)
 +  }, 30_000)
 +})

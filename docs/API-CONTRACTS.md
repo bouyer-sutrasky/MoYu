@@ -183,7 +183,7 @@ executionSpec只接受平台已授权和冻结的modelId/baseCommit/mode。人�
 
 M3 实现细节见 [`M3-BRIDGE-PROTOCOL.md`](M3-BRIDGE-PROTOCOL.md)：trigger id 为 `workspace:<平台消息 id>`；平台 dispatcher 用 `FOR UPDATE SKIP LOCKED` 领取并重试；Bridge 事件日志 append-only、fsync、单调 seq；平台 cursor 与事件投影同事务提交。
 
-Bridge 触发器新增可选 `sharedRepository`：共享组织仓库为 true，旧单 owner 个人仓库**省略该字段**（旧 strict Bridge 兼容）；Runtime 的共享模式一经设置永久 latched 并持久化，之后旧个人 Trigger 也不能跳过 actor 边界。组织原位绑定在开放成员访问前调用 `POST /bridge/v1/mode`（`{sharedRepository:true}`）确认并 latch；连接或确认失败时绑定 409。协议 schema 与 RuntimeClient 接受该字段。M4 机器协议增量见 [`M4-EXECUTION-CONTROL.md`](M4-EXECUTION-CONTROL.md)：`tickets/:id/{pause,resume,start,retry}`、`GET /operations/:id`、`ticket.paused` / `ticket.imported` 事件、`targetTicketId` 续接和讨论只读执行约束。
+Bridge 触发器新增可选 `sharedRepository`：共享组织仓库为 true，旧单 owner 个人仓库**省略该字段**（旧 strict Bridge 兼容）；Runtime 的共享模式一经设置永久 latched 并持久化，之后旧个人 Trigger 也不能跳过 actor 边界。组织绑定在开放成员访问前使用仓库级凭据调用 `POST /bridge/v1/mode`（`{sharedRepository:true}`），Runtime 持久化后才确认；凭据解析、连接或确认失败时绑定 409，尚无 Runtime 行的首次绑定保持 provisioning 且不绑定组织。协议 schema 与 RuntimeClient 接受该字段。M4 机器协议增量见 [`M4-EXECUTION-CONTROL.md`](M4-EXECUTION-CONTROL.md)：`tickets/:id/{pause,resume,start,retry}`、`GET /operations/:id`、`ticket.paused` / `ticket.imported` 事件、`targetTicketId` 续接和讨论只读执行约束。
 
 ## 上游真实接入点与差异
 

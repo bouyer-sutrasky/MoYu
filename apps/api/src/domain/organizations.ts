@@ -16,6 +16,7 @@ import {
   repositories,
   type Database,
   type Organization,
+  type Repository,
   type OrganizationMember,
 } from '@moyu/db';
 
@@ -24,6 +25,7 @@ import type { ApiConfig } from '../config';
 import { readOrganizationRepositoryBinding } from '../github/repositories';
 import { decodeCursorValue, encodeCursorValue } from '../lib/cursor';
 import { ApiProblem } from '../lib/errors';
+import { resolveBridgeCredentials } from '../runtime/bridge';
 import { ensureConfiguredRepository } from './repositories';
 
 const ACTIVITY_PAGE_DEFAULT = 30;
@@ -96,22 +98,21 @@ export async function toOrganizationSummary(
 }
 
 /** Confirms the live Runtime latched shared-account mode before the database opens member access. */
-async function confirmRuntimeSharedMode(
-  config: ApiConfig,
-  repository: { fullName: string; bridgeUrl: string | null },
-): Promise<void> {
-  if (!repository.bridgeUrl) {
-    throw ApiProblem.conflict('该仓库尚未绑定 Runtime；先启动并确认共享模式，再绑定为组织仓库');
-  }
-  if (!config.bridgeToken) {
-    throw ApiProblem.conflict('服务器未配置 Runtime Bridge 凭据，无法确认共享模式');
+async function confirmRuntimeSharedMode(config: ApiConfig, repository: Repository): Promise<void> {
+  let credentials: { bridgeUrl: string; bridgeToken: string };
+  try {
+    credentials = resolveBridgeCredentials(config, repository);
+  } catch (error) {
+    throw ApiProblem.conflict(
+      `无法解析该仓库的 Runtime 凭据，共享模式未确认：${error instanceof Error ? error.message : String(error)}`,
+    );
   }
   let response: Response;
   try {
-    response = await fetch(`${repository.bridgeUrl.replace(/\/$/, '')}/bridge/v1/mode`, {
+    response = await fetch(`${credentials.bridgeUrl.replace(/\/$/, '')}/bridge/v1/mode`, {
       method: 'POST',
       headers: {
-        authorization: `Bearer ${config.bridgeToken}`,
+        authorization: `Bearer ${credentials.bridgeToken}`,
         'content-type': 'application/json',
       },
       body: JSON.stringify({ sharedRepository: true }),
@@ -223,9 +224,12 @@ export async function bindOrganizationRepository(
         })
         .where(eq(repositories.id, existing.id));
     } else {
+      // No Runtime row exists yet, so shared mode cannot be confirmed. Create a
+      // provisioning row without the organisation binding; a later bind after
+      // the instance confirms shared mode opens member access.
       await transaction.insert(repositories).values({
         ownerId: auth.owner.id,
-        organizationId,
+        organizationId: null,
         fullName: binding.fullName,
         githubRepositoryId: binding.githubRepositoryId,
         defaultBranch: binding.defaultBranch,

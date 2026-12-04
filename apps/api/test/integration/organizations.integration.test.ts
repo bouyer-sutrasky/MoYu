@@ -189,6 +189,7 @@ beforeAll(async () => {
 }, 60_000);
 
 afterAll(async () => {
+  delete process.env.TEST_BRIDGE_TOKEN;
   await harness?.app.close();
   await new Promise<void>((resolve) => modeBridge?.close(() => resolve()));
   await testDatabase?.drop();
@@ -253,6 +254,8 @@ describe('organisation workspace, binding and private-data isolation', () => {
   });
 
   it('requires an unlocked administrator and a GitHub organisation to bind', async () => {
+    // The repository carries its own credential; the global BRIDGE_TOKEN differs.
+    process.env.TEST_BRIDGE_TOKEN = 'repository-specific-token-0123456789';
     const liveBridge = `http://127.0.0.1:${(modeBridge.address() as { port: number }).port}`;
     await harness.database
       .update(repositories)
@@ -260,6 +263,14 @@ describe('organisation workspace, binding and private-data isolation', () => {
       .where(eq(repositories.id, harness.repositoryId));
     // Unconfirmed Runtime mode keeps member access closed.
     expect((await bind('sutrasky', 'acme/widgets')).statusCode).toBe(409);
+    // A repository without a Runtime row stays pending and unbound.
+    expect((await bind('sutrasky', 'acme/admin-new')).statusCode).toBe(200);
+    const [pending] = await harness.database
+      .select()
+      .from(repositories)
+      .where(eq(repositories.fullName, 'acme/admin-new'));
+    expect(pending?.organizationId).toBeNull();
+    expect(pending?.status).toBe('provisioning');
     await harness.database
       .update(repositories)
       .set({ bridgeUrl: liveBridge })
@@ -296,7 +307,7 @@ describe('organisation workspace, binding and private-data isolation', () => {
     expect(row?.bridgeCredentialRef).toBe('TEST_BRIDGE_TOKEN');
     expect(modeCalls).toContainEqual(
       expect.objectContaining({
-        authorization: 'Bearer organization-mode-bridge-token-0123456789',
+        authorization: 'Bearer repository-specific-token-0123456789',
         body: JSON.stringify({ sharedRepository: true }),
       }),
     );
@@ -723,13 +734,27 @@ describe('organisation workspace, binding and private-data isolation', () => {
   }, 20_000);
 
   it('does not let restoring a removed repository recreate a second shared target', async () => {
+    const liveBridge = `http://127.0.0.1:${(modeBridge.address() as { port: number }).port}`;
     await harness.database
       .update(repositories)
       .set({ deletionState: 'removed', removedAt: new Date() })
       .where(eq(repositories.id, harness.repositoryId));
     const rebound = await bind('sutrasky', 'acme/second');
     expect(rebound.statusCode).toBe(200);
-    const [second] = await harness.database
+    let [second] = await harness.database
+      .select()
+      .from(repositories)
+      .where(eq(repositories.fullName, 'acme/second'));
+    // No Runtime row existed, so the binding stays pending and members cannot
+    // use it yet.
+    expect(second?.organizationId).toBeNull();
+    expect(second?.status).toBe('provisioning');
+    await harness.database
+      .update(repositories)
+      .set({ bridgeUrl: liveBridge, bridgeCredentialRef: 'TEST_BRIDGE_TOKEN' })
+      .where(eq(repositories.fullName, 'acme/second'));
+    expect((await bind('sutrasky', 'acme/second')).statusCode).toBe(200);
+    [second] = await harness.database
       .select()
       .from(repositories)
       .where(eq(repositories.fullName, 'acme/second'));

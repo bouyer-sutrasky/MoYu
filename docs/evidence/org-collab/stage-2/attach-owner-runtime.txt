@@ -9,7 +9,7 @@ $ pnpm exec vitest run tests/core-engine.spec.ts tests/bridge-control.spec.ts
       Tests  143 passed (143)
 
 # AFTER 0033 (patches 0001..0033)
-# Contract: shared mode is persisted in the Store KV and restored before background work; binding can latch it through POST /bridge/v1/mode; rejected deliveries do not latch. Explicit attach, intake fanout/wake and stop decisions enforce the instance mode; an old queued Trigger carrying the personal marker cannot regain the exemption after the switch. Legacy personal deliveries omit sharedRepository.
+# Contract: shared mode is persisted in Store KV by the production host callback, restored before background work, and survives a real Bridge POST /bridge/v1/mode plus stop/restart; rejected deliveries do not latch. Explicit attach, intake fanout/wake and stop decisions enforce the instance mode; old queued triggers cannot regain the personal exemption. Legacy personal deliveries omit sharedRepository.
 $ for p in patches/*.patch; do git apply --check "$p" && git apply "$p"; done
 ALL_APPLIED
 $ pnpm typecheck
@@ -18,12 +18,12 @@ $ pnpm exec vitest run tests/core-engine.spec.ts tests/bridge-control.spec.ts te
 
  RUN  v4.1.8 /tmp/sa-patch
 
- ✓ tests/core-engine.spec.ts (114 tests) 292ms
- ✓ tests/bridge-control.spec.ts (33 tests) 458ms
- ✓ tests/runtime-accounts.spec.ts (3 tests) 370ms
+ ✓ tests/core-engine.spec.ts (114 tests) 332ms
+ ✓ tests/bridge-control.spec.ts (33 tests) 442ms
+ ✓ tests/runtime-accounts.spec.ts (4 tests) 454ms
 
  Test Files  3 passed (3)
-      Tests  150 passed (150)
-   Start at  15:33:52
-   Duration  1.73s (transform 1.74s, setup 0ms, import 2.46s, tests 1.12s, environment 0ms)
+      Tests  151 passed (151)
+   Start at  15:52:43
+   Duration  1.78s (transform 1.53s, setup 0ms, import 2.34s, tests 1.23s, environment 0ms)
 
