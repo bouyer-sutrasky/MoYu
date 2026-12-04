@@ -62,6 +62,16 @@ Playwright 1.56.1 Chromium + CDP 虚拟认证器。基线：
   再授权清退 0026 数据，然后 0027 → 0026；阶段 1 停点保留 0025。回退命令块用
   `set -euo pipefail` + `&&`，0027 失败不会继续 0026。
 
+第八轮复审回归（模式切换与旧 Bridge 兼容）：
+
+- Runtime 共享模式改为实例级永久 latch：首个 `sharedRepository=true` 投递（或部署调用
+  `Runtime.setSharedRepositoryMode(true)`）后，旧 Trigger 的 `meta.sharedRepository=false`
+  不再跳过 owner 检查。真实 Bridge→Runtime 回归验证：个人仓库续写先成功新增 Input，
+  随后共享请求把实例置为共享，携带旧个人标记的 queued Trigger 不再新增 Input。
+- dispatcher 只对共享仓库发送 `sharedRepository=true`；个人仓库省略字段，dispatcher 回归
+  断言个人投递体不含该键，旧 strict Bridge 合同仍可接收普通个人消息。
+- 交接手册把“先 latched 共享模式再开放成员访问”列为原位绑定前置。
+
 第六轮复审回归（待解析回执与个人仓库续写）：
 
 - runtime 回执若只命中 `task_links.routing_target_ticket_id`，先用该 ticket 查找目标 task 并

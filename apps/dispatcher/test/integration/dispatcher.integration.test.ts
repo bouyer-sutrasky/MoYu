@@ -443,6 +443,8 @@ describe('dispatcher delivery and Bridge event catch-up on real PostgreSQL', () 
     expect(new Set(fakeBridge.triggerCalls.map((call) => call.triggerId))).toEqual(
       new Set([`workspace:${messageId}`]),
     );
+    // Personal deliveries keep the legacy body so an older strict Bridge works.
+    expect(fakeBridge.triggerCalls.every((call) => !('sharedRepository' in call))).toBe(true);
     const conversation = await testDatabase.pool.query(
       `select base_commit from conversations where id = $1`,
       [conversationId],

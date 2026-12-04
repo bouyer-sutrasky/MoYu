@@ -142,8 +142,12 @@ external_key)`；`0028` 增加不暴露给客户端的 `task_links.routing_targe
   并确认 `authorizeTicket`/`authorizeAttach` 已传入 `Runtime` 的 `Engine` 装配。
 - 共享实例的 `targetTicketId` 只接受 workspace origin（actor 即 MoYu owner）；
   GitHub-origin 的 Web 续接在阶段 3 建立远端对象→账号映射前保持关闭，不能以成员可访问仓库
-  作为归属证明。dispatcher 对共享仓库发送 `sharedRepository=true`；个人仓库省略该字段，
-  保留旧单 owner 的 GitHub 工单续写。共享实例构建必须包含这一判定。
+  作为归属证明。dispatcher 只对共享仓库发送 `sharedRepository=true`；个人仓库省略该字段，
+  旧 strict Bridge 继续接收旧合同并保留 GitHub 工单续写。共享实例必须运行含 0033 的构建。
+- 个人仓库原位转为共享前，必须先把该 Runtime 置为共享模式（收到首个
+  `sharedRepository=true` 投递，或部署时调用 `Runtime.setSharedRepositoryMode(true)`）；
+  该模式永久 latched，切换后旧的 `meta.sharedRepository=false` Trigger 也执行账号检查。
+  在共享模式生效前不得开放成员访问。
 - 完成上述构建与回归、真实 PostgreSQL 迁移/恢复演练和五账号浏览器验收后，才允许打开生产
   `AUTH_ACCOUNTS_ENABLED`。
 
