@@ -88,6 +88,19 @@ psql "$DATABASE_URL" -v ON_ERROR_STOP=1 \
 回退后 `organization_publications` 恢复阶段 2 的 `pr_state` 约束与默认值，并删除新增表/列。
 已有阶段 2 数据不被重写；`0029` 之前的迁移编号和 `0026–0028` 回退顺序不变。
 
+## 启用前置条件：机器人安装身份
+
+- GitHub 侧：在目标组织安装同一个 GitHub App，仅授权测试/目标仓库；权限至少 Metadata 读、
+  Issues 写、Contents 写、Pull requests 写（读取检查明细时再加 Checks 读/Commit statuses 读）。
+  记录安装 ID 与机器人 login。
+- API：配置 `GITHUB_APP_ID`、`GITHUB_APP_PRIVATE_KEY_PATH`（可选 `GITHUB_APP_SLUG`）；配置后
+  组织投影 `repository.publisher.configured=true`。未配置时发布入口显示待配置并 409，无专用
+  或个人账号回退。
+- Runtime：Superagent 实例的 GitHub 推送/PR 凭据必须使用同一个机器人安装身份（或该安装身份
+  的等价受控凭据），不能再用个人账号；否则 Issue 作者与 PR 作者不一致，阶段 3 验收不成立。
+- 验证：同一测试仓库由两名成员分别发布，核对两个 Issue、两个独立任务/分支、两个 PR 的作者
+  均为 `<app>[bot]`，PR 正文含各自「发起人」，团队动态两行独立。
+
 ## 阶段 4 复用接口
 
 | 能力 | 入口 |

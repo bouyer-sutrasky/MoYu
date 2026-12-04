@@ -12,8 +12,9 @@
 | Before 基线 | `main@87256f37d991c74c33b84f38b69bd50d7218624e`（阶段 2 / PR #122）真实构建 |
 
 两个构建都连接各自隔离的数据库，并且使用同一个组织共享仓库绑定
-`bouyer-sutrasky/m4-github-probe`。After 构建使用受控 `gh` 脚本模拟远端 Issue/PR 回包，
-Before 构建只用于同一场景的页面基线，不发生 GitHub 调用。
+`bouyer-sutrasky/m4-github-probe`。After 构建使用本地受控 GitHub App API 假服务
+（installation id 77、slug `moyu-publisher`）模拟 Issue/PR 回包；Before 构建只用于同一场景的
+页面基线，不发生 GitHub 调用。未配置身份的截图使用同一 After 构建但不设置 App 配置。
 
 ## 场景
 
