@@ -1,0 +1,203 @@
+import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { readFile } from 'node:fs/promises';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+import { afterEach, beforeAll, describe, expect, it } from 'vitest';
+
+import { migrateDatabase } from '../../src/migrate';
+import {
+  conversations,
+  organizationPublications,
+  organizations,
+  owners,
+  publicationOperations,
+  repositories,
+  taskLinks,
+} from '../../src/schema';
+import { createTestDatabase, type TestDatabase } from './helpers';
+
+const ROOT = fileURLToPath(new URL('../../../../', import.meta.url));
+const ROLLBACK_0029 = path.join(
+  ROOT,
+  'packages/db/migrations/rollback/0029_panoramic_dakota_north.down.sql',
+);
+const FORWARD_0029 = path.join(ROOT, 'packages/db/migrations/0029_panoramic_dakota_north.sql');
+
+let hash0029 = '';
+const databases: TestDatabase[] = [];
+
+function runScript(database: TestDatabase) {
+  return spawnSync(
+    'psql',
+    [database.url, '-v', 'ON_ERROR_STOP=1', '-v', `hash=${hash0029}`, '-f', ROLLBACK_0029],
+    { encoding: 'utf8' },
+  );
+}
+
+async function stageThreeTables(database: TestDatabase): Promise<string[]> {
+  const result = await database.pool.query<{ table_name: string }>(
+    `select table_name from information_schema.tables
+      where table_schema = 'public'
+        and table_name in ('publication_operations', 'published_task_links')
+      order by table_name`,
+  );
+  return result.rows.map((row) => row.table_name);
+}
+
+async function seedScope(database: TestDatabase) {
+  const [owner] = await database.db
+    .insert(owners)
+    .values({ displayName: 'Stage Three Owner', loginName: 'Xero-Blip' })
+    .returning();
+  const [organization] = await database.db
+    .insert(organizations)
+    .values({ displayName: 'back in panheadGG' })
+    .returning();
+  const [repository] = await database.db
+    .insert(repositories)
+    .values({
+      ownerId: owner!.id,
+      organizationId: organization!.id,
+      fullName: 'acme/widgets',
+      githubRepositoryId: 900,
+      status: 'active',
+    })
+    .returning();
+  const [conversation] = await database.db
+    .insert(conversations)
+    .values({
+      ownerId: owner!.id,
+      repositoryId: repository!.id,
+      mode: 'work',
+      executionMode: 'execute',
+      baseBranch: 'main',
+    })
+    .returning();
+  const [task] = await database.db
+    .insert(taskLinks)
+    .values({
+      conversationId: conversation!.id,
+      repositoryId: repository!.id,
+      state: 'queued',
+      baseBranch: 'main',
+      executionMode: 'execute',
+    })
+    .returning();
+  return {
+    owner: owner!,
+    organization: organization!,
+    repository: repository!,
+    conversation: conversation!,
+    task: task!,
+  };
+}
+
+afterEach(async () => {
+  while (databases.length > 0) await databases.pop()?.drop();
+});
+
+describe('0029 rollback guards the publication log', () => {
+  beforeAll(async () => {
+    hash0029 = createHash('sha256')
+      .update(await readFile(FORWARD_0029))
+      .digest('hex');
+  });
+
+  it('refuses while a publication still has an unresolved remote outcome', async () => {
+    const database = await createTestDatabase();
+    databases.push(database);
+    const scope = await seedScope(database);
+    await database.db.insert(publicationOperations).values({
+      organizationId: scope.organization.id,
+      repositoryId: scope.repository.id,
+      sourceOwnerId: scope.owner.id,
+      clientRequestId: 'pending-request',
+      requestFingerprint: 'f'.repeat(64),
+      title: 'Pending',
+      body: 'Pending body',
+      baseBranch: 'main',
+      state: 'publishing',
+    });
+
+    const down = runScript(database);
+    expect(down.status).not.toBe(0);
+    expect(down.stderr).toContain('unresolved remote outcome');
+    expect(await stageThreeTables(database)).toEqual([
+      'publication_operations',
+      'published_task_links',
+    ]);
+  });
+
+  it('refuses while any publication operation row exists', async () => {
+    const database = await createTestDatabase();
+    databases.push(database);
+    const scope = await seedScope(database);
+    await database.db.insert(publicationOperations).values({
+      organizationId: scope.organization.id,
+      repositoryId: scope.repository.id,
+      sourceOwnerId: scope.owner.id,
+      clientRequestId: 'settled-request',
+      requestFingerprint: 'f'.repeat(64),
+      title: 'Settled',
+      body: 'Settled body',
+      baseBranch: 'main',
+      state: 'published',
+      issueNumber: 42,
+      issueUrl: 'https://github.com/acme/widgets/issues/42',
+    });
+
+    const down = runScript(database);
+    expect(down.status).not.toBe(0);
+    expect(down.stderr).toContain('publication operation(s) exist');
+    expect(await stageThreeTables(database)).not.toEqual([]);
+  });
+
+  it('refuses a team-activity row that has no PR yet', async () => {
+    const database = await createTestDatabase();
+    databases.push(database);
+    const scope = await seedScope(database);
+    await database.db.insert(organizationPublications).values({
+      organizationId: scope.organization.id,
+      repositoryId: scope.repository.id,
+      issueNumber: 7,
+      issueUrl: 'https://github.com/acme/widgets/issues/7',
+      issueTitle: 'Published without a PR',
+      sourceOwnerId: scope.owner.id,
+      prState: 'published',
+    });
+
+    const down = runScript(database);
+    expect(down.status).not.toBe(0);
+    expect(down.stderr).toContain('have no PR yet');
+  });
+
+  it('reverses cleanly, restores the stage-2 constraint and can be re-applied', async () => {
+    const database = await createTestDatabase();
+    databases.push(database);
+
+    const down = runScript(database);
+    expect(down.stderr).toBe('');
+    expect(down.status).toBe(0);
+    expect(await stageThreeTables(database)).toEqual([]);
+    const columns = await database.pool.query<{ column_name: string }>(
+      `select column_name from information_schema.columns
+        where table_schema = 'public' and table_name = 'organization_publications'
+          and column_name in ('issue_id', 'pr_id', 'bot_login')`,
+    );
+    expect(columns.rowCount).toBe(0);
+    const constraint = await database.pool.query<{ definition: string }>(
+      `select pg_get_constraintdef(oid) as definition
+         from pg_constraint
+        where conname = 'organization_publications_pr_state_check'`,
+    );
+    expect(constraint.rows[0]?.definition).not.toContain('published');
+
+    await migrateDatabase(database.db);
+    expect(await stageThreeTables(database)).toEqual([
+      'publication_operations',
+      'published_task_links',
+    ]);
+  });
+});

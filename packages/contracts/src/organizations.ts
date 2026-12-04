@@ -94,6 +94,8 @@ export type TeamActivityQuery = z.infer<typeof teamActivityQuerySchema>;
 export const teamActivityItemSchema = z.object({
   id: uuidSchema,
   issue: z.object({
+    /** GitHub's numeric Issue id, persisted when the Issue was published. */
+    id: z.number().int().positive().nullable().optional(),
     number: z.number().int().positive(),
     url: z.string().url(),
     title: z.string().min(1),
@@ -104,6 +106,8 @@ export const teamActivityItemSchema = z.object({
   }),
   pullRequest: z
     .object({
+      /** GitHub's numeric Pull Request id, persisted when the runtime reports it. */
+      id: z.number().int().positive().nullable().optional(),
       number: z.number().int().positive(),
       url: z.string().url(),
       state: z.enum(['open', 'merged', 'closed']),

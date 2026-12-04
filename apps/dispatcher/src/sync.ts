@@ -645,6 +645,10 @@ async function applyArtifactEvent(
   }
   const task = await taskByTicket(client, ticketId, repository.id);
   if (!task) {
+    // The runtime can report the PR before the platform commits the task link
+    // it just accepted. Keep the event durable and replay it after the task
+    // exists instead of dropping the only PR receipt.
+    await deferEvent(client, repository, event);
     return undefined;
   }
   const inserted = await client.query<{
@@ -685,6 +689,43 @@ async function applyArtifactEvent(
         and (pr_updated_at is null or pr_updated_at <= $4::timestamptz)`,
     [task.id, url, number, at.toISOString()],
   );
+  // Stage 3: persist the PR → task mapping and project the published PR into
+  // team activity. Only public GitHub facts are written; the private task id
+  // stays in published_task_links and is never read by the activity query.
+  const issueLink = await client.query<{ remote_number: number }>(
+    `select remote_number from published_task_links
+      where repository_id = $1 and task_id = $2 and kind = 'issue'
+      limit 1`,
+    [repository.id, task.id],
+  );
+  const issueNumber = issueLink.rows[0]?.remote_number;
+  if (issueNumber !== undefined) {
+    await client.query(
+      `delete from published_task_links
+        where task_id = $1 and kind = 'pull_request' and remote_number <> $2`,
+      [task.id, number],
+    );
+    await client.query(
+      `insert into published_task_links
+         (organization_id, repository_id, conversation_id, task_id, kind,
+          remote_number, url, created_at, updated_at)
+       select organization_id, repository_id, $2, $3, 'pull_request', $4, $5, now(), now()
+         from published_task_links
+        where repository_id = $1 and task_id = $3 and kind = 'issue'
+       on conflict (repository_id, kind, remote_number) do update
+         set url = excluded.url, updated_at = now()`,
+      [repository.id, task.conversationId, task.id, number, url],
+    );
+    await client.query(
+      `update organization_publications
+          set pr_number = $2,
+              pr_url = $3,
+              pr_state = case when pr_state in ('merged', 'closed') then pr_state else 'open' end,
+              updated_at = now()
+        where repository_id = $1 and issue_number = $4`,
+      [repository.id, number, url, issueNumber],
+    );
+  }
   const artifact: ArtifactSummary = {
     id: artifactRow.id,
     taskId: artifactRow.task_id,
@@ -1345,6 +1386,33 @@ async function applyImportedEvent(
   }
   const existingTask = await taskByTicket(client, ticketId, repository.id);
   if (!existingTask && sharedRepository) {
+    // Stage 3: a shared repository may only import into a task that is already
+    // bound to this exact remote GitHub object. The mapping is written by the
+    // publication flow, so a member's private task is never inferred from the
+    // repository owner or from a PR body signature.
+    if (number != null) {
+      const mapped = await client.query<{ task_id: string; conversation_id: string }>(
+        `select task_id, conversation_id
+           from published_task_links
+          where repository_id = $1 and kind = $2 and remote_number = $3
+          limit 1`,
+        [repository.id, isPr ? 'pull_request' : 'issue', number],
+      );
+      if (mapped.rows[0]) {
+        logger.info(
+          {
+            event: 'bridge.import_mapped_shared',
+            bridgeEvent: event.id,
+            ticketId,
+            repositoryId: repository.id,
+            remoteNumber: number,
+            taskId: mapped.rows[0].task_id,
+          },
+          'associated a shared-repository import with the published task by remote object',
+        );
+        return undefined;
+      }
+    }
     logger.info(
       {
         event: 'bridge.import_unmapped_shared',

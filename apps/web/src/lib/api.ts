@@ -20,6 +20,8 @@ import {
   createMessageDataSchema,
   organizationDataSchema,
   organizationListDataSchema,
+  publicationDataSchema,
+  publicationListDataSchema,
   credentialListDataSchema,
   loginVerifyDataSchema,
   messageDetailDataSchema,
@@ -65,6 +67,9 @@ import {
   type NewTaskFromTaskPreviewData,
   type OrganizationData,
   type OrganizationListData,
+  type PublicationData,
+  type PublicationListData,
+  type PublishTaskInput,
   type PasskeyCredentialSummary,
   type GithubRepositoryListData,
   type HistorySearchData,
@@ -333,6 +338,30 @@ export const api = {
       `/api/v1/organizations/${encodeURIComponent(organizationId)}/activity${suffix}`,
       teamActivityDataSchema,
     );
+  },
+  publishTask(organizationId: string, input: PublishTaskInput): Promise<PublicationData> {
+    return request(
+      `/api/v1/organizations/${encodeURIComponent(organizationId)}/publications`,
+      publicationDataSchema,
+      { method: 'POST', body: input },
+    );
+  },
+  publication(id: string): Promise<PublicationData> {
+    return request(`/api/v1/publications/${encodeURIComponent(id)}`, publicationDataSchema);
+  },
+  publications(
+    options: { repositoryId?: string; limit?: number } = {},
+  ): Promise<PublicationListData> {
+    const query = new URLSearchParams();
+    if (options.repositoryId) query.set('repositoryId', options.repositoryId);
+    if (options.limit) query.set('limit', String(options.limit));
+    const suffix = query.toString() ? `?${query.toString()}` : '';
+    return request(`/api/v1/publications${suffix}`, publicationListDataSchema);
+  },
+  retryPublication(id: string): Promise<PublicationData> {
+    return request(`/api/v1/publications/${encodeURIComponent(id)}/retry`, publicationDataSchema, {
+      method: 'POST',
+    });
   },
   bindOrganizationRepository(organizationId: string, fullName: string): Promise<OrganizationData> {
     return request(

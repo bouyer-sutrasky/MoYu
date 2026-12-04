@@ -1,7 +1,12 @@
 import clsx from 'clsx';
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 
-import type { ConversationSummary, Message, RepositorySummary } from '@moyu/contracts';
+import type {
+  ConversationSummary,
+  Message,
+  PublicationSummary,
+  RepositorySummary,
+} from '@moyu/contracts';
 
 import { Icon } from '../components/Icon';
 import {
@@ -18,6 +23,7 @@ import { MarkdownMessage } from './markdown';
 import './markdown.css';
 import { NewTaskFromTaskDialog } from './NewTaskFromTaskDialog';
 import { NewTaskPanel } from './NewTaskPanel';
+import { PublicationDialog } from './PublicationDialog';
 import { WorkbenchHome } from './WorkbenchHome';
 import styles from './WorkspaceShell.module.css';
 
@@ -69,6 +75,16 @@ interface ConversationPaneProps {
   repositoryActionBusy: boolean;
   repositoryActionError: string | null;
   onOpenRepositories: () => void;
+  /** The bound organisation target when this repository is the shared one. */
+  organization: { id: string; displayName: string } | null;
+  ownerId: string;
+  /** This account's recent publications for the repository. */
+  publications: PublicationSummary[];
+  onPublished: (publication: PublicationSummary) => void;
+  onPublicationStatus: (publication: PublicationSummary) => void;
+  onOpenPublication: (publication: PublicationSummary) => void;
+  /** Entry point the shell asked for when opening the new-task panel. */
+  newTaskEntry: 'publish' | 'discuss' | 'execute';
 }
 
 function DeliveryBadge({ message }: { message: Message }) {
@@ -178,7 +194,23 @@ export function ConversationPane({
   repositoryActionBusy,
   repositoryActionError,
   onOpenRepositories,
+  organization,
+  ownerId,
+  publications,
+  onPublished,
+  onPublicationStatus,
+  onOpenPublication,
+  newTaskEntry,
 }: ConversationPaneProps) {
+  const [publishOpen, setPublishOpen] = useState(false);
+  const [newTaskFromTaskOpen, setNewTaskFromTaskOpen] = useState(false);
+  // Declared before any early return: the pane can move from the home state to a
+  // conversation in one render (for example right after publishing), and a hook
+  // added after a conditional return would change the hook count and crash.
+  useEffect(() => {
+    setPublishOpen(false);
+    setNewTaskFromTaskOpen(false);
+  }, [conversation?.id]);
   if (!repository) {
     return (
       <div className={styles.conversation}>
@@ -200,8 +232,17 @@ export function ConversationPane({
     return (
       <NewTaskPanel
         repository={repository}
+        ownerId={ownerId}
+        organization={organization}
+        initialEntry={newTaskEntry}
+        pendingPublication={
+          publications.find(
+            (publication) => publication.state === 'publishing' || publication.state === 'failed',
+          ) ?? null
+        }
         onCancel={onCancelNewTask}
         onCreated={onCreatedTask}
+        onPublished={onPublished}
         onSessionLost={onSessionLost}
       />
     );
@@ -242,8 +283,11 @@ export function ConversationPane({
         pendingCount={pendingCount}
         pendingHasMore={pendingHasMore}
         pendingLoading={pendingLoading}
+        organization={organization}
+        publications={publications}
         onNewTask={onNewTask}
         onOpenConversation={onOpenConversation}
+        onOpenPublication={onOpenPublication}
         onViewAllPending={onViewAllPending}
         onRepositoryAction={onRepositoryAction}
         repositoryActionBusy={repositoryActionBusy}
@@ -280,7 +324,6 @@ export function ConversationPane({
   const canRecheckStop = taskState === 'blocked' && task?.stopEvidence?.nextStep === 'recheck-stop';
   const canRetry = (taskState === 'failed' || taskState === 'blocked') && !canRecheckStop;
   const actionDisabled = taskCommandBusy || !!pendingOperation;
-  const [newTaskFromTaskOpen, setNewTaskFromTaskOpen] = useState(false);
   const canStartFromTask = task?.state === 'completed' || task?.state === 'closed_unmerged';
   const operationLabel: Record<string, string> = {
     start: '启动执行',
@@ -289,6 +332,13 @@ export function ConversationPane({
     retry: '重试',
   };
 
+  const lastInboundMessage = [...messages]
+    .reverse()
+    .find((message) => message.direction === 'inbound');
+  const existingPublication = conversation
+    ? (publications.find((publication) => publication.sourceConversationId === conversation.id) ??
+      null)
+    : null;
   const decision = task?.decision ?? null;
   const decisionSummary = taskDecisionSummary(decision);
   const decisionTone =
@@ -316,6 +366,19 @@ export function ConversationPane({
                 data-testid="new-task-from-task"
               >
                 基于此任务新建
+              </button>
+            ) : null}
+            {organization &&
+            task?.executionMode === 'discuss' &&
+            taskState !== 'completed' &&
+            taskState !== 'closed_unmerged' ? (
+              <button
+                type="button"
+                className={styles.secondaryButton}
+                onClick={() => setPublishOpen(true)}
+                data-testid="publish-discussion"
+              >
+                发布到 GitHub 并开始
               </button>
             ) : null}
             {taskState === 'not_accepted' ? (
@@ -564,6 +627,26 @@ export function ConversationPane({
           onCreated={(created) => {
             setNewTaskFromTaskOpen(false);
             onCreatedTask(created);
+          }}
+          onSessionLost={onSessionLost}
+        />
+      ) : null}
+      {publishOpen && organization ? (
+        <PublicationDialog
+          organization={organization}
+          repository={repository}
+          ownerId={ownerId}
+          sourceConversationId={conversation.id}
+          initialTitle={conversation.title ?? ''}
+          initialBody={lastInboundMessage?.body ?? ''}
+          baseBranch={task?.baseBranch ?? conversation.baseBranch}
+          model={task?.model ?? conversation.model}
+          existing={existingPublication}
+          onClose={() => setPublishOpen(false)}
+          onStatus={onPublicationStatus}
+          onPublished={(publication) => {
+            setPublishOpen(false);
+            onPublished(publication);
           }}
           onSessionLost={onSessionLost}
         />

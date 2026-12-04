@@ -1,0 +1,125 @@
+# 阶段 3 交接：发布 Issue、Superagent 编程与独立 PR
+
+起始基线：`main@87256f37d991c74c33b84f38b69bd50d7218624e`（阶段 2 / PR #122）。
+分支：`agent/stage-three-publish-db142c02fc5a`。阶段 3 延续五账号、组织共享仓库和私人任务边界，
+新增「提 Issue 并开始 / 先讨论」双入口、确认快照后由机器人创建 Issue、独立私人任务与单一入口 PR
+的对应关系。正式生产部署、App 安装身份和成员请求机器人合并仍属于后续阶段。
+
+## 交付物
+
+| 项目 | 位置 |
+| --- | --- |
+| 迁移与回退 | `0029_panoramic_dakota_north`（发布操作、远端对象映射、活动投影字段）及 `rollback/0029_panoramic_dakota_north.down.sql` |
+| 发布操作/映射 schema | `packages/db/src/schema/publication-operations.ts`、`packages/db/src/schema/published-task-links.ts`、`packages/db/src/schema/organization-publications.ts` |
+| 共享契约 | `packages/contracts/src/publications.ts`、`organizations.ts` 的 Issue/PR 数字 ID |
+| GitHub 发布身份 | `apps/api/src/github/publish.ts`（App installation token，缺配置时专用 `gh` 账号显式回退，Issue 标记核对） |
+| 发布域与恢复 | `apps/api/src/domain/publications.ts`（幂等创建、远端成功后本地事务、15 秒核对、PR 回填） |
+| API | `apps/api/src/routes/publications.ts`，`apps/api/src/app.ts` 后台核对 worker |
+| dispatcher | `apps/dispatcher/src/sync.ts`：共享仓库按远端对象映射关联；PR 投影与 `published_task_links` 写入 |
+| Web | `apps/web/src/lib/taskDrafts.ts`、`shell/NewTaskPanel.tsx`、`PublicationDialog.tsx`、`WorkbenchHome.tsx`、`ConversationPane.tsx`、`WorkspaceShell.tsx` |
+| 测试 | `apps/api/test/integration/publications.integration.test.ts`、`publications-domain.integration.test.ts`、`apps/dispatcher/test/integration/publication-mapping.integration.test.ts` |
+| 视觉证据 | `docs/evidence/org-collab/stage-3/` |
+| 契约更新 | `docs/API-CONTRACTS.md`「阶段 3 发布 Issue、独立任务与独立 PR」 |
+
+## 用户路径
+
+1. 组织共享仓库的 Workbench 显示「提 Issue 并开始」和「先讨论」。两个入口读写同一份
+   `owner + repository` 私人任务草稿（标题、正文、上次入口）；切换入口、关闭预览再打开都保留。
+2. 「提 Issue 并开始」填写标题/正文后进入发布预览：显示目标组织与仓库，标题/正文可逐字修改；
+   只有点击「发布到 GitHub 并开始」才提交确认快照。私人附件和消息不进入 Issue。
+3. 「先讨论」创建只读私人讨论任务并把需求作为首条消息；讨论期间不创建 GitHub 对象。确认方案后
+   在会话头点「发布到 GitHub 并开始」，预填讨论标题/需求正文，可编辑后发布。
+4. 发布成功后进入同一私人任务：Issue 编号/URL 已保存，任务处于待接单，dispatcher 沿
+   Bridge → Superagent 执行。断线/刷新时 Workbench 和任务面板显示「正在确认发布结果」；
+   只有确认失败才显示重试。
+5. 团队动态在 Issue 行展示发起账号、Issue 编号/链接、PR 链接、状态与检查结果。没有 PR 时为
+   `published`，PR 出现后变为待审查；新增 Issue/PR 数字 ID 供后续合并阶段使用。
+
+## 幂等与恢复
+
+- `publication_operations` 的唯一键是 `(source_owner_id, repository_id, client_request_id)`；
+  相同请求 ID 与相同 payload 返回原行，不同 payload 409。
+- 创建 Issue 前只保存确认快照和请求 ID；GitHub 返回后先把 Issue 数字 ID/编号/链接写入操作行，
+  再在一个事务里创建私人会话、任务、首条消息、`deliveries`、`published_task_links` 和
+  `organization_publications`。远端成功后本地中断时，下一次核对按 Issue 正文中的
+  `<!-- moyu-publish:<operationId> -->` 查找已有 Issue，不会重复创建。
+- 网络超时、429、5xx 保持 `publishing` 并每 15 秒重试；明确 4xx 才进入 `failed`，此时才允许
+  `POST /publications/:id/retry`。重试前同样先查标记。
+- 共享仓库的 `ticket.imported` 先按 `(repository, kind, remote number)` 查
+  `published_task_links`；命中已知 Issue/PR 时只记录关联，不按仓库 owner 或 PR 正文署名新建第二
+  个私人任务。未命中的共享导入保持阶段 2 的跳过策略；个人仓库保留原导入行为。
+- PR 由执行 runtime 的单一入口创建。dispatcher 在 `artifact.created` 写入 PR 编号/链接与映射，
+  API worker 用 GitHub API 回填 PR 数字 ID、完整 head SHA、作者与状态；平台自身不推分支、不开 PR。
+
+## 数据库迁移与回退
+
+正向：
+
+```bash
+pnpm db:migrate
+```
+
+`0029` 新增 `publication_operations`、`published_task_links`，并给 `organization_publications`
+增加 `issue_id`、`pr_id`、`pr_author_login/id`、`bot_login/id`，把 `pr_state` 默认值改为
+`published` 并允许该值。`published_task_links` 只存公开 GitHub 对象与私人任务的内部映射，
+团队动态仍只读 `organization_publications`。
+
+回退（在维护窗口，先停 API/dispatcher）：
+
+```bash
+set -euo pipefail
+psql "$DATABASE_URL" -v ON_ERROR_STOP=1 \
+  -v hash="$(sha256sum packages/db/migrations/0029_panoramic_dakota_north.sql | cut -d' ' -f1)" \
+  -f packages/db/migrations/rollback/0029_panoramic_dakota_north.down.sql
+```
+
+回退脚本拒绝以下情况，避免丢失未确认的远端对象或把共享仓库交回旧单 owner 逻辑：
+
+1. 仍有 `state='publishing'` 的发布操作（先核对 GitHub 并结清）。
+2. 仍存在任何发布操作行（先导出 Issue/PR 数字 ID 与任务映射）。
+3. 团队动态中仍有 `pr_state='published'` 的行（阶段 2 约束不认识该值；先导出/处理）。
+
+回退后 `organization_publications` 恢复阶段 2 的 `pr_state` 约束与默认值，并删除新增表/列。
+已有阶段 2 数据不被重写；`0029` 之前的迁移编号和 `0026–0028` 回退顺序不变。
+
+## 阶段 4 复用接口
+
+| 能力 | 入口 |
+| --- | --- |
+| 已发布 Issue/PR | `GET /api/v1/organizations/:id/activity`：`issue.id/number/url/title`、`pullRequest.id/number/url/state/headSha`、`source`、`status` |
+| 私人发布状态 | `GET /api/v1/publications/:id`、`GET /api/v1/publications?repositoryId=`（仅发起账号） |
+| 发布重试 | `POST /api/v1/publications/:id/retry`（仅确认失败） |
+| 任务与远端对象 | `published_task_links`（`kind=issue|pull_request`、远端数字 ID/编号/URL/head SHA/作者、task/conversation） |
+| PR head SHA | `organization_publications.pr_head_sha` 与 `GET /activity` 的 `pullRequest.headSha`；核对来源为 GitHub PR API |
+| 机器人身份 | `organization_publications.bot_login/bot_id`（创建 Issue 的身份）、`pr_author_login/pr_author_id`（PR 作者） |
+| 任务/分支 | 每个任务已有独立 `task_links.id`、`base_branch`、worktree 与 runtime ticket；阶段 4 可继续按 task id 读取差异 |
+
+## 验证记录
+
+环境：Node.js `24.22.2`、pnpm `11.7.0`、隔离 PostgreSQL 16.x、Playwright 1.56.1。
+
+| 命令/场景 | 结果 |
+| --- | --- |
+| `pnpm check` | 通过（lint、Prettier、全仓 typecheck、单元与脚本测试） |
+| `pnpm build` | 通过（Web、API、dispatcher、supervisor） |
+| `pnpm test:integration`（真实 PostgreSQL） | 通过：db 20 文件/72 测试、API 24 文件/188 测试、dispatcher 21 文件/131 通过 + 1 跳过、supervisor 4 测试；原始输出见 `docs/evidence/org-collab/stage-3/run-20261204T214945/integration.txt` |
+| `pnpm test:e2e` | 通过：阶段 1/2 回归 21 项检查全部 true（首次绑定、五账号、Passkey、管理员解锁、SSE 撤销、附件、换号与恢复），证据在 `docs/evidence/org-collab/stage-3/e2e/` |
+| 发布 API 集成测试 | 通过：重复点击一个 Issue、同键不同 payload 409、两名成员相似需求各自 Issue/任务、私人发布状态 404/列表隔离、活动投影 |
+| 发布恢复域测试 | 通过：远端已创建但本地丢失应答时按标记恢复、不确定结果保持 publishing、明确失败才可重试、PR head/作者回填 |
+| dispatcher 映射测试 | 通过：已知远端 Issue 关联现有任务、未知共享导入仍跳过、PR artifact 写入映射与团队动态 |
+| 真实 GitHub Issue | 通过：测试仓库 `bouyer-sutrasky/m4-github-probe` 的 [Issue #4](https://github.com/bouyer-sutrasky/m4-github-probe/issues/4)，作者 `Bouyer12`（专用账号回退），标题/正文/标记与重复请求均核对 |
+| 浏览器证据 | Before：阶段 2 基线 `87256f3` 真实构建；After：本阶段构建；桌面 1440×900、手机 390×844、浅色/深色，见 `docs/evidence/org-collab/stage-3/` |
+
+## 未验证项与所需条件
+
+- **GitHub App installation 身份**：本机没有 App id、私钥与测试仓库安装，真实 Issue 由专用
+  `gh` 账号创建并如实记录作者。需所有者创建/安装 App（Metadata 读、Issues 写、Contents 写、
+  Pull requests 写）并配置 `GITHUB_APP_ID`、`GITHUB_APP_PRIVATE_KEY_PATH`、`GITHUB_APP_SLUG`，
+  再复跑发布并核对 Issue 作者为 `<app>[bot]`。
+- **真实 Superagent 执行到 PR**：本机隔离验收没有连接可执行的测试 runtime，因此未产生机器人
+  PR、独立分支/worktree 的真实闭环。需独立测试仓库的 runtime（含 0033 共享账号补丁）与在线
+  实例后，用 Xero-Blip 先讨论、IceLindesy666 直接提交相似需求，核对两个 Issue、两个任务、
+  两个 PR、PR 作者与正文「发起人」。
+- **CI/必需检查与合并**：属于阶段 4；本阶段只持久化 PR head SHA/状态，未实现合并按钮。
+- **生产目标仓库与正式部署**：本阶段只在本机隔离数据库和测试仓库验证，未改生产服务。
+- **真实设备 Passkey**：沿用阶段 1/2 的设备补验项，本阶段浏览器证据使用名字登录与虚拟环境。

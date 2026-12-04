@@ -27,11 +27,17 @@ const ROLLBACK_0028 = path.join(
   'packages/db/migrations/rollback/0028_routing_target.down.sql',
 );
 const FORWARD_0028 = path.join(ROOT, 'packages/db/migrations/0028_routing_target.sql');
+const ROLLBACK_0029 = path.join(
+  ROOT,
+  'packages/db/migrations/rollback/0029_panoramic_dakota_north.down.sql',
+);
+const FORWARD_0029 = path.join(ROOT, 'packages/db/migrations/0029_panoramic_dakota_north.sql');
 
 let hash = '';
 let hash0026 = '';
 let hash0027 = '';
 let hash0028 = '';
+let hash0029 = '';
 let latestLedgerTotal = 0;
 const databases: TestDatabase[] = [];
 
@@ -85,6 +91,12 @@ function runRollbackFile(database: TestDatabase, file: string, fileHash: string)
  * history; the test follows the documented reverse order.
  */
 function runRollback(database: TestDatabase) {
+  // Stage 3 tables reference organisations; the documented reverse order
+  // reverses 0029 before 0026 can drop them.
+  const publications = runRollbackFile(database, ROLLBACK_0029, hash0029);
+  if (publications.status !== 0) {
+    return publications;
+  }
   const routing = runRollbackFile(database, ROLLBACK_0028, hash0028);
   if (routing.status !== 0) {
     return routing;
@@ -120,6 +132,9 @@ describe('0025 rollback and re-apply on real PostgreSQL', () => {
     hash0028 = createHash('sha256')
       .update(await readFile(FORWARD_0028))
       .digest('hex');
+    hash0029 = createHash('sha256')
+      .update(await readFile(FORWARD_0029))
+      .digest('hex');
     latestLedgerTotal = await expectedMigrationCount();
   });
 
@@ -144,7 +159,7 @@ describe('0025 rollback and re-apply on real PostgreSQL', () => {
     expect(rolledBack.columns).toEqual([]);
     expect(rolledBack.enums).toEqual([]);
     expect(rolledBack.enrollmentCount).toBe(1);
-    expect(rolledBack.ledgerTotal).toBe(latestLedgerTotal - 4);
+    expect(rolledBack.ledgerTotal).toBe(latestLedgerTotal - 5);
 
     await migrateDatabase(database.db);
     const reapplied = await readState(database);

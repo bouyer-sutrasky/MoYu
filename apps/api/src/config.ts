@@ -56,6 +56,19 @@ const environmentSchema = z
     SUPERVISOR_TOKEN: z.string().min(16).optional(),
     RUNTIME_CREDENTIALS_DIR: z.string().min(1).optional(),
     GITHUB_CLI: z.string().min(1).default('gh'),
+    // Optional GitHub App installation identity for publishing Issues. With an
+    // App id and private key the API mints an installation token per repository;
+    // without them it falls back to the dedicated gh account so a deployment
+    // can exercise the rest of the flow. The fallback author is recorded, never
+    // reported as an App installation.
+    GITHUB_APP_ID: z.coerce.number().int().positive().optional(),
+    GITHUB_APP_PRIVATE_KEY_PATH: z.string().min(1).optional(),
+    GITHUB_APP_SLUG: z
+      .string()
+      .regex(/^[A-Za-z0-9-]+$/)
+      .optional(),
+    GITHUB_API_BASE_URL: z.string().url().default('https://api.github.com'),
+    GITHUB_PUBLISH_TIMEOUT_MS: z.coerce.number().int().min(1000).max(120_000).default(15_000),
 
     // Worktree cleanup (M6-B). Only merged, untouched worktrees older than the
     // retention window are proposed; the preview stays executable for a short
@@ -70,6 +83,20 @@ const environmentSchema = z
         code: 'custom',
         path: ['BRIDGE_TOKEN'],
         message: 'is required when BRIDGE_URL is set',
+      });
+    }
+    if (value.GITHUB_APP_ID !== undefined && !value.GITHUB_APP_PRIVATE_KEY_PATH) {
+      context.addIssue({
+        code: 'custom',
+        path: ['GITHUB_APP_PRIVATE_KEY_PATH'],
+        message: 'is required when GITHUB_APP_ID is set',
+      });
+    }
+    if (value.GITHUB_APP_PRIVATE_KEY_PATH !== undefined && value.GITHUB_APP_ID === undefined) {
+      context.addIssue({
+        code: 'custom',
+        path: ['GITHUB_APP_ID'],
+        message: 'is required when GITHUB_APP_PRIVATE_KEY_PATH is set',
       });
     }
     let host: string;
@@ -119,6 +146,11 @@ export type ApiConfig = {
   supervisorToken?: string;
   runtimeCredentialsDir?: string;
   githubCli: string;
+  githubAppId?: number;
+  githubAppPrivateKeyPath?: string;
+  githubAppSlug?: string;
+  githubApiBaseUrl: string;
+  githubPublishTimeoutMs: number;
   cleanupRetentionDays: number;
   cleanupPreviewTtlMs: number;
   cleanupMaxCandidates: number;
@@ -168,6 +200,11 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
     supervisorToken: data.SUPERVISOR_TOKEN,
     runtimeCredentialsDir: data.RUNTIME_CREDENTIALS_DIR,
     githubCli: data.GITHUB_CLI,
+    githubAppId: data.GITHUB_APP_ID,
+    githubAppPrivateKeyPath: data.GITHUB_APP_PRIVATE_KEY_PATH,
+    githubAppSlug: data.GITHUB_APP_SLUG,
+    githubApiBaseUrl: data.GITHUB_API_BASE_URL.replace(/\/$/, ''),
+    githubPublishTimeoutMs: data.GITHUB_PUBLISH_TIMEOUT_MS,
     cleanupRetentionDays: data.CLEANUP_RETENTION_DAYS,
     cleanupPreviewTtlMs: data.CLEANUP_PREVIEW_TTL_MINUTES * 60 * 1000,
     cleanupMaxCandidates: data.CLEANUP_MAX_CANDIDATES,

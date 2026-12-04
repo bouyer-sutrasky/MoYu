@@ -1,0 +1,7 @@
+capture: after
+viewport: 1440x900 light / 390x844 light / 1440x900 dark
+workbench entry buttons: 提 Issue 并开始 / 先讨论
+draft fields: 需求标题 / 需求正文 (shared by both entries)
+preview: organization + repository target, editable title/body, 发布到 GitHub 并开始
+published: Issue #501, 任务已排队
+discuss: 发布到 GitHub 并开始 visible; issue count unchanged before/after preview

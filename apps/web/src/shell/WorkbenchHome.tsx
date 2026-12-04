@@ -1,4 +1,4 @@
-import type { ConversationSummary, RepositorySummary } from '@moyu/contracts';
+import type { ConversationSummary, PublicationSummary, RepositorySummary } from '@moyu/contracts';
 
 import { Icon } from '../components/Icon';
 import {
@@ -70,14 +70,19 @@ export function WorkbenchHome({
   pendingCount,
   pendingHasMore,
   pendingLoading,
+  organization,
+  publications,
   onNewTask,
   onOpenConversation,
+  onOpenPublication,
   onViewAllPending,
   onRepositoryAction,
   repositoryActionBusy,
   repositoryActionError,
 }: {
   repository: RepositorySummary;
+  organization: { id: string; displayName: string } | null;
+  publications: PublicationSummary[];
   conversations: ConversationSummary[];
   conversationsLoading: boolean;
   /** Server-ordered pending tasks, independent of the loaded history page. */
@@ -85,8 +90,9 @@ export function WorkbenchHome({
   pendingCount: number;
   pendingHasMore: boolean;
   pendingLoading: boolean;
-  onNewTask: () => void;
+  onNewTask: (entry: 'publish' | 'discuss' | 'execute') => void;
   onOpenConversation: (conversationId: string) => void;
+  onOpenPublication: (publication: PublicationSummary) => void;
   onViewAllPending: () => void;
   onRepositoryAction: (action: 'wake' | 'sleep' | 'retry' | 'retry_stop' | 'prepare') => void;
   repositoryActionBusy: boolean;
@@ -118,10 +124,43 @@ export function WorkbenchHome({
             {repository.fullName.split('/').at(-1)}
           </h1>
           <div className={styles.homeActions}>
-            <button type="button" className={styles.primaryButton} onClick={onNewTask}>
-              <Icon name="plus" />
-              新建任务
-            </button>
+            {organization ? (
+              <>
+                <button
+                  type="button"
+                  className={styles.primaryButton}
+                  onClick={() => onNewTask('publish')}
+                  data-testid="new-published-task"
+                >
+                  <Icon name="work" />提 Issue 并开始
+                </button>
+                <button
+                  type="button"
+                  className={styles.secondaryButton}
+                  onClick={() => onNewTask('discuss')}
+                >
+                  先讨论
+                </button>
+              </>
+            ) : (
+              <>
+                <button
+                  type="button"
+                  className={styles.primaryButton}
+                  onClick={() => onNewTask('execute')}
+                >
+                  <Icon name="plus" />
+                  新建任务
+                </button>
+                <button
+                  type="button"
+                  className={styles.secondaryButton}
+                  onClick={() => onNewTask('discuss')}
+                >
+                  先讨论
+                </button>
+              </>
+            )}
           </div>
         </div>
         <div className={styles.homeArt} aria-hidden="true">
@@ -167,6 +206,41 @@ export function WorkbenchHome({
               {activation?.detail ?? failedPreparation?.detail}
             </p>
           ) : null}
+        </div>
+      ) : null}
+
+      {publications.length > 0 ? (
+        <div className={styles.publicationBannerList} aria-live="polite">
+          {publications
+            .filter(
+              (publication) => publication.state === 'publishing' || publication.state === 'failed',
+            )
+            .slice(0, 2)
+            .map((publication) => (
+              <div
+                key={publication.id}
+                className={styles.publicationBanner}
+                data-state={publication.state}
+              >
+                <div>
+                  <strong>
+                    {publication.state === 'publishing' ? '正在确认发布结果' : '发布尚未确认成功'}
+                  </strong>
+                  <p>
+                    {publication.state === 'publishing'
+                      ? '已提交到 GitHub，正在核对 Issue；刷新后仍会按同一请求继续核对。'
+                      : (publication.error ?? '确认失败后才开放重试。')}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  className={styles.secondaryButton}
+                  onClick={() => onOpenPublication(publication)}
+                >
+                  {publication.state === 'publishing' ? '查看进度' : '查看并重试'}
+                </button>
+              </div>
+            ))}
         </div>
       ) : null}
 

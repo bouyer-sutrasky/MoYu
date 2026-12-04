@@ -66,6 +66,27 @@ Cookie：https origin 使用 `__Host-moyu_session` 与 `__Host-moyu_bootstrap`�
 
 Web 缓存的隔离：草稿、附件草稿、通知去重与活动已读标记都以 owner id 分区/存储；换号会登出并重新加载页面，旧 SSE 连接随会话撤销关闭。普通成员仍可在 Work 使用「先讨论」，讨论数据仍按 owner 隔离。
 
+## 阶段 3 发布 Issue、独立任务与独立 PR
+
+阶段 3 在 `0029_panoramic_dakota_north` 增加私有的 `publication_operations`（发起账号、仓库、确认快照、请求 ID、远端 Issue 身份、本地会话/任务、状态与错误）和内部的 `published_task_links`（仓库/Issue/PR 数字 ID、链接、PR head SHA、作者与任务/会话对应关系），并给 `organization_publications` 增加 Issue/PR 数字 ID、PR 作者和机器人身份字段。发布状态 `published` 表示 Issue 已存在但还没有 PR；团队动态按 Issue 聚合，PR 未出现时 `status='published'`。
+
+| 接口 | 请求 | 响应/约束 |
+| --- | --- | --- |
+| POST /api/v1/organizations/:id/publications | `{repositoryId,clientRequestId,title,body,baseBranch,model?,sourceConversationId?}` | 组织成员可发布自己的快照；`repositoryId` 必须是该组织已绑定的共享仓库。`clientRequestId` 是幂等键：相同 payload 返回同一行，不同 payload 409。事务先保存发起账号、仓库、标题/正文快照、请求 ID；随后用绑定仓库的机器人安装身份创建 Issue，保存远端数字 ID/编号/链接后，**在同一事务**创建私人会话、任务、首条消息和 `deliveries` 行，再沿 dispatcher → Bridge → Superagent 执行。返回 202 的 `publication` 可能仍是 `publishing`，表示远端结果未确认。 |
+| GET /api/v1/publications/:id | 无 | 仅发起账号可读；其他账号 404。`state=publishing` 表示正在核对（断线/刷新后继续核对），`failed` 才是确认失败并开放重试；返回 Issue 编号/URL/数字 ID、私人会话与任务 id。 |
+| GET /api/v1/publications?repositoryId=&limit= | 无 | 当前账号最近的发布请求，用于刷新后恢复「正在确认发布结果」横幅。 |
+| POST /api/v1/publications/:id/retry | 无 | 仅发起账号且仅 `failed` 时重置为 `publishing`；`publishing`/`published` 幂等返回原状态。重试前先按请求标记在仓库中查找已创建的 Issue，远端已成功时不会创建第二个。 |
+| GET /api/v1/organizations/:id/activity | 同阶段 2 | 只读已发布投影；新增 `issue.id`、`pullRequest.id` 与 `status='published'`（Issue 已发布、PR 尚未上报）。不 join 私人会话、任务、消息或附件。 |
+
+发布语义：
+
+- 两个入口（「提 Issue 并开始」「先讨论」）共用当前账号在同一仓库的私人任务草稿（浏览器按 owner+repository 分区）；只有点击「发布到 GitHub 并开始」才把编辑后的标题/正文作为确认快照提交。讨论期间不创建任何 GitHub 对象，私人消息和附件留在原讨论任务。
+- 机器人身份：设置 `GITHUB_APP_ID` + `GITHUB_APP_PRIVATE_KEY_PATH`（可选 `GITHUB_APP_SLUG`）时通过 App installation token 创建 Issue 并记录 App 身份；未配置时使用部署的专用 `gh` 账号作为显式回退，实际作者随 Issue 响应保存，不冒充 App 安装身份。
+- PR 由执行 runtime 的单一入口创建；平台在 `artifact.created` 到达时写入 PR 映射并把编号/链接投影到团队动态，随后用 GitHub API 回填 PR 数字 ID、完整 head SHA 和作者。平台自己不推任务分支、不重复开 PR。
+- 共享仓库的 `ticket.imported` 先按 `(repository, kind, remote number)` 查 `published_task_links`；命中已知发布对象时只关联到该任务，不按仓库 owner 或 PR 正文署名新建第二个人任务。未命中的共享导入继续保持阶段 2 的跳过策略；个人仓库保留原单 owner 导入语义。
+- 远端创建成功但本地写回中断：Issue 正文末尾有不可见的 `moyu-publish:<operationId>` 标记；下一次核对先按该标记查找已有 Issue，再补齐本地任务/投递，不会重复创建。网络超时/5xx 保持 `publishing`，只有明确的 4xx 才进入 `failed`。
+- 凭据留在受控服务：App 私钥路径与 installation token 只在 API 进程内使用，浏览器只提交标题/正文等快照字段。
+
 ## 仓库、任务与消息
 
 | 接口 | 主要字段与语义 |

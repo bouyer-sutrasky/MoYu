@@ -1,0 +1,40 @@
+{
+  "ranAt": "2026-12-04T14:03:15.120Z",
+  "baseUrl": "http://localhost:4330",
+  "rpId": "localhost",
+  "browser": "Chromium (Playwright) + CDP virtual authenticator",
+  "virtualAuthenticatorOnly": true,
+  "checks": {
+    "publicHttps": true,
+    "initialSetupPage": true,
+    "firstBinding": true,
+    "setupClosedAfterBinding": true,
+    "sessionCookieAttributes": true,
+    "refreshKeepsLogin": true,
+    "fiveAccountBrowserLogin": true,
+    "setupEntryClosed": true,
+    "enableLoginVerification": true,
+    "passkeyLogin": true,
+    "challengeReplayRejected": true,
+    "adminUnlock": true,
+    "addPasskey": true,
+    "revokePasskey": true,
+    "lastPasskeyProtected": true,
+    "sseConnected": true,
+    "attachmentBeforeRevocation": true,
+    "revokeSession": true,
+    "revocationClosesSse": true,
+    "attachmentAfterRevocation": true,
+    "revokedSessionFallsBackToLogin": true,
+    "logout": true,
+    "recoveryCode": true,
+    "recoveryRegistration": true
+  },
+  "screenshots": [
+    "docs/evidence/m2/after-desktop-light.png",
+    "docs/evidence/m2/after-desktop-dark.png",
+    "docs/evidence/m2/after-mobile-light.png",
+    "docs/evidence/m2/after-mobile-dark.png"
+  ],
+  "note": "The CDP virtual authenticator is automation evidence only. No real hardware passkey was registered in this run."
+}

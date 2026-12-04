@@ -22,6 +22,8 @@ const EXPECTED_TABLES = [
   'organizations',
   'owners',
   'passkey_credentials',
+  'publication_operations',
+  'published_task_links',
   'repositories',
   'repository_audit_events',
   'repository_instances',

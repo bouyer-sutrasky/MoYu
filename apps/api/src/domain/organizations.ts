@@ -278,6 +278,7 @@ function toActivityStatus(state: string): TeamActivityData['items'][number]['sta
       return 'merged';
     case 'closed':
       return 'closed';
+    case 'published':
     default:
       return 'published';
   }
@@ -363,6 +364,7 @@ export async function listTeamActivity(
     return {
       id: publication.id,
       issue: {
+        id: publication.issueId,
         number: publication.issueNumber,
         url: publication.issueUrl,
         title: publication.issueTitle,
@@ -371,6 +373,7 @@ export async function listTeamActivity(
       pullRequest:
         publication.prNumber !== null && publication.prUrl !== null
           ? {
+              id: publication.prId,
               number: publication.prNumber,
               url: publication.prUrl,
               state: publication.prState as 'open' | 'merged' | 'closed',
