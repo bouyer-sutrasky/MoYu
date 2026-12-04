@@ -147,7 +147,8 @@ external_key)`；`0028` 增加不暴露给客户端的 `task_links.routing_targe
 - 个人仓库原位转为共享时，绑定接口用该仓库自己的 Bridge 凭据调用 Runtime
   `POST /bridge/v1/mode`，确认其已持久化共享模式后才更新数据库；凭据解析、连接或确认
   失败返回 409，绑定不生效、成员访问保持关闭。尚无 Runtime 行的首次绑定只创建
-  `provisioning` 且不绑定组织的待定行，Runtime 就绪后再次绑定才开放。Runtime 重启时从
+  `provisioning` 且不绑定组织的待行，团队页显示“待启动共享仓库”并提供仓库管理入口；
+  Runtime 就绪后再次绑定确认才开放，成员在此之前看不到仓库。Runtime 重启时从
   Store KV 恢复该标志，在 Bridge 和后台工作开始前生效。共享模式不可降级；切换后旧的
   `meta.sharedRepository=false` Trigger 也执行账号检查。
 - 完成上述构建与回归、真实 PostgreSQL 迁移/恢复演练和五账号浏览器验收后，才允许打开生产
@@ -179,7 +180,7 @@ external_key)`；`0028` 增加不暴露给客户端的 `task_links.routing_targe
 | `pnpm test:e2e`（阶段 1 回归） | 通过：首次绑定、五账号登录、Passkey、管理员解锁、会话撤销关闭 SSE、附件失效与定向恢复 |
 
 细节见 `docs/evidence/org-collab/stage-2/README.md` 与 `VERIFICATION.md`，运行制品位于
-`docs/evidence/org-collab/stage-2/run-20261204T063348/`。Before 使用阶段 1 基线真实构建，
+`docs/evidence/org-collab/stage-2/run-20261204T121815/`。Before 使用阶段 1 基线真实构建，
 After 使用本阶段构建；两者都连接隔离数据库。
 
 ## 未验证项

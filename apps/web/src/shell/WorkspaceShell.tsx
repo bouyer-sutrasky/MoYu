@@ -2391,6 +2391,7 @@ export function WorkspaceShell({
                     adminUnlocked={adminUnlocked}
                     onAdminUnlock={() => ensureAdminUnlocked('绑定共享仓库')}
                     onRepositoryBound={() => void loadRepositories(true)}
+                    onOpenRepositories={openRepositories}
                     onOpenActivity={openOrganizationActivity}
                     targetActivityId={route.activityId ?? null}
                     onSessionLost={onSessionLost}

@@ -45,6 +45,7 @@ export function TeamActivityPage({
   adminUnlocked,
   onAdminUnlock,
   onRepositoryBound,
+  onOpenRepositories,
   onOpenActivity,
   targetActivityId,
   onSessionLost,
@@ -54,6 +55,8 @@ export function TeamActivityPage({
   onAdminUnlock: () => Promise<boolean>;
   /** Refresh the shell's repository list after the shared repo is bound. */
   onRepositoryBound: () => void;
+  /** Opens the existing repository management surface to start a pending instance. */
+  onOpenRepositories: () => void;
   /** Writes the row's in-app location into the address. */
   onOpenActivity: (activityId: string) => void;
   /** Row to restore from the address after login or refresh. */
@@ -75,6 +78,18 @@ export function TeamActivityPage({
   const [binding, setBinding] = useState(false);
   const [bindError, setBindError] = useState<string | null>(null);
   const [bindNotice, setBindNotice] = useState<string | null>(null);
+  const [pendingTarget, setPendingTarget] = useState<string | null>(null);
+
+  // Keep the pending target across a visit to repository management, so the
+  // administrator can return and confirm without retyping it.
+  useEffect(() => {
+    if (!selectedId) return;
+    const stored = sessionStorage.getItem(`moyu:pending-binding:${selectedId}`);
+    if (stored) {
+      setPendingTarget(stored);
+      setFullName(stored);
+    }
+  }, [selectedId]);
   const [unlocking, setUnlocking] = useState(false);
   const organizationsRequestRef = useRef(0);
   const activityRequestRef = useRef(0);
@@ -211,8 +226,26 @@ export function TeamActivityPage({
       setOrganizations((current) =>
         current.map((item) => (item.id === result.organization.id ? result.organization : item)),
       );
-      setBindNotice(`已绑定共享仓库 ${result.organization.repository?.fullName ?? value}。`);
+      const repository = result.organization.repository;
+      if (!repository) {
+        // The server registered a provisioning row; keep the target so the
+        // administrator can start it and confirm the binding afterwards.
+        setPendingTarget(value);
+        sessionStorage.setItem(`moyu:pending-binding:${target.id}`, value);
+        setBindNotice(
+          `已登记 ${value} 为待启动共享仓库。请先在“仓库管理”启动 Runtime，再回到本页再次绑定确认。`,
+        );
+        onRepositoryBound();
+        return;
+      }
+      setPendingTarget(null);
+      sessionStorage.removeItem(`moyu:pending-binding:${target.id}`);
       setFullName('');
+      setBindNotice(
+        repository.status === 'active'
+          ? `已绑定共享仓库 ${repository.fullName}。`
+          : `共享模式已确认；共享仓库 ${repository.fullName} 等待 Runtime 启动。`,
+      );
       onRepositoryBound();
       await loadActivity(target.id, true);
     } catch (caught) {
@@ -391,9 +424,23 @@ export function TeamActivityPage({
               </p>
             ) : null}
             {bindNotice ? (
-              <p className={styles.teamNotice} role="status">
-                {bindNotice}
-              </p>
+              <div
+                className={styles.teamNotice}
+                role="status"
+                data-binding-state={pendingTarget ? 'pending' : 'bound'}
+              >
+                <p>{bindNotice}</p>
+                {pendingTarget ? (
+                  <button
+                    type="button"
+                    className={styles.secondaryButton}
+                    onClick={onOpenRepositories}
+                  >
+                    <Icon name="repository" size={15} />
+                    打开仓库管理
+                  </button>
+                ) : null}
+              </div>
             ) : null}
           </section>
 

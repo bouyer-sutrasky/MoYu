@@ -12,6 +12,7 @@
  */
 import { execFileSync, spawn } from 'node:child_process';
 import { randomBytes, randomUUID } from 'node:crypto';
+import { once } from 'node:events';
 import { createServer } from 'node:http';
 import { chmodSync } from 'node:fs';
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
@@ -279,6 +280,84 @@ async function seedPublication(databaseUrl) {
   }
 }
 
+/**
+ * A minimal machine runtime for the binding path: the supervisor wakes the
+ * pending repository row and the Bridge confirms shared mode. It deliberately
+ * does not execute tasks; the stage-2 checks stop at the shared repository.
+ */
+async function startFakeRuntime(databaseUrl) {
+  const bridgeToken = 'stage2-repository-bridge-token-0123456789';
+  const supervisorToken = 'stage2-supervisor-token-0123456789';
+  const db = new Client({ connectionString: databaseUrl });
+  await db.connect();
+  const bridge = createServer((request, response) => {
+    if (request.headers.authorization !== `Bearer ${bridgeToken}`) {
+      response.writeHead(401).end();
+      return;
+    }
+    if (request.method === 'POST' && request.url === '/bridge/v1/mode') {
+      response.setHeader('content-type', 'application/json');
+      response.end(JSON.stringify({ sharedRepository: true }));
+      return;
+    }
+    response.setHeader('content-type', 'application/json');
+    response.end(JSON.stringify({ ok: true, configured: true }));
+  });
+  bridge.listen(0, '127.0.0.1');
+  await once(bridge, 'listening');
+  const bridgePort = bridge.address().port;
+
+  const supervisor = createServer((request, response) => {
+    if (request.headers.authorization !== `Bearer ${supervisorToken}`) {
+      response.writeHead(401).end();
+      return;
+    }
+    const match = request.url?.match(/^\/control\/v1\/instances\/([^/]+)\/wake$/);
+    if (request.method === 'POST' && match) {
+      const repositoryId = decodeURIComponent(match[1]);
+      void (async () => {
+        await db.query(
+          `update repositories set bridge_url = $2, bridge_credential_ref = $3, status = 'active', updated_at = now()
+             where id = $1`,
+          [repositoryId, `http://127.0.0.1:${bridgePort}`, 'STAGE2_REPO_BRIDGE_TOKEN'],
+        );
+        await db.query(
+          `insert into repository_instances (repository_id, state, desired_state, reason_code, last_health_at, last_started_at)
+           values ($1, 'online', 'online', 'listening', now(), now())
+           on conflict (repository_id) do update set state = 'online', desired_state = 'online',
+             reason_code = 'listening', last_health_at = now(), last_started_at = now(), updated_at = now()`,
+          [repositoryId],
+        );
+      })()
+        .catch(() => {})
+        .finally(() => {
+          response.setHeader('content-type', 'application/json');
+          response.end(
+            JSON.stringify({
+              data: { accepted: true, duplicate: false, instance: { state: 'online' } },
+            }),
+          );
+        });
+      return;
+    }
+    response.setHeader('content-type', 'application/json');
+    response.end(JSON.stringify({ data: { accepted: true, duplicate: false } }));
+  });
+  supervisor.listen(0, '127.0.0.1');
+  await once(supervisor, 'listening');
+  return {
+    bridgeUrl: `http://127.0.0.1:${bridgePort}`,
+    supervisorUrl: `http://127.0.0.1:${supervisor.address().port}`,
+    bridgeToken,
+    supervisorToken,
+    close: async () => {
+      await db.end();
+      await new Promise((resolve) => bridge.close(resolve));
+      await new Promise((resolve) => supervisor.close(resolve));
+    },
+  };
+}
+
 async function startApi({ port, databaseUrl, webDist, cwd = repoRoot, extraEnv = {} }) {
   const log = [];
   const api = spawn(process.execPath, ['apps/api/dist/server.js'], {
@@ -337,6 +416,7 @@ async function main() {
   let after;
   let before;
   let chat;
+  let fakeRuntime;
   let browser;
   const checks = {};
   try {
@@ -351,6 +431,7 @@ async function main() {
 
     process.stdout.write('step: fake chat ready\n');
     chat = await startFakeChat(chatSocket);
+    fakeRuntime = await startFakeRuntime(afterDatabase.url);
     after = await startApi({
       port: afterPort,
       databaseUrl: afterDatabase.url,
@@ -359,6 +440,9 @@ async function main() {
         MOYU_CHAT_SOCKET: chatSocket,
         GITHUB_CLI: path.join(workDir, 'gh'),
         ARTIFACT_STORAGE_DIR: artifactDir,
+        SUPERVISOR_URL: fakeRuntime.supervisorUrl,
+        SUPERVISOR_TOKEN: fakeRuntime.supervisorToken,
+        STAGE2_REPO_BRIDGE_TOKEN: fakeRuntime.bridgeToken,
       },
     });
     browser = await chromium.launch({ headless: true });
@@ -411,6 +495,54 @@ async function main() {
     await adminPage.locator('#team-repository-fullname').waitFor({ timeout: 25_000 });
     checks.adminUnlock = true;
     await adminPage.locator('#team-repository-fullname').fill('acme/widgets');
+    await adminPage.getByRole('button', { name: '绑定仓库' }).click();
+    // First binding only registers a provisioning target; members must not see
+    // it until the instance starts and the administrator confirms again.
+    await adminPage.getByText('待启动共享仓库').waitFor({ timeout: 15_000 });
+    checks.repositoryBindingPending = true;
+    assert(
+      (await adminPage.locator('#team-repository-fullname').inputValue()) === 'acme/widgets',
+      'pending binding cleared the target repository name',
+    );
+    await screenshot(adminPage, 'after-team-binding-pending-desktop-light.png');
+
+    const pendingMemberContext = await browser.newContext({
+      viewport: { width: 1200, height: 820 },
+      locale: 'zh-CN',
+    });
+    const pendingMemberPage = await pendingMemberContext.newPage();
+    await login(pendingMemberPage, afterBase, 'Xero-Blip');
+    const pendingMemberRepos = await json(pendingMemberPage, '/api/v1/repositories');
+    assert(
+      !pendingMemberRepos.body.data.repositories.some(
+        (repository) => repository.fullName === 'acme/widgets',
+      ),
+      'member saw the shared repository before Runtime confirmation',
+    );
+    checks.pendingMemberInvisible = true;
+    await pendingMemberContext.close();
+
+    // Start the pending runtime through the normal repository management entry.
+    await adminPage.getByRole('button', { name: '打开仓库管理' }).click();
+    await adminPage.getByRole('heading', { name: '仓库', exact: true }).waitFor();
+    const wakeResponse = adminPage.waitForResponse(
+      (response) =>
+        response.url().includes('/wake') && response.request().method() === 'POST' && response.ok(),
+      { timeout: 15_000 },
+    );
+    await adminPage.getByRole('button', { name: '唤醒实例' }).first().click();
+    await wakeResponse;
+    checks.pendingRuntimeStarted = true;
+
+    // Return to Team: the pending target is retained and the second bind now
+    // confirms shared mode before members see the repository.
+    await adminPage.getByRole('button', { name: '团队动态' }).click();
+    await adminPage.getByRole('heading', { name: '团队动态' }).waitFor();
+    await adminPage.locator('#team-repository-fullname').waitFor();
+    assert(
+      (await adminPage.locator('#team-repository-fullname').inputValue()) === 'acme/widgets',
+      'pending target was not retained across repository management',
+    );
     await adminPage.getByRole('button', { name: '绑定仓库' }).click();
     await adminPage.getByText('已绑定共享仓库 acme/widgets').waitFor({ timeout: 15_000 });
     checks.repositoryBinding = true;
@@ -847,6 +979,7 @@ async function main() {
         'after-admin-locked-desktop-light.png',
         'after-admin-drawer-mobile-light.png',
         'after-team-unbound-desktop-light.png',
+        'after-team-binding-pending-desktop-light.png',
         'after-team-bound-desktop-light.png',
         'after-admin-chat-desktop-light.png',
         'after-switch-member-desktop-light.png',
@@ -871,6 +1004,7 @@ async function main() {
     await browser?.close().catch(() => {});
     await stopApi(after?.api);
     await stopApi(before?.api);
+    await fakeRuntime?.close().catch(() => {});
     chat?.closeAllConnections?.();
     await new Promise((resolve) => {
       if (!chat) return resolve();
