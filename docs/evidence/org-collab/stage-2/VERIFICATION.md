@@ -11,7 +11,7 @@ Playwright 1.56.1 Chromium + CDP 虚拟认证器。基线：
 | `pnpm build` | 通过：Web、API、dispatcher、supervisor 全部构建 |
 | `pnpm test:integration` | 通过：db 68、API 181、dispatcher 128（1 skip）、supervisor 4，全部在真实 PostgreSQL |
 | `node scripts/e2e-stage2.mjs` | 通过：见 `docs/evidence/org-collab/stage-2/`，19 张桌面/手机、浅色/深色 Before/After 截图与 `e2e-result.json` |
-| 固定上游 runtime 回归 | 通过：应用前 0001..0032 跑 `pnpm exec vitest run tests/core-engine.spec.ts tests/bridge-control.spec.ts`（143）；应用 0033 后跑同两文件加 `tests/runtime-accounts.spec.ts`（149），含真实 Bridge→生产 Runtime→目标工单 Input，见 `attach-owner-runtime.txt` |
+| 固定上游 runtime 回归 | 通过：应用前 0001..0032 跑 `pnpm exec vitest run tests/core-engine.spec.ts tests/bridge-control.spec.ts`（143）；应用 0033 后跑同两文件加 `tests/runtime-accounts.spec.ts`（150），含真实 Bridge→生产 Runtime→目标工单 Input，见 `attach-owner-runtime.txt` |
 | `pnpm test:e2e`（阶段 1 回归，隔离数据库与本地回环） | 通过：首次绑定、五账号登录、Passkey 开启与登录、管理员解锁、会话撤销关闭 SSE、撤销后附件 401、登出与定向恢复等检查全部为 true |
 
 ## 新增/修改测试覆盖
@@ -62,6 +62,17 @@ Playwright 1.56.1 Chromium + CDP 虚拟认证器。基线：
   再授权清退 0026 数据，然后 0027 → 0026；阶段 1 停点保留 0025。回退命令块用
   `set -euo pipefail` + `&&`，0027 失败不会继续 0026。
 
+第九轮复审回归（启动/绑定接入与重启恢复）：
+
+- Runtime 启动时从 Store KV `shared-repository`（或 `MOYU_SHARED_REPOSITORY=1`）恢复共享模式，
+  在 Bridge/后台工作开始前生效；`setSharedRepositoryMode(true)` 同时持久化。生产 Runtime
+  回归预置持久化标志、不发送任何共享投递，直接验证旧个人标记 Trigger 被拒绝，并验证同账号
+  操作仍新增 Input。
+- 组织原位绑定在更新数据库前调用 Runtime `POST /bridge/v1/mode` 确认并 latch 共享模式；
+  无法连接或未确认时 409，组织绑定回滚、共享访问保持关闭。API 集成回归覆盖成功确认与
+  离线拒绝。
+- Bridge 的 latch 移到准入/唯一性/仓库校验之后，被拒绝的投递不再改变进程模式。
+
 第八轮复审回归（模式切换与旧 Bridge 兼容）：
 
 - Runtime 共享模式改为实例级永久 latch：首个 `sharedRepository=true` 投递（或部署调用
@@ -79,7 +90,7 @@ Playwright 1.56.1 Chromium + CDP 虚拟认证器。基线：
   owner 的目标投影出现后回执成功。回归覆盖“回执先于目标解析”、跨账号拒绝和同账号成功。
 - Bridge 定向收件区分实例：共享实例（`sharedRepository=true`）拒绝非 workspace/不同 actor；
   旧单 owner 实例（false/省略）保留 GitHub 工单续写。Bridge 契约回归同时覆盖两种实例。
-- 固定上游日志补齐应用前 0001..0032 的 143 项契约测试与应用后 0001..0033 的 149 项测试，
+- 固定上游日志补齐应用前 0001..0032 的 143 项契约测试与应用后 0001..0033 的 150 项测试，
   含真实 Bridge→生产 Runtime：个人仓库 `sharedRepository=false` 的目标 GitHub 工单新增
   Input，共享实例跨账号目标 403 且 Input 不变；并记录全量 patch 应用和 typecheck。
 - 头像换号先断言旧的非空头像是已加载图片（`complete && naturalWidth > 0`），再在换号后断言
@@ -94,7 +105,7 @@ Playwright 1.56.1 Chromium + CDP 虚拟认证器。基线：
   输入/订阅/停止，同账号保持可用。真实 Runtime 装配回归 `tests/runtime-accounts.spec.ts`
   覆盖同仓两账号的收件 fanout 与 stop，`tests/bridge-control.spec.ts` 覆盖定向收件拒绝；
   `core-engine` 覆盖 attach。证据 `attach-owner-runtime.txt` 先记录 0001..0032 的基线
-  143 项契约测试，再记录 0001..0033 全量应用、typecheck 与 149 项上游测试。
+  143 项契约测试，再记录 0001..0033 全量应用、typecheck 与 150 项上游测试。
 - 转交决定把未解析目标放在不暴露的 `task_links.routing_target_ticket_id`（0028）。直接拒绝、
   迟到目标、已有旧投影三种情况都会清除 `targetTicketId`/`targetTaskId`/`targetTitle`/
   `reason.values.ticket` 并把结果改为 `not_accepted`；后续 runtime 回执 409、routed 通知因

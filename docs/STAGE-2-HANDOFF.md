@@ -144,10 +144,10 @@ external_key)`；`0028` 增加不暴露给客户端的 `task_links.routing_targe
   GitHub-origin 的 Web 续接在阶段 3 建立远端对象→账号映射前保持关闭，不能以成员可访问仓库
   作为归属证明。dispatcher 只对共享仓库发送 `sharedRepository=true`；个人仓库省略该字段，
   旧 strict Bridge 继续接收旧合同并保留 GitHub 工单续写。共享实例必须运行含 0033 的构建。
-- 个人仓库原位转为共享前，必须先把该 Runtime 置为共享模式（收到首个
-  `sharedRepository=true` 投递，或部署时调用 `Runtime.setSharedRepositoryMode(true)`）；
-  该模式永久 latched，切换后旧的 `meta.sharedRepository=false` Trigger 也执行账号检查。
-  在共享模式生效前不得开放成员访问。
+- 个人仓库原位转为共享时，绑定接口会先调用 Runtime `POST /bridge/v1/mode`，确认其已
+  latch 并持久化共享模式后才更新数据库；连接失败或确认失败返回 409，绑定不生效、成员
+  访问保持关闭。Runtime 升级重启时从 Store KV 恢复该标志，在 Bridge 和后台工作开始前生效。
+  共享模式不可降级；切换后旧的 `meta.sharedRepository=false` Trigger 也执行账号检查。
 - 完成上述构建与回归、真实 PostgreSQL 迁移/恢复演练和五账号浏览器验收后，才允许打开生产
   `AUTH_ACCOUNTS_ENABLED`。
 

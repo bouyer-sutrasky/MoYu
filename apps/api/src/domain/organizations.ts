@@ -95,6 +95,37 @@ export async function toOrganizationSummary(
   };
 }
 
+/** Confirms the live Runtime latched shared-account mode before the database opens member access. */
+async function confirmRuntimeSharedMode(
+  config: ApiConfig,
+  repository: { fullName: string; bridgeUrl: string | null },
+): Promise<void> {
+  if (!repository.bridgeUrl) {
+    throw ApiProblem.conflict('该仓库尚未绑定 Runtime；先启动并确认共享模式，再绑定为组织仓库');
+  }
+  if (!config.bridgeToken) {
+    throw ApiProblem.conflict('服务器未配置 Runtime Bridge 凭据，无法确认共享模式');
+  }
+  let response: Response;
+  try {
+    response = await fetch(`${repository.bridgeUrl.replace(/\/$/, '')}/bridge/v1/mode`, {
+      method: 'POST',
+      headers: {
+        authorization: `Bearer ${config.bridgeToken}`,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({ sharedRepository: true }),
+      signal: AbortSignal.timeout(5_000),
+    });
+  } catch {
+    throw ApiProblem.conflict('无法连接 Runtime 确认共享模式；共享访问保持关闭');
+  }
+  const body = (await response.json().catch(() => null)) as { sharedRepository?: boolean } | null;
+  if (!response.ok || body?.sharedRepository !== true) {
+    throw ApiProblem.conflict('Runtime 未确认共享模式；共享访问保持关闭');
+  }
+}
+
 export interface BindOrganizationRepositoryInput {
   config: ApiConfig;
   database: Database;
@@ -181,6 +212,7 @@ export async function bindOrganizationRepository(
       ) {
         throw ApiProblem.conflict('仓库名对应的 GitHub 数字 ID 与本地记录不一致');
       }
+      await confirmRuntimeSharedMode(config, existing);
       await transaction
         .update(repositories)
         .set({

@@ -9,7 +9,7 @@ $ pnpm exec vitest run tests/core-engine.spec.ts tests/bridge-control.spec.ts
       Tests  143 passed (143)
 
 # AFTER 0033 (patches 0001..0033)
-# Contract: instance shared mode latches permanently; explicit attach, intake fanout/wake and stop decisions enforce it; shared targetTicketId receive rejects unconfirmable origins; an old queued Trigger carrying the personal marker cannot regain the exemption after the switch. Legacy personal deliveries omit sharedRepository and keep GitHub-origin continuation.
+# Contract: shared mode is persisted in the Store KV and restored before background work; binding can latch it through POST /bridge/v1/mode; rejected deliveries do not latch. Explicit attach, intake fanout/wake and stop decisions enforce the instance mode; an old queued Trigger carrying the personal marker cannot regain the exemption after the switch. Legacy personal deliveries omit sharedRepository.
 $ for p in patches/*.patch; do git apply --check "$p" && git apply "$p"; done
 ALL_APPLIED
 $ pnpm typecheck
@@ -18,12 +18,12 @@ $ pnpm exec vitest run tests/core-engine.spec.ts tests/bridge-control.spec.ts te
 
  RUN  v4.1.8 /tmp/sa-patch
 
- ✓ tests/core-engine.spec.ts (114 tests) 282ms
- ✓ tests/bridge-control.spec.ts (33 tests) 466ms
- ✓ tests/runtime-accounts.spec.ts (2 tests) 296ms
+ ✓ tests/core-engine.spec.ts (114 tests) 292ms
+ ✓ tests/bridge-control.spec.ts (33 tests) 458ms
+ ✓ tests/runtime-accounts.spec.ts (3 tests) 370ms
 
  Test Files  3 passed (3)
-      Tests  149 passed (149)
-   Start at  15:15:16
-   Duration  1.62s (transform 1.46s, setup 0ms, import 2.34s, tests 1.04s, environment 0ms)
+      Tests  150 passed (150)
+   Start at  15:33:52
+   Duration  1.73s (transform 1.74s, setup 0ms, import 2.46s, tests 1.12s, environment 0ms)
 

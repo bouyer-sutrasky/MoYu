@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { chmodSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { createServer, type Server } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -48,6 +49,8 @@ interface Harness {
 let testDatabase: TestDatabase;
 let harness: Harness;
 let ghDir = '';
+let modeBridge: Server;
+let modeCalls: { authorization: string | undefined; body: string }[] = [];
 
 function envelope(body: unknown): unknown {
   return (body as { data?: unknown }).data;
@@ -110,6 +113,22 @@ beforeAll(async () => {
   const memberB = byLogin.get('Rikkanary');
   if (!admin || !memberA || !memberB) throw new Error('fixed accounts were not seeded');
 
+  modeCalls = [];
+  modeBridge = createServer((request, response) => {
+    let body = '';
+    request.on('data', (chunk: Buffer) => {
+      body += chunk.toString('utf8');
+    });
+    request.on('end', () => {
+      modeCalls.push({ authorization: request.headers.authorization, body });
+      response.writeHead(200, { 'content-type': 'application/json' });
+      response.end(JSON.stringify({ sharedRepository: true }));
+    });
+  });
+  await new Promise<void>((resolve) => modeBridge.listen(0, '127.0.0.1', resolve));
+  const address = modeBridge.address();
+  if (!address || typeof address === 'string') throw new Error('mode Bridge failed to listen');
+
   // A row the binding endpoint adopts in place: same repository row and
   // instance identity, now shared through the organisation.
   const [repository] = await database
@@ -120,7 +139,7 @@ beforeAll(async () => {
       githubRepositoryId: 900,
       defaultBranch: 'main',
       status: 'active',
-      bridgeUrl: 'http://127.0.0.1:9',
+      bridgeUrl: `http://127.0.0.1:${address.port}`,
       bridgeCredentialRef: 'TEST_BRIDGE_TOKEN',
     })
     .returning();
@@ -135,6 +154,7 @@ beforeAll(async () => {
     WEBAUTHN_RP_ID: '127.0.0.1',
     GITHUB_CLI: writeFakeGh(ghDir),
     AUTH_ACCOUNTS_ENABLED: 'true',
+    BRIDGE_TOKEN: 'organization-mode-bridge-token-0123456789',
   });
 
   process.env.MOYU_CHAT_SOCKET = join(ghDir, 'missing-chat.sock');
@@ -170,6 +190,7 @@ beforeAll(async () => {
 
 afterAll(async () => {
   await harness?.app.close();
+  await new Promise<void>((resolve) => modeBridge?.close(() => resolve()));
   await testDatabase?.drop();
   if (ghDir) rmSync(ghDir, { recursive: true, force: true });
 });
@@ -232,6 +253,18 @@ describe('organisation workspace, binding and private-data isolation', () => {
   });
 
   it('requires an unlocked administrator and a GitHub organisation to bind', async () => {
+    const liveBridge = `http://127.0.0.1:${(modeBridge.address() as { port: number }).port}`;
+    await harness.database
+      .update(repositories)
+      .set({ bridgeUrl: 'http://127.0.0.1:9' })
+      .where(eq(repositories.id, harness.repositoryId));
+    // Unconfirmed Runtime mode keeps member access closed.
+    expect((await bind('sutrasky', 'acme/widgets')).statusCode).toBe(409);
+    await harness.database
+      .update(repositories)
+      .set({ bridgeUrl: liveBridge })
+      .where(eq(repositories.id, harness.repositoryId));
+
     const locked = await bind('sutrasky:locked', 'acme/widgets');
     expect(locked.statusCode).toBe(403);
     const member = await bind('Xero-Blip', 'acme/widgets');
@@ -257,8 +290,16 @@ describe('organisation workspace, binding and private-data isolation', () => {
     expect(row?.organizationId).toBe(harness.organizationId);
     // Binding adopts the existing row; it must not drop the existing runtime
     // bridge, which is what keeps the same instance serving all five accounts.
-    expect(row?.bridgeUrl).toBe('http://127.0.0.1:9');
+    expect(row?.bridgeUrl).toBe(
+      `http://127.0.0.1:${(modeBridge.address() as { port: number }).port}`,
+    );
     expect(row?.bridgeCredentialRef).toBe('TEST_BRIDGE_TOKEN');
+    expect(modeCalls).toContainEqual(
+      expect.objectContaining({
+        authorization: 'Bearer organization-mode-bridge-token-0123456789',
+        body: JSON.stringify({ sharedRepository: true }),
+      }),
+    );
 
     // Re-binding the same verified repository is idempotent.
     expect((await bind('sutrasky', 'acme/widgets')).statusCode).toBe(200);
