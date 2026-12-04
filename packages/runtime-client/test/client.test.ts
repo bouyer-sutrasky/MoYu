@@ -205,7 +205,7 @@ describe('M4 execution-control calls', () => {
     });
   });
 
-  it('passes targetTicketId through a trigger request', async () => {
+  it('passes targetTicketId and both repository modes through a trigger request', async () => {
     let body: Record<string, unknown> = {};
     const client = new RuntimeBridgeClient({
       baseUrl: 'http://127.0.0.1:3190',
@@ -221,7 +221,7 @@ describe('M4 execution-control calls', () => {
       }) as typeof fetch,
     });
 
-    await client.trigger({
+    const base = {
       triggerId: 'workspace:message-1',
       conversationId: '00000000-0000-4000-8000-000000000001',
       messageId: '00000000-0000-4000-8000-000000000002',
@@ -235,9 +235,13 @@ describe('M4 execution-control calls', () => {
         baseBranch: 'main',
         baseCommit: 'a'.repeat(40),
         model: null,
-        mode: 'discuss',
+        mode: 'discuss' as const,
       },
-    });
+    };
+    await client.trigger({ ...base, sharedRepository: false });
+    expect(body.sharedRepository).toBe(false);
+    await client.trigger({ ...base, sharedRepository: true });
+    expect(body.sharedRepository).toBe(true);
     expect(body.targetTicketId).toBe('ticket-1');
     expect((body.executionSpec as Record<string, unknown>).mode).toBe('discuss');
   });

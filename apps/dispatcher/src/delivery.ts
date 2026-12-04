@@ -427,15 +427,13 @@ export async function deliverOnce(
       actor: { id: detail.ownerId, name: detail.ownerName },
       text: detail.body,
       at: detail.createdAt.toISOString(),
+      // The Runtime uses this to choose legacy single-owner vs shared-account
+      // intake rules for every delivery, not only target continuation.
+      sharedRepository: detail.organizationId !== null,
       // An imported GitHub conversation continues its existing ticket; every
       // other conversation opens its own workspace ticket.
       ...(detail.conversationSource === 'github' && detail.taskUpstreamTicketId
-        ? {
-            targetTicketId: detail.taskUpstreamTicketId,
-            // The shared runtime must reject unconfirmable GitHub-origin
-            // continuation; the legacy single-owner instance keeps it.
-            sharedRepository: detail.organizationId !== null,
-          }
+        ? { targetTicketId: detail.taskUpstreamTicketId }
         : {}),
       ...(admissionSupported
         ? { admission: { leaseId: account.lease.id, fencingToken: account.lease.fencingToken } }

@@ -183,7 +183,7 @@ executionSpec只接受平台已授权和冻结的modelId/baseCommit/mode。人�
 
 M3 实现细节见 [`M3-BRIDGE-PROTOCOL.md`](M3-BRIDGE-PROTOCOL.md)：trigger id 为 `workspace:<平台消息 id>`；平台 dispatcher 用 `FOR UPDATE SKIP LOCKED` 领取并重试；Bridge 事件日志 append-only、fsync、单调 seq；平台 cursor 与事件投影同事务提交。
 
-M4 机器协议增量见 [`M4-EXECUTION-CONTROL.md`](M4-EXECUTION-CONTROL.md)：`tickets/:id/{pause,resume,start,retry}`、`GET /operations/:id`、`ticket.paused` / `ticket.imported` 事件、`targetTicketId` 续接和讨论只读执行约束。
+Bridge 触发器新增可选 `sharedRepository`：共享组织仓库为 true，旧单 owner 个人仓库为 false/省略；Runtime 据此决定是否执行 actor 账号边界，协议 schema 与 RuntimeClient 都接受该字段。M4 机器协议增量见 [`M4-EXECUTION-CONTROL.md`](M4-EXECUTION-CONTROL.md)：`tickets/:id/{pause,resume,start,retry}`、`GET /operations/:id`、`ticket.paused` / `ticket.imported` 事件、`targetTicketId` 续接和讨论只读执行约束。
 
 ## 上游真实接入点与差异
 

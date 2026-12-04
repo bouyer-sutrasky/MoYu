@@ -9,7 +9,7 @@ $ pnpm exec vitest run tests/core-engine.spec.ts tests/bridge-control.spec.ts
       Tests  143 passed (143)
 
 # AFTER 0033 (patches 0001..0033)
-# Contract: explicit attach, intake fanout/wake, stop decisions and shared-instance targetTicketId receive check the account actor; legacy single-owner GitHub target continuation stays enabled via sharedRepository=false.
+# Contract: explicit attach, intake fanout/wake and stop decisions check the account actor on shared repositories; shared targetTicketId receive rejects unconfirmable origins; legacy single-owner (sharedRepository=false) keeps GitHub-origin continuation, verified through the real Bridge into the production Runtime ticket inputs.
 $ for p in patches/*.patch; do git apply --check "$p" && git apply "$p"; done
 ALL_APPLIED
 $ pnpm typecheck
@@ -18,12 +18,12 @@ $ pnpm exec vitest run tests/core-engine.spec.ts tests/bridge-control.spec.ts te
 
  RUN  v4.1.8 /tmp/sa-patch
 
- ✓ tests/core-engine.spec.ts (114 tests) 302ms
- ✓ tests/runtime-accounts.spec.ts (1 test) 171ms
- ✓ tests/bridge-control.spec.ts (33 tests) 439ms
+ ✓ tests/core-engine.spec.ts (114 tests) 292ms
+ ✓ tests/bridge-control.spec.ts (33 tests) 483ms
+ ✓ tests/runtime-accounts.spec.ts (2 tests) 295ms
 
  Test Files  3 passed (3)
-      Tests  148 passed (148)
-   Start at  14:28:57
-   Duration  1.52s (transform 1.59s, setup 0ms, import 2.36s, tests 912ms, environment 0ms)
+      Tests  149 passed (149)
+   Start at  14:59:41
+   Duration  1.63s (transform 1.73s, setup 0ms, import 2.42s, tests 1.07s, environment 0ms)
 
