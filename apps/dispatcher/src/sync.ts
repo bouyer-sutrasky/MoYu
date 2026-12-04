@@ -1098,14 +1098,84 @@ async function applyIgnoredDecision(
       fencingToken: evidence.fencingToken,
     };
   }
+  // Resolve the target before persisting any client-visible routing reference.
+  // A target owned by another account must not appear in the result, and a
+  // target project that has not arrived yet is kept in an internal column until
+  // the routing loop can prove its owner.
+  let resolvedTarget: Awaited<ReturnType<typeof taskByTicket>> | undefined;
+  let targetOwnerMatches = false;
+  let targetConversationTitle: string | null = null;
+  let routingRejected = false;
+  if (targetTicketId) {
+    resolvedTarget = await taskByTicket(client, targetTicketId, repository.id);
+    if (resolvedTarget && resolvedTarget.id !== task.id) {
+      const owners = await client.query<{ source_owner: string; target_owner: string }>(
+        `select source.owner_id as source_owner, target.owner_id as target_owner
+           from task_links source_task
+           join conversations source on source.id = source_task.conversation_id
+           join task_links target_task on target_task.id = $2
+           join conversations target on target.id = target_task.conversation_id
+          where source_task.id = $1`,
+        [task.id, resolvedTarget.id],
+      );
+      const ownerRow = owners.rows[0];
+      targetOwnerMatches = Boolean(ownerRow && ownerRow.source_owner === ownerRow.target_owner);
+      if (!targetOwnerMatches) {
+        routingRejected = true;
+      } else {
+        const targetConversation = await client.query<{ title: string | null }>(
+          `select title from conversations where id = $1`,
+          [resolvedTarget.conversationId],
+        );
+        targetConversationTitle = targetConversation.rows[0]?.title ?? null;
+      }
+    } else if (resolvedTarget?.id === task.id) {
+      // Routing a message to the admission that is still pending cannot hand
+      // off work; do not expose the target reference either.
+      routingRejected = true;
+    }
+  }
+  // Reasons are public until the target's owner is confirmed. A pending late
+  // target and a rejected target must not leak the nested ticket reference.
+  const targetConfirmed = Boolean(
+    resolvedTarget && resolvedTarget.id !== task.id && targetOwnerMatches,
+  );
+  const visibleReasons = targetConfirmed
+    ? reasons
+    : reasons.map((reason) => {
+        if (!reason.values || !('ticket' in reason.values)) return reason;
+        const { ticket: _ticket, ...values } = reason.values;
+        return { ...reason, values };
+      });
+  const routed = Boolean(targetTicketId) && !routingRejected;
   const decision: Record<string, unknown> = {
     kind: 'ignore',
     decisionId,
     at: asString(data.at) ?? event.at,
-    reason: reasons,
+    reason: visibleReasons,
     code: primary?.code ?? 'unknown',
-    outcome: targetTicketId ? 'routed' : 'not_accepted',
-    ...(targetTicketId ? { targetTicketId, routingState: 'pending', routingAttempts: 0 } : {}),
+    outcome: routed ? 'routed' : 'not_accepted',
+    ...(routed
+      ? {
+          routingState: 'pending',
+          routingAttempts: 0,
+          ...(resolvedTarget && resolvedTarget.id !== task.id
+            ? {
+                targetTicketId,
+                targetTaskId: resolvedTarget.id,
+                targetConversationId: resolvedTarget.conversationId,
+                targetRepositoryId: resolvedTarget.repositoryId,
+                targetTitle: targetConversationTitle,
+              }
+            : {}),
+        }
+      : {}),
+    ...(routingRejected
+      ? {
+          routingState: 'failed',
+          routingError: '目标工单不属于当前账号，无法转交',
+        }
+      : {}),
   };
   if (messageId) {
     const delivery = await client.query<{
@@ -1128,28 +1198,8 @@ async function applyIgnoredDecision(
       if (deliveredAt) decision.deliveryAt = deliveredAt.toISOString();
     }
   }
-  if (targetTicketId) {
-    const targetTask = await taskByTicket(client, targetTicketId, repository.id);
-    if (targetTask && targetTask.id !== task.id) {
-      const targetConversation = await client.query<{ title: string | null }>(
-        `select title from conversations where id = $1`,
-        [targetTask.conversationId],
-      );
-      Object.assign(decision, {
-        targetTaskId: targetTask.id,
-        targetConversationId: targetTask.conversationId,
-        targetRepositoryId: targetTask.repositoryId,
-        targetTitle: targetConversation.rows[0]?.title ?? null,
-      });
-    } else if (targetTask?.id === task.id) {
-      // Routing a message to the admission that is still pending cannot hand
-      // off work; say so instead of pretending the target was woken.
-      Object.assign(decision, {
-        routingState: 'failed',
-        routingError: '目标工单就是这个尚未接单的任务，无法转交',
-      });
-    }
-  }
+  const routingTarget =
+    routed && !(resolvedTarget && resolvedTarget.id !== task.id) ? targetTicketId : null;
 
   // Close only the admission generation the decision names. A later message or
   // an accepted-but-not-yet-delivered message must keep the task open, or the
@@ -1157,7 +1207,9 @@ async function applyIgnoredDecision(
   const updated = await client.query(
     `update task_links t
         set state = 'not_accepted', version = version + 1,
-            decision = $4::jsonb, updated_at = now()
+            decision = $4::jsonb,
+            routing_target_ticket_id = $6,
+            updated_at = now()
       where t.id = $1 and t.repository_id = $2 and t.state = 'pending_admission'
         and t.runtime_lease_id is not distinct from $5::uuid
         and not exists (
@@ -1184,6 +1236,7 @@ async function applyIgnoredDecision(
       messageIds,
       JSON.stringify(decision),
       ignoredGeneration?.leaseId ?? null,
+      routingTarget,
     ],
   );
   if ((updated.rowCount ?? 0) === 0) return;
@@ -1275,7 +1328,35 @@ async function applyImportedEvent(
   const number = asNumber(data.number);
   const isPr = data.isPr === true;
 
+  // A shared repository can contain private conversations for several accounts.
+  // Membership alone is not ownership proof, and the Bridge event is not a
+  // trusted external-object mapping. Only an existing task already linked to
+  // this runtime ticket may be updated; otherwise skip until stage 3 supplies
+  // a published-object mapping. Personal repositories keep their existing
+  // single-owner import semantics.
+  const repositoryScope = await client.query<{
+    owner_id: string;
+    organization_id: string | null;
+  }>(`select owner_id, organization_id from repositories where id = $1`, [repository.id]);
+  const repositoryOwnerId = repositoryScope.rows[0]?.owner_id;
+  const sharedRepository = repositoryScope.rows[0]?.organization_id != null;
+  if (!repositoryOwnerId) {
+    return undefined;
+  }
   const existingTask = await taskByTicket(client, ticketId, repository.id);
+  if (!existingTask && sharedRepository) {
+    logger.info(
+      {
+        event: 'bridge.import_unmapped_shared',
+        bridgeEvent: event.id,
+        ticketId,
+        repositoryId: repository.id,
+      },
+      'skipped a shared-repository import without a trusted owner mapping',
+    );
+    return undefined;
+  }
+  const importOwnerId = repositoryOwnerId;
   if (existingTask) {
     // A Web-first requirement already has a task before the GitHub thread is
     // linked. Claim that exact conversation only when one of its messages names
@@ -1319,20 +1400,12 @@ async function applyImportedEvent(
     return undefined;
   }
 
-  const ownerResult = await client.query<{ owner_id: string }>(
-    `select owner_id from repositories where id = $1`,
-    [repository.id],
-  );
-  const ownerId = ownerResult.rows[0]?.owner_id;
-  if (!ownerId) {
-    return undefined;
-  }
-
   let conversation = (
     await client.query<{ id: string; title: string | null }>(
       `select id, title from conversations
-        where repository_id = $1 and source = 'github' and external_key = $2 limit 1`,
-      [repository.id, externalId],
+        where repository_id = $1 and owner_id = $3 and source = 'github' and external_key = $2
+        limit 1`,
+      [repository.id, externalId, importOwnerId],
     )
   ).rows[0];
   // A requirement first started in Work can be linked from a GitHub mention: claim
@@ -1342,11 +1415,11 @@ async function applyImportedEvent(
     const candidates = await client.query<{ id: string; title: string | null; body: string }>(
       `select c.id, c.title, m.body from conversations c
          join messages m on m.conversation_id = c.id
-        where c.repository_id = $1 and c.source = 'web' and c.external_key is null
-          and m.body like '%github.com/%'
+        where c.repository_id = $1 and c.owner_id = $2 and c.source = 'web'
+          and c.external_key is null and m.body like '%github.com/%'
         order by c.updated_at desc, m.created_at desc
         limit 50`,
-      [repository.id],
+      [repository.id, importOwnerId],
     );
     const web = candidates.rows.find((row) =>
       githubRequirementUrl(row.body, repository.fullName, isPr, number),
@@ -1369,7 +1442,7 @@ async function applyImportedEvent(
             base_branch, base_commit, model_id, title)
          values ($1, $2, 'work', 'execute', 'github', $3, $4, $5, $6, $7, $8)
          returning id, title`,
-        [ownerId, repository.id, externalId, url, baseBranch, baseCommit, modelId, title],
+        [importOwnerId, repository.id, externalId, url, baseBranch, baseCommit, modelId, title],
       )
     ).rows[0];
   }

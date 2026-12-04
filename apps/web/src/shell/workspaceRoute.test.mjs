@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 
 import {
+  isBareWorkspaceRoute,
   isPermanentTargetFailure,
   parseWorkspaceRoute,
   sameWorkspaceRoute,
@@ -120,6 +121,32 @@ test('repository management has an independent target and canonical address', ()
   assert.equal(parseWorkspaceRoute(`?view=bogus&manageRepo=${B}`).repositories, undefined);
 });
 
+test('the organisation page is its own canonical view and keeps the Work deep link', () => {
+  const search = `?repo=${A}&conversation=${C}&view=organization`;
+  const route = parseWorkspaceRoute(`${search}&settings=activity&settingsRepo=${B}`);
+  assert.deepEqual(route, {
+    repositoryId: A,
+    conversationId: C,
+    settings: null,
+    organization: true,
+    activityId: null,
+  });
+  assert.equal(workspaceRouteSearch(route), search);
+  assert.deepEqual(parseWorkspaceRoute(search), route);
+  // An organisation address is not the bare 我的任务 home.
+  assert.equal(isBareWorkspaceRoute(route), false);
+  // Unknown views are still ignored rather than restoring an unintended page.
+  assert.equal(parseWorkspaceRoute(`?view=bogus&repo=${A}`).organization, undefined);
+});
+
+test('a bare address is the 我的任务 home, not a Work target', () => {
+  assert.equal(isBareWorkspaceRoute(parseWorkspaceRoute('')), true);
+  assert.equal(isBareWorkspaceRoute(parseWorkspaceRoute(`?repo=${A}`)), false);
+  assert.equal(isBareWorkspaceRoute(parseWorkspaceRoute(`?conversation=${B}`)), false);
+  assert.equal(isBareWorkspaceRoute(parseWorkspaceRoute('?settings=appearance')), false);
+  assert.equal(isBareWorkspaceRoute(parseWorkspaceRoute('?view=repositories')), false);
+});
+
 test('legacy SuperAgent URLs retain the Work conversation and in-group focus', () => {
   const search = `?repo=${A}&conversation=${C}&settings=superagent&settingsRepo=${B}&group=eval&version=012abc`;
   assert.deepEqual(parseWorkspaceRoute(search).settings, {
@@ -138,4 +165,29 @@ test('legacy SuperAgent URLs retain the Work conversation and in-group focus', (
     undefined,
   );
   assert.equal(parseWorkspaceRoute('?settings=account&source=github').settings.source, undefined);
+});
+
+test('an organisation activity deep link round-trips and restores one public row', () => {
+  const search = `?repo=${A}&view=organization&activity=${B}`;
+  const route = parseWorkspaceRoute(search);
+  assert.deepEqual(route, {
+    repositoryId: A,
+    conversationId: null,
+    settings: null,
+    organization: true,
+    activityId: B,
+  });
+  assert.equal(workspaceRouteSearch(route), search);
+  assert.equal(isBareWorkspaceRoute(route), false);
+
+  const withoutActivity = parseWorkspaceRoute(`?view=organization`);
+  assert.deepEqual(withoutActivity, {
+    repositoryId: null,
+    conversationId: null,
+    settings: null,
+    organization: true,
+    activityId: null,
+  });
+  assert.equal(workspaceRouteSearch(withoutActivity), '?view=organization');
+  assert.equal(parseWorkspaceRoute('?view=organization&activity=not-a-uuid').activityId, null);
 });

@@ -31,17 +31,21 @@ function bridgeErrorDetail(error: unknown): string {
 }
 
 interface RoutingPatch {
+  outcome?: 'routed' | 'not_accepted';
   routingState?: 'pending' | 'handed_off' | 'deferred' | 'failed';
   routingDetail?: string;
   routingError?: string | null;
   routingAttempts?: number;
   routingAttemptedAt?: string;
   handedOffAt?: string;
+  targetTicketId?: string;
   targetTaskId?: string;
   targetConversationId?: string;
   targetRepositoryId?: string;
   targetTitle?: string | null;
   targetAssignmentId?: string;
+  /** Removes every client-visible target reference after an owner mismatch. */
+  clearTarget?: boolean;
 }
 
 interface TargetIdentity {
@@ -116,18 +120,40 @@ async function saveRouting(
     (patch.routingState !== undefined && patch.routingState !== before?.routingState) ||
     (patch.routingDetail !== undefined && patch.routingDetail !== before?.routingDetail) ||
     (patch.routingError !== undefined && patch.routingError !== before?.routingError) ||
-    (patch.targetTaskId !== undefined && patch.targetTaskId !== before?.targetTaskId);
-  const { targetAssignmentId, ...decisionPatch } = patch;
+    (patch.targetTaskId !== undefined && patch.targetTaskId !== before?.targetTaskId) ||
+    (patch.outcome !== undefined && patch.outcome !== before?.outcome) ||
+    (patch.clearTarget === true && before?.targetTicketId !== undefined);
+  const { targetAssignmentId, clearTarget, ...decisionPatch } = patch;
   const client = await pool.connect();
   try {
     await client.query('begin');
     const updated = await client.query<TaskRow>(
-      `update task_links
-          set decision = decision || $2::jsonb,
-              version = version + 1,
-              updated_at = now()
-        where id = $1
-        returning ${TASK_COLUMNS.replaceAll('t.', 'task_links.')}`,
+      clearTarget
+        ? `update task_links
+              set decision = (decision
+                    - 'targetTicketId' - 'targetTaskId' - 'targetConversationId'
+                    - 'targetRepositoryId' - 'targetTitle' - 'targetAssignmentId'
+                    - 'reason')
+                  || jsonb_build_object('reason', coalesce((
+                       select jsonb_agg(element #- '{values,ticket}')
+                         from jsonb_array_elements(decision->'reason') element
+                     ), '[]'::jsonb))
+                  || $2::jsonb,
+                  routing_target_ticket_id = null,
+                  version = version + 1,
+                  updated_at = now()
+            where id = $1
+            returning ${TASK_COLUMNS.replaceAll('t.', 'task_links.')}`
+        : `update task_links
+              set decision = decision || $2::jsonb,
+                  routing_target_ticket_id = case
+                    when $2::jsonb ? 'targetTicketId' then null
+                    else routing_target_ticket_id
+                  end,
+                  version = version + 1,
+                  updated_at = now()
+            where id = $1
+            returning ${TASK_COLUMNS.replaceAll('t.', 'task_links.')}`,
       [source.id, JSON.stringify(decisionPatch)],
     );
     let task = updated.rows[0];
@@ -218,6 +244,24 @@ async function markTargetQueued(
   }
 }
 
+async function tasksShareOwner(
+  pool: pg.Pool,
+  sourceTaskId: string,
+  targetTaskId: string,
+): Promise<boolean> {
+  const owners = await pool.query<{ source_owner: string; target_owner: string }>(
+    `select source.owner_id as source_owner, target.owner_id as target_owner
+       from task_links source_task
+       join conversations source on source.id = source_task.conversation_id
+       join task_links target_task on target_task.id = $2
+       join conversations target on target.id = target_task.conversation_id
+      where source_task.id = $1`,
+    [sourceTaskId, targetTaskId],
+  );
+  const row = owners.rows[0];
+  return Boolean(row && row.source_owner === row.target_owner);
+}
+
 /**
  * Wakes the Ticket a routed message was attached to, under the repository's
  * single execution lease. A paused target stays paused: its input waits for the
@@ -253,10 +297,28 @@ export async function handoffRoutedOnce(
     if (!decision || decision.outcome !== 'routed') continue;
     // A target link that arrived after the decision is filled in once.
     let targetTaskId = typeof decision.targetTaskId === 'string' ? decision.targetTaskId : null;
-    const targetTicketId = decision.targetTicketId ?? null;
+    const targetTicketId = decision.targetTicketId ?? source.routingTargetTicketId ?? null;
     if (!targetTaskId && targetTicketId) {
       const found = await loadTargetByTicket(pool, repository.id, targetTicketId);
       if (found) {
+        if (!(await tasksShareOwner(pool, source.id, found.id))) {
+          worked = true;
+          await saveRouting(
+            pool,
+            repository,
+            source,
+            {
+              outcome: 'not_accepted',
+              routingState: 'failed',
+              routingError: '目标工单不属于当前账号，无法交接。',
+              routingAttempts: attemptsOf(source) + 1,
+              routingAttemptedAt: new Date().toISOString(),
+              clearTarget: true,
+            },
+            logger,
+          );
+          continue;
+        }
         targetTaskId = found.id;
         const conversation = await pool.query<{ title: string | null }>(
           `select title from conversations where id = $1`,
@@ -267,6 +329,8 @@ export async function handoffRoutedOnce(
           repository,
           source,
           {
+            outcome: 'routed',
+            targetTicketId,
             targetTaskId: found.id,
             targetConversationId: found.conversationId,
             targetRepositoryId: found.repositoryId,
@@ -296,6 +360,24 @@ export async function handoffRoutedOnce(
       continue;
     }
 
+    if (!(await tasksShareOwner(pool, source.id, targetTaskId))) {
+      worked = true;
+      await saveRouting(
+        pool,
+        repository,
+        source,
+        {
+          outcome: 'not_accepted',
+          routingState: 'failed',
+          routingError: '目标工单不属于当前账号，无法交接。',
+          routingAttempts: attemptsOf(source) + 1,
+          routingAttemptedAt: new Date().toISOString(),
+          clearTarget: true,
+        },
+        logger,
+      );
+      continue;
+    }
     const target = await loadTarget(pool, repository.id, targetTaskId);
     if (!target) {
       await saveRouting(

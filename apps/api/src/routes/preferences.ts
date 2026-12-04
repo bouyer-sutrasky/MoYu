@@ -18,7 +18,7 @@ import { decodeModelId, encodeModelId } from '@moyu/runtime-client';
 
 import type { Authenticate } from '../auth/guards';
 import type { ApiConfig } from '../config';
-import { findOwnedRepository } from '../domain/repositories';
+import { findAccessibleRepository } from '../domain/repositories';
 import {
   advertisesBranches,
   assertBranchAvailable,
@@ -112,7 +112,7 @@ async function ownedRepositoryOrThrow(
   ownerId: string,
   repositoryId: string,
 ): Promise<Repository> {
-  const repository = await findOwnedRepository(database, ownerId, repositoryId);
+  const repository = await findAccessibleRepository(database, ownerId, repositoryId);
   if (!repository) {
     throw ApiProblem.notFound('Repository not found');
   }

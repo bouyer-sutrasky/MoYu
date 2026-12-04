@@ -69,6 +69,22 @@ export default tseslint.config(
     },
   },
   {
+    files: ['scripts/e2e-stage2.mjs'],
+    languageOptions: {
+      globals: {
+        window: 'readonly',
+        document: 'readonly',
+        localStorage: 'readonly',
+        EventSource: 'readonly',
+        fetch: 'readonly',
+        setTimeout: 'readonly',
+        clearTimeout: 'readonly',
+        URL: 'readonly',
+        Buffer: 'readonly',
+      },
+    },
+  },
+  {
     files: ['scripts/m6c/**/*.mjs'],
     languageOptions: {
       globals: {

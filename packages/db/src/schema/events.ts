@@ -11,6 +11,7 @@ import {
 } from 'drizzle-orm/pg-core';
 
 import { conversations } from './conversations';
+import { owners } from './owners';
 import { repositories } from './repositories';
 import { taskLinks } from './task-links';
 
@@ -23,6 +24,13 @@ export const events = pgTable(
   {
     id: uuid('id').primaryKey().defaultRandom(),
     seq: bigserial('seq', { mode: 'bigint' }).notNull(),
+    /**
+     * Persisted visibility scope. Events created for a conversation or task
+     * store that owner here, so deleting the conversation/task later (cleanup)
+     * cannot turn a private event into a repository broadcast. Null means the
+     * event is a repository-level or global platform event.
+     */
+    ownerId: uuid('owner_id').references(() => owners.id, { onDelete: 'set null' }),
     type: text('type').notNull(),
     source: text('source').notNull().default('internal'),
     sourceEventId: text('source_event_id'),
@@ -45,6 +53,7 @@ export const events = pgTable(
     uniqueIndex('events_source_event_uq')
       .on(table.repositoryId, table.source, table.sourceEventId)
       .where(sql`${table.sourceEventId} is not null`),
+    index('events_owner_seq_idx').on(table.ownerId, table.seq),
     index('events_repository_seq_idx').on(table.repositoryId, table.seq),
     index('events_conversation_seq_idx').on(table.conversationId, table.seq),
   ],

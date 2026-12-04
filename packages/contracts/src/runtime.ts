@@ -151,6 +151,8 @@ export const bridgeTriggerInputSchema = z
      * thread and frozen model/base, and replies go back to this workspace Channel.
      */
     targetTicketId: z.string().min(1).max(200).optional(),
+    /** Repository account mode; shared instances enforce the actor boundary. */
+    sharedRepository: z.boolean().optional(),
     admission: bridgeAdmissionSchema.optional(),
     /**
      * M6-A L113: the message's attachment references. The platform sends this

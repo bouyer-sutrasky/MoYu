@@ -1,0 +1,654 @@
+diff --git a/src/app/bridge.ts b/src/app/bridge.ts
+index 2029768..0671876 100644
+--- a/src/app/bridge.ts
++++ b/src/app/bridge.ts
+@@ -191,6 +191,10 @@ export interface BridgeHost {
+   readonly deployment: Deployment
+   /** Hands a Trigger to the Engine's intake synchronously, so `duplicate` is decided by the Store's key. */
+   receive(trigger: Trigger): ReceiveResult
++  /** Latches the instance into shared-account rules; once true it never reverts. */
++  setSharedRepositoryMode?(shared: boolean): void
++  /** Whether this instance has ever accepted a shared-repository delivery. */
++  sharedRepositoryMode?(): boolean
+   /** `ctx.sessionController.modelCatalog()`, whose whitelisted fields are all the platform may see. */
+   models(): Promise<ModelCatalog>
+   /** Resolves a frozen model through the live provider; throws when it is unavailable. Never falls back. */
+@@ -260,6 +264,8 @@ const TriggerRequestSchema = z.object({
+   // Attach the message to an existing Ticket (a GitHub-imported conversation continuing on the Web): use its origin threads,
+   // workspace Channel, and frozen model/base/mode instead of creating a new Ticket.
+   targetTicketId: z.string().trim().min(1).max(200).optional(),
++  // Set by a shared-account instance; legacy single-owner instances omit it.
++  sharedRepository: z.boolean().optional(),
+   executionSpec: ExecutionSpecSchema,
+   admission: AdmissionSchema.optional(),
+   // The message's sent attachments, verified by the Runtime before any Ticket exists; the bytes stay on the platform.
+@@ -661,6 +667,7 @@ export class Bridge {
+       if (name === 'models' && req.method === 'GET' && rest.length === 0) return await this.models(res)
+       if (name === 'branches' && req.method === 'GET' && rest.length === 0) return await this.branchesRoute(res)
+       if (name === 'triggers' && req.method === 'POST' && rest.length === 0) return await this.triggers(req, res)
++      if (name === 'mode' && req.method === 'POST' && rest.length === 0) return await this.modeRoute(req, res)
+       if (name === 'events' && req.method === 'GET' && rest.length === 0) return this.eventsRoute(url, res)
+       if (name === 'tickets' && rest.length === 1 && req.method === 'GET') return this.ticket(decodeURIComponent(rest[0]!), res)
+       if (name === 'operations' && rest.length === 1 && req.method === 'GET') return this.operation(decodeURIComponent(rest[0]!), res)
+@@ -683,12 +690,21 @@ export class Bridge {
+     }
+   }
+ 
++  /** Latches shared-account mode for an in-place personal-to-organisation binding; never downgrades. */
++  private async modeRoute(req: IncomingMessage, res: ServerResponse): Promise<void> {
++    const body = z.object({ sharedRepository: z.literal(true) }).parse(await readJson(req))
++    if (!body.sharedRepository) return json(res, 409, { error: 'Shared mode cannot be downgraded' })
++    this.host.setSharedRepositoryMode?.(true)
++    json(res, 200, { sharedRepository: this.host.sharedRepositoryMode?.() === true })
++  }
++
+   private capabilities(res: ServerResponse): void {
+     json(res, 200, {
+       protocolVersion: PROTOCOL_VERSION,
+       upstream: { ...UPSTREAM },
+       capabilities: { trigger: true, events: true, tickets: true, models: true, branches: true, pause: true, resume: true, retry: true,
+-        readOnlyDiscussion: true, start: true, admission: this.requireAdmission, attachments: true, pauseRecheck: true },
++        readOnlyDiscussion: true, start: true, admission: this.requireAdmission, attachments: true, pauseRecheck: true,
++        sharedMode: true },
+       source: { kind: 'workspace', enabled: this.host.workspaceEnabled() },
+     })
+   }
+@@ -984,6 +1000,14 @@ export class Bridge {
+     if (ticket.ended) return json(res, 409, { error: 'ticket_ended', code: 'ticketEnded' })
+     const origin = this.host.store.triggers.get(ticket.origin.triggerId)
+     if (!origin || !origin.threads.length) return json(res, 409, { error: 'ticket_origin_missing' })
++    // Reusing the target's origin thread fans the Trigger straight into intake,
++    // bypassing attach authorization. A shared instance only trusts a
++    // workspace-origin ticket whose actor is the sender; a legacy single-owner
++    // instance keeps its existing GitHub-origin continuation.
++    if ((this.host.sharedRepositoryMode?.() === true || request.sharedRepository === true)
++      && (origin.actor.source !== 'workspace' || origin.actor.id !== request.actor.id)) {
++      return json(res, 403, { error: 'owner_mismatch', code: 'attachOwnerMismatch' })
++    }
+     const spec = request.executionSpec
+     const base = ticket.base
+     if (base) {
+@@ -1026,6 +1050,7 @@ export class Bridge {
+         replyToMessageId: request.replyToMessageId ?? null,
+         triggerId: request.triggerId,
+         targetTicketId: ticket.id,
++        sharedRepository: request.sharedRepository === true,
+         ...request.attachments?.length ? { attachments: request.attachments } : {},
+         spec: {
+           repository: base?.repository ?? spec.repository,
+@@ -1040,6 +1065,7 @@ export class Bridge {
+     }
+     try { await stageTriggerAttachments(this.host, { triggerId: request.triggerId, messageId: request.messageId, attachments: request.attachments }) }
+     catch (error) { return json(res, error instanceof AttachmentError ? error.status : 503, { error: errorText(error) }) }
++    this.host.setSharedRepositoryMode?.(request.sharedRepository === true)
+     let result: ReceiveResult
+     try { result = this.host.receive(trigger) }
+     catch (error) { return json(res, 503, { error: `The runtime did not accept the trigger: ${errorText(error)}` }) }
+@@ -1088,6 +1114,7 @@ export class Bridge {
+     catch (error) { return json(res, 422, { error: `Cannot resolve the base commit: ${error instanceof Error ? error.message : String(error)}` }) }
+     try { await stageTriggerAttachments(this.host, { triggerId: request.triggerId, messageId: request.messageId, attachments: request.attachments }) }
+     catch (error) { return json(res, error instanceof AttachmentError ? error.status : 503, { error: errorText(error) }) }
++    this.host.setSharedRepositoryMode?.(request.sharedRepository === true)
+     const trigger = workspaceTrigger(request, baseCommit, frozen)
+     let result: ReceiveResult
+     try { result = this.host.receive(trigger) }
+diff --git a/src/app/runtime.ts b/src/app/runtime.ts
+index f61bd71..efeee8a 100644
+--- a/src/app/runtime.ts
++++ b/src/app/runtime.ts
+@@ -13,7 +13,7 @@ import type {} from '@deepseek-ai/dsh-subprocess'
+ import { mkdirSync } from 'node:fs'
+ import { join } from 'node:path'
+ import { lockSync } from 'proper-lockfile'
+-import { Engine, key, reasonText, type EngineForSettings, type ReceiveResult, type Ticket, type Trigger } from '../core/index.ts'
++import { Engine, UserError, key, reasonText, type EngineForSettings, type ReceiveResult, type Ticket, type Trigger } from '../core/index.ts'
+ import { allowedSender, settingsPolicy } from '../policy.ts'
+ import { SourceRegistry } from '../sources/registry.ts'
+ import { Commands } from '../infra/commands.ts'
+@@ -73,6 +73,8 @@ export class Runtime extends Service implements SourceHost {
+   readonly engine: Engine
+   readonly passes: Passes
+   private readonly bridge: Bridge
++  /** Latched by binding, the first shared delivery, or the persisted startup value. */
++  private sharedRepositoryMode = false
+   readonly ready: Promise<void>
+   private readonly board = new HealthBoard()
+   private readonly runtimeHealth = this.board.claim('runtime', { state: 'starting', detail: '' })
+@@ -99,6 +101,8 @@ export class Runtime extends Service implements SourceHost {
+     try {
+       const report = (error: unknown) => { ctx.logger.warn('dsh-superagent: %s', String(error)) }
+       const store = opened = this.store = new Store(join(machine.stateDir, 'orchestrator.sqlite'), report)
++      this.sharedRepositoryMode = store.get(KV.runtime.sharedRepository) === true
++        || process.env.MOYU_SHARED_REPOSITORY === '1'
+       const setup = this.setup = new Setup({ context: ctx, machine, lifetime: this.lifetime, restart })
+       const deployed = () => setup.configured()
+         ? environmentOf({ deployment: setup.deployment, sources: this.sources, settings: store.settings() }) : undefined
+@@ -142,6 +146,24 @@ export class Runtime extends Service implements SourceHost {
+       const policy = () => settingsPolicy(store.settings(), sources)
+       const engine = this.engine = new Engine({ repo: store, scope: sources, policy, assessor, executor,
+         outbox, prepareTicket: (ticket, outcome) => executor.prepare(ticket, outcome),
++        // A shared runtime may hold tickets for several MoYu accounts. The
++        // platform source carries the account id as the actor id, so refuse a
++        // cross-actor attach before the target input or thread subscription is
++        // written. Unattributable actors (different GitHub logins) fail closed.
++        // A platform delivery marks its repository mode. Personal (legacy
++        // single-owner) triggers keep the previous behavior; only shared
++        // repositories enforce the actor boundary.
++        authorizeTicket: (ticket, trigger, origin) => {
++          if (!runtime.sharedRepositoryMode) return true
++          return Boolean(origin
++            && trigger.actor.source === origin.actor.source && trigger.actor.id === origin.actor.id)
++        },
++        authorizeAttach: (target, trigger, origin) => {
++          if (!runtime.sharedRepositoryMode) return
++          if (!origin || trigger.actor.source !== origin.actor.source || trigger.actor.id !== origin.actor.id) {
++            throw new UserError('attachOwnerMismatch', { ticket: target.id })
++          }
++        },
+         requireAdmission: process.env.MOYU_REQUIRE_ADMISSION === '1', emit: event => {
+           // Notify the main Session only about domain events it did not initiate itself.
+           const notice = this.quiet ? undefined : eventNotice(event, id => store.tickets.get(id))
+@@ -177,6 +199,8 @@ export class Runtime extends Service implements SourceHost {
+         configured: () => setup.configured(),
+         get deployment() { return setup.deployment },
+         receive: trigger => passes.receive(trigger),
++        setSharedRepositoryMode: shared => runtime.setSharedRepositoryMode(shared),
++        sharedRepositoryMode: () => runtime.sharedRepositoryMode,
+         models: () => ctx.sessionController.modelCatalog(),
+         verifyModel: async model => { await resolveRoleModel(ctx, model) },
+         executorModel: () => store.settings().executor.model,
+@@ -215,6 +239,13 @@ export class Runtime extends Service implements SourceHost {
+   }
+   checkSetup(): void { this.setup.check() }
+   receive(trigger: Trigger): ReceiveResult { return this.passes.receive(trigger) }
++  /** Latches shared-account rules and persists them so a restart starts shared. */
++  setSharedRepositoryMode(shared: boolean): void {
++    if (!shared) return
++    // Persist first: a failed write must not let a binding report success.
++    this.store.set(KV.runtime.sharedRepository, true)
++    this.sharedRepositoryMode = true
++  }
+   idle(): Promise<void> { return this.passes.idle() }
+   pump(): Promise<void> { return this.passes.pump() }
+   sendReplies(): Promise<void> { return this.outbox.sent() }
+diff --git a/src/client/locales.ts b/src/client/locales.ts
+index 764a302..4ed77b7 100644
+--- a/src/client/locales.ts
++++ b/src/client/locales.ts
+@@ -718,6 +718,7 @@ const TEXT = {
+   'userError.notReached': ['这个触发不属于这个执行器。', USER_ERRORS.notReached[1]],
+   'userError.handedBack': ['这个工单已经交回过这个触发。', USER_ERRORS.handedBack[1]],
+   'userError.handedBackHere': ['这个工单的执行器已把这个触发交回，认为它超出本工单的范围：请把它作为新工作接单、关联到另一个工单，或忽略它。', USER_ERRORS.handedBackHere[1]],
++  'userError.attachOwnerMismatch': ['这个触发与目标工单属于不同账号，不能跨账号关联。', USER_ERRORS.attachOwnerMismatch[1]],
+   'userError.workerDecides': ['这条消息已通过所在线程送达工单 {tickets}：由工单的执行器判断它是否属于这个工单，不属于的会被交回，之后作为候选到达。只有停止例外，用 orchestrator_route 并把 kind 设为 stop。', USER_ERRORS.workerDecides[1]],
+   'userError.ackNoChannel': ['确认需要一条已派给这个执行器、由人发出的原始消息。', USER_ERRORS.ackNoChannel[1]],
+   'userError.ackNotPerson': ['请使用最初那条人发的触发，而不是机器人、CI 或执行器的报告。', USER_ERRORS.ackNotPerson[1]],
+diff --git a/src/core/engine.ts b/src/core/engine.ts
+index 0f259dd..fd5f184 100644
+--- a/src/core/engine.ts
++++ b/src/core/engine.ts
+@@ -112,6 +112,10 @@ export class Engine {
+       const handedBack = this.repo.triggers.disposition(triggerId)?.handbacks?.some(item => item.ticketId === ticketId)
+       if (handedBack) throw new UserError('handedBackHere')
+       const trigger = this.tickets.attachable(ticketId, triggerId)
++      // Authorization must run before the target's inputs, subscriptions, or
++      // wake state change: a rejected attach is not recoverable afterwards.
++      const target = this.repo.tickets.get(ticketId)
++      if (target) this.options.authorizeAttach?.(target, trigger, this.repo.triggers.get(target.origin.triggerId))
+       this.evals.withdraw(trigger)
+       this.tickets.attach(ticketId, trigger, note)
+       this.evals.routed(triggerId, ticketId)
+diff --git a/src/core/errors.ts b/src/core/errors.ts
+index 4ae8206..da7ae24 100644
+--- a/src/core/errors.ts
++++ b/src/core/errors.ts
+@@ -35,6 +35,7 @@ export const USER_ERRORS = {
+   notReached: ['refused', 'Trigger does not belong to this worker'],
+   handedBack: ['refused', 'This ticket handed that trigger back already'],
+   handedBackHere: ['refused', 'The worker of this ticket handed that trigger back as beyond it: accept it as new work, attach it to another ticket, or ignore it'],
++  attachOwnerMismatch: ['refused', 'The trigger and the target ticket belong to different accounts; attaching across accounts is not allowed'],
+   workerDecides: ['refused', 'This message reached ticket {tickets} on its thread: its worker decides whether it belongs there and hands back what does not, which then arrives as a candidate. Only a stop goes through orchestrator_route, with kind stop'],
+   ackNoChannel: ['refused', 'Acknowledgement requires an assigned human source message'],
+   ackNotPerson: ['refused', 'Use the original human trigger, not a bot, CI or worker report'],
+diff --git a/src/core/evals.ts b/src/core/evals.ts
+index 35de470..4ced4bd 100644
+--- a/src/core/evals.ts
++++ b/src/core/evals.ts
+@@ -296,6 +296,10 @@ export class Evals extends EnginePart {
+         ...audit })
+       if (evaluation.strength !== 'explicit') return this.finish(thread, evaluation, { kind: 'ignore',
+         reason: [{ code: 'stopNotExplicit' }], ...audit })
++      const trigger = this.repo.triggers.get(evaluation.triggerIds[0]!)
++      const origin = this.repo.triggers.get(ticket.origin.triggerId)
++      if (trigger && this.options.authorizeTicket?.(ticket, trigger, origin) === false) return this.finish(thread, evaluation, {
++        kind: 'ignore', reason: [{ code: 'stopOwnerMismatch' }], ...audit })
+       const decision = this.finish(thread, evaluation, { kind: 'stop', reason: reasonOf(outcome.reason), ticketId: ticket.id, ...audit })
+       this.tickets.end(ticket.id, 'human', 'stopped', this.now(), typeof outcome.reason === 'string' ? outcome.reason : undefined)
+       return decision
+diff --git a/src/core/intake.ts b/src/core/intake.ts
+index 145c721..d9d66e3 100644
+--- a/src/core/intake.ts
++++ b/src/core/intake.ts
+@@ -42,6 +42,11 @@ export class Intake extends EnginePart {
+         const followed = !!thread.context?.includes(ticketId)
+         const resumes = trigger.human && ticket?.ended?.by !== 'human' && !followed
+         if (!ticket || (!liveTicket(ticket) && !resumes)) continue
++        // A shared Runtime can hold tickets for several accounts. Check the
++        // account boundary before this Trigger becomes an input or wakes the
++        // ticket; an unattributable target is skipped, not guessed.
++        const origin = this.repo.triggers.get(ticket.origin.triggerId)
++        if (this.options.authorizeTicket?.(ticket, trigger, origin) === false) continue
+         reached.set(ticketId, { ticket, context: followed && (reached.get(ticketId)?.context ?? true) })
+       }
+       this.repo.threads.save(thread)
+diff --git a/src/core/part.ts b/src/core/part.ts
+index 3f4552d..7bdbed9 100644
+--- a/src/core/part.ts
++++ b/src/core/part.ts
+@@ -13,6 +13,10 @@ export interface EngineOptions {
+   executor: Executor
+   outbox: Outbox
+   prepareTicket?: (ticket: Ticket, outcome: Extract<AssessmentOutcome, { kind: 'accept' }>) => Ticket
++  /** Refuses an attach before any ticket input, subscription, wake, or decision is written; the host uses it to keep accounts separate. */
++  authorizeAttach?: (target: Ticket, trigger: Trigger, origin: Trigger | undefined) => void
++  /** Whether a Trigger may fan out to, wake, or stop a ticket; the host uses it before private input writes. */
++  authorizeTicket?: (ticket: Ticket, trigger: Trigger, origin: Trigger | undefined) => boolean
+   /** When true, workspace triggers, start and retry require a lease admission, and GitHub tickets wait for admission. */
+   requireAdmission?: boolean
+   now?: () => string
+diff --git a/src/kv.ts b/src/kv.ts
+index 48f1e6f..97adb81 100644
+--- a/src/kv.ts
++++ b/src/kv.ts
+@@ -33,8 +33,8 @@ export const KV = {
+   admission: { fence: record<{ fencingToken: string; leaseId: string; ticketId?: string }>('admission-fence'),
+     stopProof: family<{ ticketId: string; assignmentId: string; leaseId?: string; fencingToken?: string;
+       jobs: { id: string; name: string }[]; pids: number[]; state: 'unproven' | 'proven'; at: string }, [ticketId: string, assignmentId: string]>('stop-proof:') },
+-  /** Runtime: the main Session's ID. */
+-  runtime: { masterId: record<string>('master-id') },
++  /** Runtime: the main Session's ID and the latched shared-account mode. */
++  runtime: { masterId: record<string>('master-id'), sharedRepository: record<boolean>('shared-repository') },
+   /** Sessions: prompt revisions each Session has worked under, ordered oldest first; the last entry (`.at(-1)`) is its active revision. */
+   sessions: { prompts: family<number[], [session: string]>('session-prompts:') },
+   /** Schema 11 migration: legacy main-Session queues imported into the effect table. */
+diff --git a/tests/bridge-control.spec.ts b/tests/bridge-control.spec.ts
+index 36e33b7..e5cb52c 100644
+--- a/tests/bridge-control.spec.ts
++++ b/tests/bridge-control.spec.ts
+@@ -462,36 +462,70 @@ describe('POST /bridge/v1/triggers with targetTicketId', () => {
+   const body = (overrides: Record<string, unknown> = {}) => ({
+     triggerId: 'workspace:followup', conversationId: 'c9', messageId: 'm9', replyToMessageId: null,
+     actor: { id: 'owner', name: 'MoYu Owner' }, text: 'Also update the docs', at: '2026-11-03T13:00:00.000Z',
+-    targetTicketId: 'g1',
++    targetTicketId: 'g1', sharedRepository: true,
+     executionSpec: { repository: 'acme/widgets', baseBranch: 'main', baseCommit: 'abc1234', model: MODEL, mode: 'execute' }, ...overrides,
+   })
+-  /** A GitHub-imported ticket with its origin Trigger and frozen execution fields. */
+-  function githubTicket(overrides: Partial<Ticket> = {}): Ticket {
+-    const origin = githubTrigger()
++  /** A workspace-origin ticket whose origin actor is the account allowed to continue it. */
++  function workspaceTicket(overrides: Partial<Ticket> = {}): Ticket {
++    const origin = workspaceTrigger()
+     return frozen(ticket('g1', { origin: { triggerId: origin.id, triggerIds: [origin.id] },
+       channels: [origin.channel as ChannelRef], mode: 'execute', base: { repository: 'acme/widgets', branch: 'main', commit: 'abc1234' },
+       ...overrides }))
+   }
+ 
+-  it('attaches to the existing ticket on its origin thread with the workspace Channel and frozen spec', async () => {
++  it('continues a workspace ticket on its origin thread with the workspace Channel and frozen spec', async () => {
+     const h = harness()
+-    h.repo.triggers.save(githubTrigger())
+-    h.repo.tickets.save(githubTicket())
++    h.repo.triggers.save(workspaceTrigger())
++    h.repo.tickets.save(workspaceTicket())
+     const { call } = await serve(h)
+     expect(await call('POST', '/bridge/v1/triggers', body())).toEqual({ status: 200,
+       body: { result: 'stored', triggerId: 'workspace:followup', baseCommit: 'abc1234', ticketId: 'g1' } })
+     const received = h.received[0]!
+     expect(received).toMatchObject({ id: 'workspace:followup', source: 'workspace', human: true, addressed: 'direct',
+-      threads: [{ source: 'github', id: '7' }],
++      threads: [{ source: 'workspace', id: 'workspace:c1' }],
+       channel: { source: 'workspace', thread: 'workspace:c9', address: { conversationId: 'c9', messageId: 'm9' } },
+       meta: { conversationId: 'c9', messageId: 'm9', targetTicketId: 'g1',
+         spec: { repository: 'acme/widgets', baseBranch: 'main', baseCommit: 'abc1234', model: MODEL, modelSource: 'spec', mode: 'execute' } } })
+   })
+ 
++  it('keeps GitHub-origin continuation on a legacy single-owner instance', async () => {
++    const h = harness()
++    const origin = githubTrigger()
++    h.repo.triggers.save(origin)
++    h.repo.tickets.save(frozen(ticket('g1', { origin: { triggerId: origin.id, triggerIds: [origin.id] },
++      channels: [origin.channel as ChannelRef], mode: 'execute', base: { repository: 'acme/widgets', branch: 'main', commit: 'abc1234' } })))
++    const { call } = await serve(h)
++    expect(await call('POST', '/bridge/v1/triggers', body({ sharedRepository: false })))
++      .toMatchObject({ status: 200 })
++    expect(h.received[0]?.threads).toEqual([{ source: 'github', id: '7' }])
++  })
++
++  it('refuses an unconfirmable GitHub-origin target before receiving the trigger', async () => {
++    const h = harness()
++    const origin = githubTrigger()
++    h.repo.triggers.save(origin)
++    h.repo.tickets.save(frozen(ticket('g1', { origin: { triggerId: origin.id, triggerIds: [origin.id] },
++      channels: [origin.channel as ChannelRef], mode: 'execute', base: { repository: 'acme/widgets', branch: 'main', commit: 'abc1234' } })))
++    const { call } = await serve(h)
++    expect(await call('POST', '/bridge/v1/triggers', body())).toMatchObject({ status: 403,
++      body: { error: 'owner_mismatch', code: 'attachOwnerMismatch' } })
++    expect(h.received).toHaveLength(0)
++  })
++
++  it('refuses a target owned by a different workspace account', async () => {
++    const h = harness()
++    h.repo.triggers.save(workspaceTrigger())
++    h.repo.tickets.save(workspaceTicket())
++    const { call } = await serve(h)
++    expect(await call('POST', '/bridge/v1/triggers', body({ actor: { id: 'other-owner', name: 'Other' } })))
++      .toMatchObject({ status: 403, body: { code: 'attachOwnerMismatch' } })
++    expect(h.received).toHaveLength(0)
++  })
++
+   it('keeps a discuss ticket in discuss mode even when the platform sends execute', async () => {
+     const h = harness()
+-    h.repo.triggers.save(githubTrigger())
+-    h.repo.tickets.save(githubTicket({ mode: 'discuss' }))
++    h.repo.triggers.save(workspaceTrigger())
++    h.repo.tickets.save(workspaceTicket({ mode: 'discuss' }))
+     const { call } = await serve(h)
+     expect(await call('POST', '/bridge/v1/triggers', body())).toMatchObject({ status: 409, body: { error: expect.stringMatching(/discuss mode/) } })
+     // The same request with the ticket's mode is accepted and the frozen mode wins.
+@@ -502,9 +536,9 @@ describe('POST /bridge/v1/triggers with targetTicketId', () => {
+ 
+   it('refuses a conflicting model, branch, or commit, and a ticket that ended', async () => {
+     const h = harness()
+-    h.repo.triggers.save(githubTrigger())
+-    h.repo.tickets.save(githubTicket())
+-    h.repo.tickets.save(githubTicket({ id: 'g2', ended: { at: 'e', by: 'executor', outcome: 'completed' }, origin: { triggerId: githubTrigger().id, triggerIds: [githubTrigger().id] } }))
++    h.repo.triggers.save(workspaceTrigger())
++    h.repo.tickets.save(workspaceTicket())
++    h.repo.tickets.save(workspaceTicket({ id: 'g2', ended: { at: 'e', by: 'executor', outcome: 'completed' }, origin: { triggerId: workspaceTrigger().id, triggerIds: [workspaceTrigger().id] } }))
+     const { call } = await serve(h)
+     expect(await call('POST', '/bridge/v1/triggers', body({ executionSpec: { ...body().executionSpec as object, model: { provider: 'other', model: 'x' } } })))
+       .toMatchObject({ status: 409 })
+diff --git a/tests/core-engine.spec.ts b/tests/core-engine.spec.ts
+index 3d70615..db2c966 100644
+--- a/tests/core-engine.spec.ts
++++ b/tests/core-engine.spec.ts
+@@ -13,8 +13,9 @@ function trigger(id: string, overrides: Partial<Trigger> = {}): Trigger {
+ interface Hooks {
+   emit?: (event: { type: string; data: Record<string, unknown> }) => void
+   prepareTicket?: EngineOptions['prepareTicket']
++  authorizeAttach?: EngineOptions['authorizeAttach']
+ }
+-function harness(policyOverrides: Partial<Policy> = {}, { emit, prepareTicket }: Hooks = {}) {
++function harness(policyOverrides: Partial<Policy> = {}, { emit, prepareTicket, authorizeAttach }: Hooks = {}) {
+   const repo = new MemoryRepositories()
+   const outbox: OutboundMessage[] = []
+   const withdrawn: string[] = []
+@@ -45,7 +46,8 @@ function harness(policyOverrides: Partial<Policy> = {}, { emit, prepareTicket }:
+     withdraw: id => { withdrawn.push(id) },
+   }
+   const engine = new Engine({ repo, scope, policy: () => policy, assessor, executor, outbox: queued,
+-    ...emit ? { emit } : {}, ...prepareTicket ? { prepareTicket } : {}, now: () => new Date(Date.UTC(2026, 8, 23, 0, 0, clock)).toISOString() })
++    ...emit ? { emit } : {}, ...prepareTicket ? { prepareTicket } : {}, ...authorizeAttach ? { authorizeAttach } : {},
++    now: () => new Date(Date.UTC(2026, 8, 23, 0, 0, clock)).toISOString() })
+   /** Simulate the executor starting queued assignments (unless `launch` is false) and delivering pending ticket inputs. */
+   function settle({ launch = true } = {}) {
+     for (;;) {
+@@ -1623,3 +1625,29 @@ describe('ignores from the card', () => {
+     expect(() => h.engine.decide('5', { kind: 'accept', title: 'Fix', scope: 'small', reason: 'chat' })).toThrow(new UserError('notExplicit'))
+   })
+ })
++
++
++describe('attach ownership guard', () => {
++  it('refuses a cross-actor attach before writing inputs, subscriptions, or deliveries and keeps same-actor attach working', () => {
++    const bob = { source: 'chat', id: 'bob' }
++    const h = harness({}, {
++      authorizeAttach: (target, incoming, origin) => {
++        if (!origin || incoming.actor.source !== origin.actor.source || incoming.actor.id !== origin.actor.id) {
++          throw new UserError('attachOwnerMismatch', { ticket: target.id })
++        }
++      },
++    })
++    const ticketId = accepted(h).ticketId!
++    const before = structuredClone(h.repo.tickets.get(ticketId)!)
++    h.engine.receive(trigger('2', { actor: bob, threads: [{ source: 'chat', id: 't2' }] }))
++    expect(() => h.engine.attach(ticketId, '2')).toThrow(new UserError('attachOwnerMismatch', { ticket: ticketId }))
++    expect(h.repo.tickets.get(ticketId)).toEqual(before)
++    expect(h.repo.threads.get('chat:t2')?.subscriptions ?? []).toEqual([])
++    expect(h.delivered).toEqual([])
++
++    h.engine.receive(trigger('3', { threads: [{ source: 'chat', id: 't3' }] }))
++    h.engine.attach(ticketId, '3')
++    expect(h.repo.threads.get('chat:t3')!.subscriptions).toContain(ticketId)
++    expect(h.repo.tickets.get(ticketId)!.inputs).toContainEqual(expect.objectContaining({ kind: 'trigger', triggerId: '3' }))
++  })
++})
+diff --git a/tests/fixtures/host.ts b/tests/fixtures/host.ts
+index eb3fa7c..a360322 100644
+--- a/tests/fixtures/host.ts
++++ b/tests/fixtures/host.ts
+@@ -132,8 +132,8 @@ export function subagentRuntime(agents: Map<string, FakeAgent>) {
+ }
+ 
+ /** @param seed - writes to the database before the Runtime opens it, such as records an earlier version stored. */
+-export async function startRuntime(seed?: (store: Store) => void) {
+-  const directory = mkdtempSync(join(tmpdir(), 'orchestrator-host-'))
++export async function startRuntime(seed?: (store: Store) => void, options: { stateDir?: string } = {}) {
++  const directory = options.stateDir ?? mkdtempSync(join(tmpdir(), 'orchestrator-host-'))
+   const AGENT = join(directory, 'agent-gh'), BOT = join(directory, 'lark-bot')
+   const repository = { default_branch: 'master', permissions: { push: true } }
+   vi.spyOn(Commands.prototype, 'gh').mockImplementation(async args => args[1] === 'user' ? { login: 'agent-bot' } : repository)
+@@ -297,7 +297,10 @@ export async function startRuntime(seed?: (store: Store) => void) {
+     await http(req, { writeHead: (code: number) => { status = code }, end: (data: string) => { text = data } })
+     return { status, body: JSON.parse(text) as Record<string, unknown> }
+   }
+-  async function stop() { await runtime.stop(); vi.restoreAllMocks(); rmSync(directory, { recursive: true, force: true }) }
++  async function stop(options: { keepDirectory?: boolean } = {}) {
++    await runtime.stop(); vi.restoreAllMocks()
++    if (!options.keepDirectory) rmSync(directory, { recursive: true, force: true })
++  }
+   /** The Session's model takes its next step, which takes the messages steered in since its last. */
+   const step = (sessionId: string) => { steps.get(sessionId)!() }
+   /** A step of the worker claims what waits for it, and is cut off before the Session took it. */
+diff --git a/tests/runtime-accounts.spec.ts b/tests/runtime-accounts.spec.ts
+new file mode 100644
+index 0000000..cbeedfa
+--- /dev/null
++++ b/tests/runtime-accounts.spec.ts
+@@ -0,0 +1,195 @@
++import { afterEach, describe, expect, it } from 'vitest'
++import { threadKey, type Ticket, type Trigger } from '../src/core/index.ts'
++import { KV } from '../src/kv.ts'
++import { feishu, MEMBER, startRuntime, type Host } from './fixtures/host.ts'
++
++let host: Host | undefined
++const savedEnv = { ...process.env }
++afterEach(async () => {
++  await host?.stop(); host = undefined
++  for (const key of ['MOYU_BRIDGE_TOKEN', 'MOYU_BRIDGE_HOST', 'MOYU_BRIDGE_PORT']) {
++    if (savedEnv[key] === undefined) delete process.env[key]; else process.env[key] = savedEnv[key]
++  }
++})
++
++const at = '2026-09-09T00:00:00.000Z'
++const githubOrigin: Trigger = { id: 'github-comment:7', source: 'github', threads: [{ source: 'github', id: '7' }],
++  actor: { source: 'github', id: 'alice' }, human: true, at, text: 'Please fix it',
++  channel: { source: 'github', thread: 'github:7', address: { number: '7' } }, meta: { number: 7, isPr: true } }
++function ticket(id: string, origin: Trigger): Ticket {
++  return { id, title: `Ticket ${id}`, decisionId: `decision-${id}`,
++    mandate: { strength: 'explicit', policyVersion: 'v1', basis: { via: 'listed' }, actor: origin.actor, scope: 'web' },
++    channels: [], assignments: [], inputs: [], undelivered: [], createdAt: at, updatedAt: at,
++    origin: { triggerId: origin.id, triggerIds: [origin.id] } }
++}
++
++describe('production Runtime account boundary', () => {
++  it('fans private inputs out and stops tickets only within the trigger account', async () => {
++    const aliceOrigin = feishu('1', '@bot Alice work')
++    const bobOrigin = feishu('2', '@bot Bob work', { sender_id: 'ou_bob' })
++    host = await startRuntime(store => {
++      store.triggers.save(aliceOrigin)
++      store.triggers.save(bobOrigin)
++      store.tickets.save(ticket('alice-ticket', aliceOrigin))
++      store.tickets.save(ticket('bob-ticket', bobOrigin))
++    })
++    host.runtime.setSharedRepositoryMode(true)
++    const settings = host.runtime.store.settings()
++    host.runtime.store.saveSettings({ ...settings, policy: { ...settings.policy, sources: {
++      ...settings.policy.sources,
++      feishu: { ...settings.policy.sources.feishu, allowed: [
++        { id: MEMBER, name: 'Alice' }, { id: 'ou_bob', name: 'Bob' },
++      ] },
++    } } })
++
++    const subscribeBoth = (trigger: Trigger) => {
++      const key = threadKey(trigger.threads[0]!)
++      const thread = host!.runtime.store.threads.get(key) ?? {
++        key, ref: { ...trigger.threads[0]! }, createdAt: at, subscriptions: [], correlated: [], pending: [], meta: {},
++      }
++      host!.runtime.store.threads.save({ ...thread, subscriptions: ['alice-ticket', 'bob-ticket'] })
++    }
++    const aliceBefore = host.runtime.store.tickets.get('alice-ticket')!
++    const bobBefore = host.runtime.store.tickets.get('bob-ticket')!
++    const bobFollow = feishu('3', 'Bob follow-up', { sender_id: 'ou_bob' })
++    subscribeBoth(bobFollow)
++    host.runtime.engine.receive(bobFollow)
++    const aliceAfter = host.runtime.store.tickets.get('alice-ticket')!
++    const bobAfter = host.runtime.store.tickets.get('bob-ticket')!
++    expect(aliceAfter.inputs).toEqual(aliceBefore.inputs)
++    expect(aliceAfter.updatedAt).toBe(aliceBefore.updatedAt)
++    expect(bobAfter.inputs.length).toBe(bobBefore.inputs.length + 1)
++    expect(host.runtime.store.triggers.disposition(bobFollow.id)?.fanout).toEqual(['bob-ticket'])
++
++    // Bob's follow-up cannot stop Alice's ticket.
++    const crossStop = feishu('4', 'stop Alice', { sender_id: 'ou_bob' })
++    subscribeBoth(crossStop)
++    host.runtime.engine.receive(crossStop)
++    expect(host.runtime.engine.decide(crossStop.id, { kind: 'stop', ticketId: 'alice-ticket', reason: 'cross' }))
++      .toMatchObject({ kind: 'ignore', reason: [{ code: 'stopOwnerMismatch' }] })
++    expect(host.runtime.store.tickets.get('alice-ticket')?.ended).toBeUndefined()
++
++    // Bob may stop his own ticket.
++    const ownStop = feishu('5', 'stop Bob', { sender_id: 'ou_bob' })
++    subscribeBoth(ownStop)
++    host.runtime.engine.receive(ownStop)
++    expect(host.runtime.engine.decide(ownStop.id, { kind: 'stop', ticketId: 'bob-ticket', reason: 'own' }).kind).toBe('stop')
++    expect(host.runtime.store.tickets.get('bob-ticket')?.ended).toMatchObject({ by: 'human', outcome: 'stopped' })
++    expect(host.runtime.store.tickets.get('alice-ticket')?.ended).toBeUndefined()
++  }, 30_000)
++})
++
++
++describe('Bridge to production Runtime target continuation', () => {
++  it('writes a personal GitHub-origin target Input and refuses the shared cross-account target', async () => {
++    process.env.MOYU_BRIDGE_TOKEN = 'runtime-accounts-bridge-token-0123456789'
++    process.env.MOYU_BRIDGE_HOST = '127.0.0.1'
++    process.env.MOYU_BRIDGE_PORT = '0'
++    host = await startRuntime(store => {
++      store.triggers.save(githubOrigin)
++      store.tickets.save(ticket('gh-ticket', githubOrigin))
++      store.threads.save({ key: 'github:7', ref: { source: 'github', id: '7' }, createdAt: at,
++        subscriptions: ['gh-ticket'], correlated: [], pending: [], meta: {} })
++    })
++    const bridge = (host.runtime as unknown as { bridge: { boundPort?: number } }).bridge
++    const port = bridge.boundPort
++    expect(port).toBeGreaterThan(0)
++    const body = {
++      triggerId: 'workspace:continue', conversationId: 'c9', messageId: 'm9', replyToMessageId: null,
++      actor: { id: 'owner', name: 'MoYu Owner' }, text: 'Continue the GitHub ticket', at: new Date().toISOString(),
++      targetTicketId: 'gh-ticket', sharedRepository: false,
++      executionSpec: { repository: 'acme/widgets', baseBranch: 'master', baseCommit: null, model: null, mode: 'execute' },
++    }
++    const post = (payload: Record<string, unknown>) => fetch(`http://127.0.0.1:${port}/bridge/v1/triggers`, {
++      method: 'POST', headers: { authorization: 'Bearer runtime-accounts-bridge-token-0123456789', 'content-type': 'application/json' },
++      body: JSON.stringify(payload),
++    })
++    const personal = await post(body)
++    expect(personal.status).toBe(200)
++    expect(host.runtime.store.tickets.get('gh-ticket')?.inputs.length).toBe(1)
++
++    const beforeShared = host.runtime.store.tickets.get('gh-ticket')!.inputs.length
++    const shared = await post({ ...body, triggerId: 'workspace:shared', sharedRepository: true })
++    expect(shared.status).toBe(403)
++    expect(host.runtime.store.tickets.get('gh-ticket')?.inputs.length).toBe(beforeShared)
++
++    // Binding latches the instance before member access opens.
++    host.runtime.setSharedRepositoryMode(true)
++
++    // Once the instance has seen a shared repository, an older queued Trigger
++    // carrying the personal marker cannot regain the exemption.
++    const old = { ...body, triggerId: 'workspace:old-personal', id: 'workspace:old-personal',
++      source: 'workspace', human: true, addressed: 'direct' as const,
++      threads: [{ source: 'github', id: '7' }],
++      channel: { source: 'workspace', thread: 'workspace:c9', address: { conversationId: 'c9' } },
++      meta: { sharedRepository: false, targetTicketId: 'gh-ticket' } }
++    host.runtime.engine.receive(old as never)
++    expect(host.runtime.store.tickets.get('gh-ticket')?.inputs.length).toBe(beforeShared)
++  }, 30_000)
++})
++
++
++describe('persisted shared mode', () => {
++  it('starts shared from the persisted flag before any delivery and still allows the same account', async () => {
++    const workspaceOrigin: Trigger = { id: 'workspace:owner', source: 'workspace',
++      threads: [{ source: 'workspace', id: 'owner-thread' }], actor: { source: 'workspace', id: 'owner' },
++      human: true, at, text: 'Owner work', channel: { source: 'workspace', thread: 'workspace:owner', address: { conversationId: 'owner' } },
++      meta: {} }
++    host = await startRuntime(store => {
++      store.set(KV.runtime.sharedRepository, true)
++      store.triggers.save(workspaceOrigin)
++      store.tickets.save(ticket('owner-ticket', workspaceOrigin))
++      store.threads.save({ key: 'workspace:owner-thread', ref: { source: 'workspace', id: 'owner-thread' }, createdAt: at,
++        subscriptions: ['owner-ticket'], correlated: [], pending: [], meta: {} })
++    })
++    // No shared delivery ran in this process; startup restored the persisted mode.
++    expect(host.runtime.store.get(KV.runtime.sharedRepository)).toBe(true)
++    const old = { ...workspaceOrigin, id: 'workspace:old-after-restart', triggerId: 'workspace:old-after-restart',
++      actor: { source: 'workspace', id: 'mallory' }, meta: { sharedRepository: false, targetTicketId: 'owner-ticket' } }
++    const before = host.runtime.store.tickets.get('owner-ticket')!.inputs.length
++    host.runtime.engine.receive(old as never)
++    expect(host.runtime.store.tickets.get('owner-ticket')!.inputs.length).toBe(before)
++
++    // The same account still works after the persisted shared mode is restored.
++    host.runtime.engine.receive({ ...workspaceOrigin, id: 'workspace:owner-follow', meta: { sharedRepository: false } })
++    expect(host.runtime.store.tickets.get('owner-ticket')!.inputs.length).toBe(before + 1)
++  }, 30_000)
++})
++
++
++describe('Bridge mode confirmation survives restart', () => {
++  it('persists /mode through production assembly and restores it before any business delivery', async () => {
++    process.env.MOYU_BRIDGE_TOKEN = 'runtime-accounts-bridge-token-0123456789'
++    process.env.MOYU_BRIDGE_HOST = '127.0.0.1'
++    process.env.MOYU_BRIDGE_PORT = '0'
++    const workspaceOrigin: Trigger = { id: 'workspace:owner', source: 'workspace',
++      threads: [{ source: 'workspace', id: 'owner-thread' }], actor: { source: 'workspace', id: 'owner' },
++      human: true, at, text: 'Owner work', channel: { source: 'workspace', thread: 'workspace:owner', address: { conversationId: 'owner' } },
++      meta: {} }
++    host = await startRuntime(store => {
++      store.triggers.save(workspaceOrigin)
++      store.tickets.save(ticket('owner-ticket', workspaceOrigin))
++      store.threads.save({ key: 'workspace:owner-thread', ref: { source: 'workspace', id: 'owner-thread' }, createdAt: at,
++        subscriptions: ['owner-ticket'], correlated: [], pending: [], meta: {} })
++    })
++    const port = (host.runtime as unknown as { bridge: { boundPort?: number } }).bridge.boundPort!
++    const confirmed = await fetch(`http://127.0.0.1:${port}/bridge/v1/mode`, {
++      method: 'POST', headers: { authorization: 'Bearer runtime-accounts-bridge-token-0123456789', 'content-type': 'application/json' },
++      body: JSON.stringify({ sharedRepository: true }),
++    })
++    expect(confirmed.status).toBe(200)
++    await expect(confirmed.json()).resolves.toEqual({ sharedRepository: true })
++    expect(host.runtime.store.get(KV.runtime.sharedRepository)).toBe(true)
++
++    const directory = host.directory
++    await host.stop({ keepDirectory: true })
++    host = await startRuntime(undefined, { stateDir: directory })
++    expect(host.runtime.store.get(KV.runtime.sharedRepository)).toBe(true)
++    const before = host.runtime.store.tickets.get('owner-ticket')!.inputs.length
++    host.runtime.engine.receive({ ...workspaceOrigin, id: 'workspace:mallory', actor: { source: 'workspace', id: 'mallory' },
++      meta: { sharedRepository: false } } as never)
++    expect(host.runtime.store.tickets.get('owner-ticket')!.inputs.length).toBe(before)
++    host.runtime.engine.receive({ ...workspaceOrigin, id: 'workspace:owner-follow', meta: { sharedRepository: false } } as never)
++    expect(host.runtime.store.tickets.get('owner-ticket')!.inputs.length).toBe(before + 1)
++  }, 30_000)
++})

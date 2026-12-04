@@ -13,7 +13,15 @@ interface GithubApiRepository {
   full_name: string;
   default_branch: string;
   private: boolean;
+  owner?: { id?: number; login?: string; type?: string };
   permissions?: { admin?: boolean; push?: boolean; maintain?: boolean };
+}
+
+export interface GithubOrganizationBinding {
+  githubRepositoryId: number;
+  fullName: string;
+  defaultBranch: string;
+  organization: { id: number; login: string };
 }
 
 function ghErrorCode(error: unknown): number | null {
@@ -117,4 +125,42 @@ export async function requireWritableGithubRepository(
     );
   }
   return { ...summary, githubRepositoryId: repository.id };
+}
+
+/**
+ * Resolves the GitHub organisation and numeric ids for an administrator
+ * binding the shared target repository. The numeric organisation id is what the
+ * server compares on later bindings; the login alone is not accepted as proof
+ * of ownership because it can be renamed. The dedicated account must be able to
+ * read the repository, which is also how it proves the repository exists.
+ */
+export async function readOrganizationRepositoryBinding(
+  config: ApiConfig,
+  fullName: string,
+): Promise<GithubOrganizationBinding> {
+  const repository = await ghJson<GithubApiRepository>(config, ['api', `repos/${fullName}`]);
+  if (repository.full_name.toLowerCase() !== fullName.toLowerCase()) {
+    throw ApiProblem.forbidden('GitHub returned a different repository than requested');
+  }
+  if (repository.owner?.type !== 'Organization') {
+    throw ApiProblem.invalid('目标仓库必须属于 GitHub 组织，不能绑定个人仓库');
+  }
+  const organizationId = repository.owner.id;
+  const organizationLogin = repository.owner.login;
+  if (
+    typeof organizationId !== 'number' ||
+    !Number.isSafeInteger(organizationId) ||
+    organizationId <= 0 ||
+    !organizationLogin
+  ) {
+    throw ApiProblem.unavailable(
+      'GitHub did not return the organisation identity for this repository',
+    );
+  }
+  return {
+    githubRepositoryId: repository.id,
+    fullName: repository.full_name,
+    defaultBranch: repository.default_branch,
+    organization: { id: organizationId, login: organizationLogin },
+  };
 }

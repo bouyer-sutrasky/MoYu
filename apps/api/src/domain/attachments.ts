@@ -3,7 +3,7 @@ import { createReadStream } from 'node:fs';
 import { mkdir, realpath, rename, rm, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 
-import { and, eq, inArray, isNull } from 'drizzle-orm';
+import { and, eq, inArray, isNull, or, sql } from 'drizzle-orm';
 import type { FastifyReply } from 'fastify';
 
 import {
@@ -281,7 +281,16 @@ export async function ownedConversation(
     .from(conversations)
     .innerJoin(repositories, eq(repositories.id, conversations.repositoryId))
     .leftJoin(taskLinks, eq(taskLinks.conversationId, conversations.id))
-    .where(and(eq(conversations.id, conversationId), eq(repositories.ownerId, ownerId)))
+    .where(
+      and(
+        eq(conversations.id, conversationId),
+        eq(conversations.ownerId, ownerId),
+        or(
+          eq(repositories.ownerId, ownerId),
+          sql`exists (select 1 from organization_members om where om.organization_id = ${repositories.organizationId} and om.owner_id = ${ownerId})`,
+        ),
+      ),
+    )
     .limit(1);
   if (!row) {
     throw ApiProblem.notFound('Conversation not found');

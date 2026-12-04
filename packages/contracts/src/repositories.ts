@@ -200,6 +200,8 @@ export type RepositoryDeletion = z.infer<typeof repositoryDeletionSchema>;
 
 export const repositorySummarySchema = z.object({
   id: uuidSchema,
+  /** Set when this row is shared by every member of an organisation. */
+  organizationId: uuidSchema.nullable().optional(),
   fullName: z.string().min(1),
   githubRepositoryId: z.number().int().nullable(),
   defaultBranch: z.string().min(1),

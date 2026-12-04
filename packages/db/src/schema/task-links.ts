@@ -55,6 +55,12 @@ export const taskLinks = pgTable(
      * Empty until a decision names this task, and never inferred from state alone.
      */
     decision: jsonb('decision').$type<Record<string, unknown>>().notNull().default({}),
+    /**
+     * Internal runtime ticket a routed decision still has to resolve. It is not
+     * exposed to clients: only after the target task and its owner are confirmed
+     * does the decision copy target fields into the client-visible result.
+     */
+    routingTargetTicketId: text('routing_target_ticket_id'),
     /** Execution admission lease held while a resumed task runs. */
     runtimeLeaseId: uuid('runtime_lease_id').references(() => runtimeLeases.id, {
       onDelete: 'set null',

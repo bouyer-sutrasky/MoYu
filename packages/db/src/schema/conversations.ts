@@ -65,10 +65,11 @@ export const conversations = pgTable(
     uniqueIndex('conversations_owner_client_request_uq')
       .on(table.ownerId, table.clientRequestId)
       .where(sql`${table.clientRequestId} is not null`),
-    // One Work conversation per imported GitHub thread; the import projection and a
-    // repeated Bridge event both resolve to this row instead of creating another task.
+    // One imported GitHub thread per owner and repository. A shared repository
+    // may have the same public Issue imported by two accounts; their private
+    // conversations must stay separate instead of colliding on one row.
     uniqueIndex('conversations_repository_external_uq')
-      .on(table.repositoryId, table.source, table.externalKey)
+      .on(table.ownerId, table.repositoryId, table.source, table.externalKey)
       .where(sql`${table.externalKey} is not null`),
   ],
 );

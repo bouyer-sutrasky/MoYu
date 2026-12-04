@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import clsx from 'clsx';
+import { startAuthentication } from '@simplewebauthn/browser';
 
 import {
   workspaceEventSchema,
@@ -21,7 +22,11 @@ import {
   saveNotificationSettings,
   type NotificationSettings,
 } from '../lib/activity';
-import { deliverWebNotification } from '../lib/notifications';
+import {
+  activateOwnerNotifications,
+  deliverWebNotification,
+  stopOwnerNotifications,
+} from '../lib/notifications';
 import { clearOwnerDrafts, moveDraftToAlias } from '../lib/drafts';
 import { clearOwnerDraftFiles } from '../lib/attachmentDrafts';
 import { describeApiError } from '../lib/errors';
@@ -37,10 +42,13 @@ import { SettingsPage } from './SettingsDialog';
 import { AddRepositoryDialog } from './AddRepositoryDialog';
 import { RepositoriesPage, type RepositoryAction } from './RepositoriesPage';
 import { SuperagentPage } from './SuperagentPage';
-import { Sidebar } from './Sidebar';
+import { Sidebar, type Mode, type SidebarPage } from './Sidebar';
+import { MyTasksPage } from './MyTasksPage';
+import { TeamActivityPage } from './TeamActivityPage';
 import { loadLastTaskRepositoryId, saveLastTaskRepositoryId } from './repositoryPreference';
 import type { SettingsGroup } from '../superagent/contract';
 import {
+  isBareWorkspaceRoute,
   isPermanentTargetFailure,
   parseWorkspaceRoute,
   sameWorkspaceRoute,
@@ -50,7 +58,7 @@ import {
 } from './workspaceRoute';
 import styles from './WorkspaceShell.module.css';
 
-type Mode = 'work' | 'chat';
+type Page = SidebarPage;
 type LoadStatus = 'idle' | 'loading' | 'ready' | 'error';
 type PageStatus = 'idle' | 'loading' | 'error';
 type ConnectionStatus = 'initial' | 'retrying' | 'connected' | 'disconnected';
@@ -209,6 +217,10 @@ export function WorkspaceShell({
     loadNotificationSettings(me.owner.id),
   );
   const [unreadCount, setUnreadCount] = useState(0);
+  // Mirror the server's session-bound unlock so opening Chat/SuperAgent does
+  // not depend on the parent's refresh having rendered before the click ends.
+  const [adminUnlocked, setAdminUnlocked] = useState(me.adminUnlocked);
+  const [adminNotice, setAdminNotice] = useState<string | null>(null);
   const [route, setRoute] = useState<WorkspaceRoute>(() =>
     parseWorkspaceRoute(window.location.search),
   );
@@ -266,6 +278,16 @@ export function WorkspaceShell({
   messagesNextCursorRef.current = messagesNextCursor;
   messagesNewerCursorRef.current = messagesNewerCursor;
   conversationsNextCursorRef.current = conversationsNextCursor;
+
+  // A new sign-in reactivates this owner's deliveries; logout had marked the
+  // previous owner stopped so late async work could not notify for them.
+  useEffect(() => {
+    activateOwnerNotifications(me.owner.id);
+  }, [me.owner.id]);
+
+  const isAdmin = me.owner.role === 'admin';
+  // Chat and the chat avatar settings are both administrator + Passkey surfaces.
+  const chatAvailable = isAdmin && adminUnlocked;
 
   const loadRepositories = useCallback(
     async (silent = false) => {
@@ -395,6 +417,68 @@ export function WorkspaceShell({
     return () => window.removeEventListener('popstate', onPopState);
   }, []);
 
+  /**
+   * Runs the administrator Passkey ceremony for a gated surface. Cancelling the
+   * authenticator, an unsupported browser or a failed verification all return
+   * false with a short inline message; nothing is thrown and the caller stays
+   * exactly where it was (Work).
+   */
+  const ensureAdminUnlocked = useCallback(
+    async (action: string): Promise<boolean> => {
+      if (adminUnlocked) return true;
+      if (!me.adminUnlockable) {
+        setAdminNotice(`${action}需要管理员 Passkey，但当前会话没有可用的解锁方式。`);
+        return false;
+      }
+      setAdminNotice(null);
+      try {
+        const options = await api.adminUnlockOptions();
+        const response = await startAuthentication({
+          optionsJSON: options.optionsJSON as never,
+        });
+        const result = await api.verifyAdminUnlock(
+          options.ceremonyId,
+          response as unknown as Record<string, unknown>,
+        );
+        if (!result.unlocked) {
+          setAdminNotice(`${action}需要管理员 Passkey 解锁，本次未解锁，已取消。`);
+          return false;
+        }
+        setAdminUnlocked(true);
+        await onRefreshMe();
+        return true;
+      } catch (caught) {
+        if (caught instanceof ApiClientError && caught.status === 401) {
+          onSessionLost();
+          return false;
+        }
+        // NotAllowedError (user cancelled), unavailable authenticator or a
+        // server rejection are all expected outcomes for this button.
+        setAdminNotice(`${action}需要管理员 Passkey 解锁，本次未解锁，已取消。`);
+        return false;
+      }
+    },
+    [adminUnlocked, me.adminUnlockable, onRefreshMe, onSessionLost],
+  );
+
+  const handleLogout = useCallback(async () => {
+    // Close this account's visible notifications and invalidate in-flight
+    // deliveries before the next account can render on the same device.
+    stopOwnerNotifications(me.owner.id);
+    try {
+      await api.logout();
+    } catch {
+      // The session may already be revoked; still clear this browser's data.
+    }
+    clearOwnerDrafts(me.owner.id);
+    try {
+      await clearOwnerDraftFiles(me.owner.id);
+    } catch {
+      // Local storage can be unavailable in a restricted browser.
+    }
+    onLoggedOut();
+  }, [me.owner.id, onLoggedOut]);
+
   const retryRouteRestore = useCallback(() => {
     setRouteNotice(null);
     setRouteRetryKey((current) => current + 1);
@@ -407,6 +491,7 @@ export function WorkspaceShell({
       commitRoute({
         ...current,
         repositories: undefined,
+        organization: undefined,
         settings:
           section === 'superagent' && settings?.section === 'superagent'
             ? settings
@@ -426,6 +511,8 @@ export function WorkspaceShell({
     commitRoute({
       ...current,
       settings: null,
+      organization: undefined,
+      activityId: null,
       repositories: current.repositories ?? { repositoryId: selectedRepositoryIdRef.current },
     });
     setSidebarOpen(false);
@@ -433,7 +520,12 @@ export function WorkspaceShell({
 
   const selectManagementRepository = useCallback(
     (repositoryId: string) => {
-      commitRoute({ ...routeRef.current, settings: null, repositories: { repositoryId } });
+      commitRoute({
+        ...routeRef.current,
+        settings: null,
+        organization: undefined,
+        repositories: { repositoryId },
+      });
     },
     [commitRoute],
   );
@@ -444,6 +536,7 @@ export function WorkspaceShell({
       if (settings?.section !== 'superagent' || settings.repositoryId === repositoryId) return;
       commitRoute({
         ...routeRef.current,
+        organization: undefined,
         settings: { section: 'superagent', repositoryId, group: 'source' },
       });
     },
@@ -456,6 +549,7 @@ export function WorkspaceShell({
       if (settings?.section !== 'superagent') return;
       commitRoute({
         ...routeRef.current,
+        organization: undefined,
         settings: { section: 'superagent', repositoryId: settings.repositoryId, ...query },
       });
     },
@@ -465,7 +559,87 @@ export function WorkspaceShell({
   function closeManagement(nextMode: Mode) {
     setMode(nextMode);
     setSidebarOpen(false);
-    commitRoute({ ...routeRef.current, settings: null, repositories: undefined });
+    const current = routeRef.current;
+    commitRoute({
+      ...current,
+      // Work needs a concrete repository. Resolve it internally when leaving
+      // an owner-wide or settings page without a Work target.
+      repositoryId: current.repositoryId ?? selectedRepositoryIdRef.current,
+      settings: null,
+      repositories: undefined,
+      organization: undefined,
+    });
+  }
+
+  function openTasks() {
+    routeApplySeqRef.current += 1;
+    setMode('work');
+    setCreatingTask(false);
+    setRouteNotice(null);
+    setSidebarOpen(false);
+    // A truly bare address is the 我的任务 home; it must survive a refresh.
+    commitRoute({
+      repositoryId: null,
+      conversationId: null,
+      settings: null,
+      repositories: undefined,
+      organization: undefined,
+      activityId: null,
+    });
+  }
+
+  function openOrganization() {
+    setMode('work');
+    setCreatingTask(false);
+    setRouteNotice(null);
+    setSidebarOpen(false);
+    commitRoute({
+      ...routeRef.current,
+      settings: null,
+      repositories: undefined,
+      organization: true,
+      activityId: null,
+    });
+  }
+
+  function openOrganizationActivity(activityId: string) {
+    setMode('work');
+    setCreatingTask(false);
+    setRouteNotice(null);
+    setSidebarOpen(false);
+    commitRoute({
+      ...routeRef.current,
+      settings: null,
+      repositories: undefined,
+      organization: true,
+      activityId,
+    });
+  }
+
+  async function changeMode(nextMode: Mode) {
+    if (nextMode === 'work') {
+      closeManagement('work');
+      return;
+    }
+    // The Chat tab is rendered only for administrators; this is the second
+    // (and still UX-only) guard in case the state changes mid-render.
+    if (!isAdmin) {
+      setMode('work');
+      return;
+    }
+    const unlocked = await ensureAdminUnlocked('Chat');
+    if (!unlocked) return;
+    closeManagement('chat');
+  }
+
+  async function openSuperagent() {
+    if (!isAdmin) return;
+    const unlocked = await ensureAdminUnlocked('SuperAgent 管理');
+    if (unlocked) openSettings('superagent');
+  }
+
+  function switchAccount() {
+    void handleLogout();
   }
 
   function updateNotificationSettings(next: NotificationSettings) {
@@ -958,6 +1132,17 @@ export function WorkspaceShell({
   }, [selectedConversationId, messagesStatus]);
 
   useEffect(() => {
+    setAdminUnlocked(me.adminUnlocked);
+  }, [me.adminUnlocked, me.owner.id]);
+
+  // A role or lock change can invalidate a Chat surface that was already open.
+  // Render already refuses ChatPane, and this effect restores the Work mode so
+  // the address and controls do not stay in a mode the session cannot use.
+  useEffect(() => {
+    if (mode === 'chat' && !chatAvailable) setMode('work');
+  }, [chatAvailable, mode]);
+
+  useEffect(() => {
     void loadRepositories();
   }, [loadRepositories]);
 
@@ -1194,6 +1379,21 @@ export function WorkspaceShell({
       return;
     }
 
+    // 我的任务 and the organisation page are owner-wide surfaces. Resolve a
+    // repository internally for 新建任务, but do not write it into a bare
+    // address: a refresh must stay on the owner-wide page instead of silently
+    // turning it into a Work conversation.
+    const homeRoute = isBareWorkspaceRoute(desired) || desired.organization === true;
+    if (homeRoute && !desired.repositoryId && !desired.conversationId) {
+      if (selectedRepositoryIdRef.current !== fallbackRepositoryId) {
+        setSelectedRepositoryId(fallbackRepositoryId);
+      }
+      if (selectedConversationIdRef.current) {
+        setSelectedConversationId(null);
+      }
+      return;
+    }
+
     const repositoryId = desired.repositoryId ?? fallbackRepositoryId;
     if (!desired.repositoryId) {
       commitRoute(
@@ -1319,6 +1519,7 @@ export function WorkspaceShell({
         conversationId: target.conversationId,
         settings: null,
         repositories: undefined,
+        organization: undefined,
       });
       // The address effect validates the target (`GET conversations/:id`)
       // before it opens it, so a deleted or forbidden conversation falls back
@@ -1338,7 +1539,16 @@ export function WorkspaceShell({
       if (typeof payload !== 'object' || payload === null) return;
       const message = payload as Record<string, unknown>;
       if (message.type !== 'moyu:notification-open') return;
-      if (typeof message.repositoryId !== 'string' || typeof message.conversationId !== 'string') {
+      if (
+        message.ownerId !== me.owner.id ||
+        typeof message.repositoryId !== 'string' ||
+        typeof message.conversationId !== 'string'
+      ) {
+        // A notification produced by the previous account must not routable
+        // after a switch. Acknowledge so the worker does not re-navigate to it.
+        const ignoredPort = event.ports[0];
+        ignoredPort?.postMessage({ type: 'moyu:notification-consumed' });
+        ignoredPort?.close();
         return;
       }
       window.focus();
@@ -1419,6 +1629,7 @@ export function WorkspaceShell({
             setUnreadCount((current) => current + 1);
           }
           void deliverWebNotification({
+            ownerId: me.owner.id,
             event,
             settings: loadNotificationSettings(me.owner.id),
             repositories: repositoriesRef.current,
@@ -1508,13 +1719,23 @@ export function WorkspaceShell({
     [repositories, selectedRepositoryId],
   );
 
-  const page = route.repositories
+  const page: Page = route.repositories
     ? 'repositories'
-    : route.settings?.section === 'superagent'
-      ? 'superagent'
-      : route.settings
-        ? 'settings'
-        : 'work';
+    : route.organization
+      ? 'organization'
+      : route.settings?.section === 'superagent'
+        ? chatAvailable
+          ? 'superagent'
+          : 'work'
+        : route.settings
+          ? route.settings.section === 'chat' && !chatAvailable
+            ? 'work'
+            : 'settings'
+          : route.repositoryId || route.conversationId
+            ? 'work'
+            : mode === 'chat'
+              ? 'work'
+              : 'tasks';
   const pageRef = useRef<HTMLElement | null>(null);
   const detailsVisible = page === 'work' && mode === 'work' && detailsOpen;
   const managementRepositoryId = route.repositories?.repositoryId ?? null;
@@ -1528,6 +1749,47 @@ export function WorkspaceShell({
   useEffect(() => {
     if (page !== 'work') pageRef.current?.focus();
   }, [page]);
+
+  // Chat profile settings and SuperAgent management are administrator surfaces
+  // that additionally require the session-bound Passkey unlock. Repair an old
+  // address (for example a bookmarked ?settings=chat) to Work instead of
+  // rendering a page whose first request would be a 403. Deep-linked Work
+  // repository/conversation parameters are kept.
+  useEffect(() => {
+    const settings = route.settings;
+    if (!settings) return;
+    const blocked =
+      (settings.section === 'chat' || settings.section === 'superagent') && !chatAvailable;
+    if (!blocked) return;
+    if (!route.repositoryId) {
+      if (repositoriesStatus !== 'ready') return;
+      // Wait for the internal repository resolution so the repaired URL points
+      // at Work; only a deployment with zero repositories falls back to home.
+      if (repositories.length > 0 && !selectedRepositoryId) return;
+    }
+    setAdminNotice(
+      settings.section === 'superagent'
+        ? 'SuperAgent 管理需要管理员 Passkey 解锁。'
+        : '聊天设置仅对已解锁的管理员开放。',
+    );
+    commitRoute(
+      {
+        ...route,
+        repositoryId: route.repositoryId ?? selectedRepositoryId,
+        settings: null,
+        repositories: undefined,
+        organization: undefined,
+      },
+      { replace: true },
+    );
+  }, [
+    chatAvailable,
+    commitRoute,
+    repositories.length,
+    repositoriesStatus,
+    route,
+    selectedRepositoryId,
+  ]);
 
   useEffect(() => {
     if (!hasRemoval) return;
@@ -1786,7 +2048,7 @@ export function WorkspaceShell({
     setCreatingTask(false);
     setSelectedRepositoryId(id);
     setSelectedConversationId(null);
-    commitRoute({ repositoryId: id, conversationId: null, settings: null });
+    commitRoute({ repositoryId: id, conversationId: null, settings: null, activityId: null });
     setSidebarOpen(false);
   }
 
@@ -1801,6 +2063,7 @@ export function WorkspaceShell({
       conversationId: null,
       settings: null,
       repositories: undefined,
+      organization: undefined,
     });
   }
 
@@ -1819,6 +2082,7 @@ export function WorkspaceShell({
       conversationId: id,
       settings: null,
       repositories: undefined,
+      organization: undefined,
     });
   }
 
@@ -1832,6 +2096,7 @@ export function WorkspaceShell({
       ...routeRef.current,
       repositoryId: created.repositoryId ?? routeRef.current.repositoryId,
       conversationId: created.id,
+      organization: undefined,
     });
     const repositoryId = selectedRepositoryIdRef.current;
     if (repositoryId) {
@@ -1854,7 +2119,14 @@ export function WorkspaceShell({
       >
         <Sidebar
           mode={mode}
-          onModeChange={closeManagement}
+          onModeChange={(next) => void changeMode(next)}
+          account={{
+            loginName: me.owner.loginName,
+            displayName: me.owner.displayName,
+            role: me.owner.role,
+          }}
+          isAdmin={isAdmin}
+          adminUnlocked={adminUnlocked}
           page={page}
           selectedRepositoryId={selectedRepositoryId}
           conversations={conversations}
@@ -1872,9 +2144,12 @@ export function WorkspaceShell({
             }
           }}
           onNewTask={startNewTask}
+          onOpenTasks={openTasks}
+          onOpenOrganization={openOrganization}
           onOpenRepositories={openRepositories}
-          onOpenSuperagent={() => openSettings('superagent')}
+          onOpenSuperagent={() => void openSuperagent()}
           onOpenSettings={() => openSettings(mode === 'chat' ? 'chat' : 'appearance')}
+          onSwitchAccount={switchAccount}
           collapsed={sidebarCollapsed}
           onToggle={toggleSidebar}
           mobileOpen={sidebarOpen}
@@ -1916,9 +2191,13 @@ export function WorkspaceShell({
                       ? 'SuperAgent'
                       : page === 'settings'
                         ? '设置'
-                        : mode === 'work'
-                          ? 'Work'
-                          : 'Chat'}
+                        : page === 'tasks'
+                          ? '我的任务'
+                          : page === 'organization'
+                            ? '团队动态'
+                            : mode === 'work'
+                              ? 'Work'
+                              : 'Chat'}
                 </strong>
                 {page === 'work' && mode === 'work' && conversation && selectedRepository ? (
                   <>
@@ -1963,6 +2242,20 @@ export function WorkspaceShell({
             </div>
           </header>
 
+          {adminNotice ? (
+            <div className={styles.routeNotice} role="status">
+              <span>{adminNotice}</span>
+              <button
+                type="button"
+                className={styles.routeNoticeClose}
+                onClick={() => setAdminNotice(null)}
+                aria-label="关闭管理员解锁提示"
+              >
+                <Icon name="x" size={14} />
+              </button>
+            </div>
+          ) : null}
+
           {routeNotice ? (
             <div className={styles.routeNotice} role="status">
               <span>{routeNotice.text}</span>
@@ -2000,7 +2293,9 @@ export function WorkspaceShell({
               hidden={page !== 'work'}
             >
               {mode === 'chat' ? (
-                page === 'work' ? (
+                // Role and Passkey unlock are the server's decision; this guard
+                // only prevents mounting a pane whose every request would 403.
+                chatAvailable ? (
                   <ChatPane onSessionLost={onSessionLost} />
                 ) : null
               ) : (
@@ -2082,7 +2377,26 @@ export function WorkspaceShell({
           {page !== 'work' ? (
             <main ref={pageRef} id="main-content" className={styles.main} tabIndex={-1}>
               <div className={styles.workspacePage}>
-                {page === 'repositories' ? (
+                {page === 'tasks' ? (
+                  <MyTasksPage
+                    repositories={repositories}
+                    selectedRepositoryId={selectedRepositoryId}
+                    onOpenConversation={openConversationTarget}
+                    onNewTask={startNewTask}
+                    onSessionLost={onSessionLost}
+                  />
+                ) : page === 'organization' ? (
+                  <TeamActivityPage
+                    isAdmin={isAdmin}
+                    adminUnlocked={adminUnlocked}
+                    onAdminUnlock={() => ensureAdminUnlocked('绑定共享仓库')}
+                    onRepositoryBound={() => void loadRepositories(true)}
+                    onOpenRepositories={openRepositories}
+                    onOpenActivity={openOrganizationActivity}
+                    targetActivityId={route.activityId ?? null}
+                    onSessionLost={onSessionLost}
+                  />
+                ) : page === 'repositories' ? (
                   <RepositoriesPage
                     repositories={repositories}
                     repository={managementRepository}
@@ -2104,6 +2418,7 @@ export function WorkspaceShell({
                     onUseInWork={selectRepository}
                     onBack={() => closeManagement('work')}
                     onAdd={() => setAddRepositoryOpen(true)}
+                    canManage={chatAvailable}
                     onReload={() => loadRepositories(true)}
                     onRepositoryAction={(action) => {
                       if (managedRuntimeId) void handleRepositoryAction(managedRuntimeId, action);
@@ -2120,22 +2435,26 @@ export function WorkspaceShell({
                     onSessionLost={onSessionLost}
                   />
                 ) : route.settings?.section === 'superagent' ? (
-                  <SuperagentPage
-                    repositories={repositories}
-                    repositoryId={
-                      repositories.some((item) => item.id === superagentRepositoryId)
-                        ? superagentRepositoryId
-                        : null
-                    }
-                    route={route.settings}
-                    loading={repositoriesStatus === 'loading'}
-                    error={repositoriesError}
-                    onReload={() => void loadRepositories()}
-                    onRepositoryChange={changeSuperagentRepository}
-                    onNavigate={changeSuperagentLocation}
-                    onSessionLost={onSessionLost}
-                    onAdd={() => setAddRepositoryOpen(true)}
-                  />
+                  // The effect above repairs a locked/member deep link, but the
+                  // render must also never mount an admin-only settings page.
+                  chatAvailable ? (
+                    <SuperagentPage
+                      repositories={repositories}
+                      repositoryId={
+                        repositories.some((item) => item.id === superagentRepositoryId)
+                          ? superagentRepositoryId
+                          : null
+                      }
+                      route={route.settings}
+                      loading={repositoriesStatus === 'loading'}
+                      error={repositoriesError}
+                      onReload={() => void loadRepositories()}
+                      onRepositoryChange={changeSuperagentRepository}
+                      onNavigate={changeSuperagentLocation}
+                      onSessionLost={onSessionLost}
+                      onAdd={() => setAddRepositoryOpen(true)}
+                    />
+                  ) : null
                 ) : route.settings ? (
                   <SettingsPage
                     me={me}
@@ -2146,16 +2465,7 @@ export function WorkspaceShell({
                     onNotificationSettingsChange={updateNotificationSettings}
                     unreadCount={unreadCount}
                     onRefreshMe={onRefreshMe}
-                    onLoggedOut={async () => {
-                      clearOwnerDrafts(me.owner.id);
-                      try {
-                        await clearOwnerDraftFiles(me.owner.id);
-                      } catch {
-                        // Local storage can be unavailable in a restricted browser.
-                      } finally {
-                        onLoggedOut();
-                      }
-                    }}
+                    onLoggedOut={handleLogout}
                     onSessionLost={onSessionLost}
                   >
                     {route.settings.section === 'activity' ? (

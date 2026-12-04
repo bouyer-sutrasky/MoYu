@@ -18,8 +18,20 @@ const ROLLBACK = path.join(
   ROOT,
   'packages/db/migrations/rollback/0025_colossal_star_brand.down.sql',
 );
+const ROLLBACK_0026 = path.join(ROOT, 'packages/db/migrations/rollback/0026_brief_ink.down.sql');
+const FORWARD_0026 = path.join(ROOT, 'packages/db/migrations/0026_brief_ink.sql');
+const ROLLBACK_0027 = path.join(ROOT, 'packages/db/migrations/rollback/0027_broken_naoko.down.sql');
+const FORWARD_0027 = path.join(ROOT, 'packages/db/migrations/0027_broken_naoko.sql');
+const ROLLBACK_0028 = path.join(
+  ROOT,
+  'packages/db/migrations/rollback/0028_routing_target.down.sql',
+);
+const FORWARD_0028 = path.join(ROOT, 'packages/db/migrations/0028_routing_target.sql');
 
 let hash = '';
+let hash0026 = '';
+let hash0027 = '';
+let hash0028 = '';
 let latestLedgerTotal = 0;
 const databases: TestDatabase[] = [];
 
@@ -59,12 +71,33 @@ async function readState(database: TestDatabase) {
   };
 }
 
-function runRollback(database: TestDatabase) {
+function runRollbackFile(database: TestDatabase, file: string, fileHash: string) {
   return spawnSync(
     'psql',
-    [database.url, '-v', 'ON_ERROR_STOP=1', '-v', `hash=${hash}`, '-f', ROLLBACK],
+    [database.url, '-v', 'ON_ERROR_STOP=1', '-v', `hash=${fileHash}`, '-f', file],
     { encoding: 'utf8' },
   );
+}
+
+/**
+ * Roll back the later organisation migration first. 0026 uses the account_role
+ * enum created by 0025, so reversing 0025 while 0026 is applied is not a valid
+ * history; the test follows the documented reverse order.
+ */
+function runRollback(database: TestDatabase) {
+  const routing = runRollbackFile(database, ROLLBACK_0028, hash0028);
+  if (routing.status !== 0) {
+    return routing;
+  }
+  const events = runRollbackFile(database, ROLLBACK_0027, hash0027);
+  if (events.status !== 0) {
+    return events;
+  }
+  const organisation = runRollbackFile(database, ROLLBACK_0026, hash0026);
+  if (organisation.status !== 0) {
+    return organisation;
+  }
+  return runRollbackFile(database, ROLLBACK, hash);
 }
 
 afterEach(async () => {
@@ -77,6 +110,15 @@ describe('0025 rollback and re-apply on real PostgreSQL', () => {
   beforeAll(async () => {
     hash = createHash('sha256')
       .update(await readFile(FORWARD))
+      .digest('hex');
+    hash0026 = createHash('sha256')
+      .update(await readFile(FORWARD_0026))
+      .digest('hex');
+    hash0027 = createHash('sha256')
+      .update(await readFile(FORWARD_0027))
+      .digest('hex');
+    hash0028 = createHash('sha256')
+      .update(await readFile(FORWARD_0028))
       .digest('hex');
     latestLedgerTotal = await expectedMigrationCount();
   });
@@ -102,7 +144,7 @@ describe('0025 rollback and re-apply on real PostgreSQL', () => {
     expect(rolledBack.columns).toEqual([]);
     expect(rolledBack.enums).toEqual([]);
     expect(rolledBack.enrollmentCount).toBe(1);
-    expect(rolledBack.ledgerTotal).toBe(latestLedgerTotal - 1);
+    expect(rolledBack.ledgerTotal).toBe(latestLedgerTotal - 4);
 
     await migrateDatabase(database.db);
     const reapplied = await readState(database);

@@ -51,6 +51,10 @@ export interface WorkspaceRoute {
   conversationId: string | null;
   settings: WorkspaceSettingsRoute | null;
   repositories?: { repositoryId: string | null } | undefined;
+  /** The team activity organisation page. Independent from Work deep links. */
+  organization?: boolean;
+  /** One published team-activity row to restore from an in-app link. */
+  activityId?: string | null;
 }
 
 const EMPTY_ROUTE: WorkspaceRoute = { repositoryId: null, conversationId: null, settings: null };
@@ -90,6 +94,15 @@ export function parseWorkspaceRoute(search: string): WorkspaceRoute {
       repositories: { repositoryId: uuidValue(params, 'manageRepo') },
     };
   }
+  if (params.get('view') === 'organization') {
+    return {
+      ...EMPTY_ROUTE,
+      repositoryId,
+      conversationId,
+      organization: true,
+      activityId: uuidValue(params, 'activity'),
+    };
+  }
   if (!isSettingsSection(settingsName)) {
     return { ...EMPTY_ROUTE, repositoryId, conversationId };
   }
@@ -117,6 +130,9 @@ export function workspaceRouteSearch(route: WorkspaceRoute): string {
   if (route.repositories) {
     params.set('view', 'repositories');
     if (route.repositories.repositoryId) params.set('manageRepo', route.repositories.repositoryId);
+  } else if (route.organization) {
+    params.set('view', 'organization');
+    if (route.activityId) params.set('activity', route.activityId);
   } else if (route.settings) {
     params.set('settings', route.settings.section);
     if (route.settings.repositoryId) params.set('settingsRepo', route.settings.repositoryId);
@@ -137,6 +153,22 @@ export function workspaceRouteUrl(pathname: string, route: WorkspaceRoute, hash 
 
 export function sameWorkspaceRoute(left: WorkspaceRoute, right: WorkspaceRoute): boolean {
   return workspaceRouteSearch(left) === workspaceRouteSearch(right);
+}
+
+/**
+ * A bare address has no target at all. It is the 我的任务 home, not a Work
+ * conversation: the shell resolves a repository internally for 新建任务 but
+ * must not write it into the URL, otherwise a refresh would leave this page.
+ */
+export function isBareWorkspaceRoute(route: WorkspaceRoute): boolean {
+  return (
+    !route.repositoryId &&
+    !route.conversationId &&
+    !route.settings &&
+    !route.repositories &&
+    !route.organization &&
+    !route.activityId
+  );
 }
 
 /**

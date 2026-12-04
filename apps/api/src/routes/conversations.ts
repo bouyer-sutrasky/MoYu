@@ -16,6 +16,7 @@ import {
   messageListDataSchema,
   messageListQuerySchema,
   modelListDataSchema,
+  reviewChecksSchema,
   newTaskFromTaskDataSchema,
   newTaskFromTaskInputSchema,
   newTaskFromTaskPreviewDataSchema,
@@ -47,7 +48,7 @@ import {
 import type { Authenticate } from '../auth/guards';
 import type { ApiConfig } from '../config';
 import { toConversationSummary, toMessage } from '../domain/serialize';
-import { ensureConfiguredRepository, findOwnedRepository } from '../domain/repositories';
+import { ensureConfiguredRepository, findAccessibleRepository } from '../domain/repositories';
 import { assertExecutionPrepared, requestWake } from '../domain/instances';
 import { lockRepositoryForAdmission } from '../domain/repository-removal';
 import {
@@ -167,6 +168,46 @@ async function taskByConversation(
  * The newest owner command for each task, so a conversation shows a pending
  * stop/start without a second request per row.
  */
+/**
+ * Latest persisted review-check outcome for the listed tasks. This is the
+ * explicit check signal used by 我的任务, so an awaiting-review task with a
+ * failed check is shown as a check failure instead of being guessed from the
+ * generic task state.
+ */
+async function latestCheckStates(
+  database: Database,
+  taskIds: string[],
+): Promise<Map<string, 'passed' | 'failed' | 'unknown'>> {
+  const result = new Map<string, 'passed' | 'failed' | 'unknown'>();
+  if (taskIds.length === 0) return result;
+  const rows = await database
+    .select({ taskId: artifacts.taskId, metadata: artifacts.metadata })
+    .from(artifacts)
+    .where(and(inArray(artifacts.taskId, taskIds), eq(artifacts.type, 'check_report')))
+    .orderBy(desc(artifacts.createdAt), desc(artifacts.id));
+  for (const row of rows) {
+    if (!row.taskId || result.has(row.taskId)) continue;
+    const metadata = row.metadata ?? {};
+    const parsed = reviewChecksSchema.safeParse({
+      state: metadata.state ?? 'available',
+      reason: metadata.reason ?? null,
+      collectedAt: metadata.collectedAt ?? null,
+      runs: Array.isArray(metadata.runs) ? metadata.runs : [],
+    });
+    if (!parsed.success) continue;
+    const checks = parsed.data;
+    result.set(
+      row.taskId,
+      checks.state !== 'available'
+        ? 'unknown'
+        : checks.runs.some((run) => !run.passed)
+          ? 'failed'
+          : 'passed',
+    );
+  }
+  return result;
+}
+
 async function latestOperations(
   database: Database,
   taskIds: string[],
@@ -494,7 +535,11 @@ export function registerConversationRoutes(
       eq(conversations.ownerId, auth.owner.id),
     ];
     if (query.repositoryId) {
-      const repository = await findOwnedRepository(database, auth.owner.id, query.repositoryId);
+      const repository = await findAccessibleRepository(
+        database,
+        auth.owner.id,
+        query.repositoryId,
+      );
       if (!repository) {
         throw ApiProblem.notFound('Repository not found');
       }
@@ -563,10 +608,9 @@ export function registerConversationRoutes(
           })
         : null;
 
-    const operations = await latestOperations(
-      database,
-      page.flatMap((row) => (row.task ? [row.task.id] : [])),
-    );
+    const taskIds = page.flatMap((row) => (row.task ? [row.task.id] : []));
+    const operations = await latestOperations(database, taskIds);
+    const checkStates = await latestCheckStates(database, taskIds);
     const items: ConversationSummary[] = page.map((row) =>
       toConversationSummary(
         row.conversation,
@@ -575,6 +619,11 @@ export function registerConversationRoutes(
         row.task ? (operations.get(row.task.id) ?? null) : null,
       ),
     );
+    for (const item of items) {
+      if (!item.task) continue;
+      const checkState = checkStates.get(item.task.id);
+      if (checkState) item.task.checkState = checkState;
+    }
     return sendData(
       reply,
       request,
@@ -597,7 +646,7 @@ export function registerConversationRoutes(
       throw ApiProblem.invalid('Chat conversations are not part of Work');
     }
     await ensureConfiguredRepository(database, config);
-    const repository = await findOwnedRepository(database, auth.owner.id, input.repositoryId);
+    const repository = await findAccessibleRepository(database, auth.owner.id, input.repositoryId);
     if (!repository) {
       throw ApiProblem.notFound('Repository not found');
     }
@@ -902,7 +951,11 @@ export function registerConversationRoutes(
       repository: sourceRepository,
     } = await loadOwnedTask(database, auth.owner.id, params.id ?? '');
     const inheritance = await taskInheritance(database, task, sourceConversation);
-    const targetRepository = await findOwnedRepository(database, auth.owner.id, input.repositoryId);
+    const targetRepository = await findAccessibleRepository(
+      database,
+      auth.owner.id,
+      input.repositoryId,
+    );
     if (!targetRepository) throw ApiProblem.notFound('Repository not found');
     await assertExecutionPrepared(database, config, targetRepository);
     const baseCommit =
@@ -1143,7 +1196,7 @@ export function registerConversationRoutes(
         task.state === 'pending_admission' &&
         !input.replyToMessageId
       ) {
-        const repository = await findOwnedRepository(
+        const repository = await findAccessibleRepository(
           database,
           auth.owner.id,
           conversation.repositoryId,
@@ -1158,8 +1211,10 @@ export function registerConversationRoutes(
             .where(
               and(
                 eq(conversations.repositoryId, conversation.repositoryId),
+                eq(conversations.ownerId, auth.owner.id),
                 eq(conversations.source, 'github'),
                 eq(conversations.externalKey, `github:${requirement.number}`),
+                isNull(conversations.mergedIntoConversationId),
               ),
             )
             .limit(1);
@@ -1210,7 +1265,7 @@ export function registerConversationRoutes(
         task.state === 'pending_admission' &&
         !input.replyToMessageId
       ) {
-        const repository = await findOwnedRepository(
+        const repository = await findAccessibleRepository(
           database,
           auth.owner.id,
           conversation.repositoryId,
@@ -1227,8 +1282,10 @@ export function registerConversationRoutes(
             .where(
               and(
                 eq(conversations.repositoryId, conversation.repositoryId),
+                eq(conversations.ownerId, auth.owner.id),
                 eq(conversations.source, 'github'),
                 eq(conversations.externalKey, `github:${requirement.number}`),
+                isNull(conversations.mergedIntoConversationId),
               ),
             )
             .limit(1);
@@ -1248,7 +1305,12 @@ export function registerConversationRoutes(
                 const [source] = await transaction
                   .select()
                   .from(conversations)
-                  .where(eq(conversations.id, conversation.id))
+                  .where(
+                    and(
+                      eq(conversations.id, conversation.id),
+                      eq(conversations.ownerId, auth.owner.id),
+                    ),
+                  )
                   .for('update');
                 if (!source) throw ApiProblem.notFound('Conversation not found');
                 const sourceTask = await taskByConversation(transaction, source.id);
@@ -1265,9 +1327,12 @@ export function registerConversationRoutes(
                   .select()
                   .from(conversations)
                   .where(
-                    eq(
-                      conversations.id,
-                      source.mergedIntoConversationId ?? candidate.conversation.id,
+                    and(
+                      eq(
+                        conversations.id,
+                        source.mergedIntoConversationId ?? candidate.conversation.id,
+                      ),
+                      eq(conversations.ownerId, auth.owner.id),
                     ),
                   )
                   .for('update');
@@ -1421,7 +1486,7 @@ export function registerConversationRoutes(
             }
             if (merged) {
               if (merged.event) publish(merged.event);
-              const targetRepository = await findOwnedRepository(
+              const targetRepository = await findAccessibleRepository(
                 database,
                 auth.owner.id,
                 candidate.conversation.repositoryId,
@@ -1454,7 +1519,9 @@ export function registerConversationRoutes(
           const [locked] = await transaction
             .select()
             .from(conversations)
-            .where(eq(conversations.id, conversation.id))
+            .where(
+              and(eq(conversations.id, conversation.id), eq(conversations.ownerId, auth.owner.id)),
+            )
             .for('update');
           if (!locked) throw ApiProblem.notFound('Conversation not found');
           let target = locked;
@@ -1462,7 +1529,12 @@ export function registerConversationRoutes(
             const [aliased] = await transaction
               .select()
               .from(conversations)
-              .where(eq(conversations.id, locked.mergedIntoConversationId))
+              .where(
+                and(
+                  eq(conversations.id, locked.mergedIntoConversationId),
+                  eq(conversations.ownerId, auth.owner.id),
+                ),
+              )
               .for('update');
             if (!aliased) throw ApiProblem.conflict('The merged conversation no longer exists');
             target = aliased;
@@ -1564,7 +1636,7 @@ export function registerConversationRoutes(
       if (created.event) {
         publish(created.event);
       }
-      const wakeRepository = await findOwnedRepository(
+      const wakeRepository = await findAccessibleRepository(
         database,
         auth.owner.id,
         conversation.repositoryId,
@@ -1632,7 +1704,7 @@ export function registerConversationRoutes(
         throw ApiProblem.unauthorized();
       }
       const params = request.params as { id?: string };
-      const repository = await findOwnedRepository(database, auth.owner.id, params.id ?? '');
+      const repository = await findAccessibleRepository(database, auth.owner.id, params.id ?? '');
       if (!repository) {
         throw ApiProblem.notFound('Repository not found');
       }

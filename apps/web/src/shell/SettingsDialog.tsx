@@ -133,6 +133,10 @@ export function SettingsPage({
   }, [handleError]);
 
   useEffect(() => {
+    setAdminUnlocked(me.adminUnlocked);
+  }, [me.adminUnlocked]);
+
+  useEffect(() => {
     if (!isAccount) return;
     void (async () => {
       setLoading(true);
@@ -206,8 +210,9 @@ export function SettingsPage({
     setBusy('logout');
     setError(null);
     try {
-      await api.logout();
-      onLoggedOut();
+      // The shell owns logout: it revokes the session, clears this account's
+      // drafts and attachment drafts, then returns to the login page.
+      await onLoggedOut();
     } catch (caught) {
       handleError(caught);
     } finally {
@@ -275,7 +280,12 @@ export function SettingsPage({
     }
   }
 
-  const activeSection = SETTINGS_SECTIONS.find((row) => row.id === section)!;
+  const isAdmin = me.owner.role === 'admin';
+  // Chat profile endpoints require an administrator session that is also
+  // Passkey-unlocked. Members never see this section, not even as a dead tab.
+  const chatAvailable = isAdmin && adminUnlocked;
+  const visibleSections = SETTINGS_SECTIONS.filter((row) => row.id !== 'chat' || chatAvailable);
+  const activeSection = visibleSections.find((row) => row.id === section) ?? visibleSections[0]!;
 
   return (
     <>
@@ -283,8 +293,9 @@ export function SettingsPage({
         <h1>设置</h1>
       </header>
       <nav className={workspaceStyles.pageTabs} aria-label="设置分区">
-        {SETTINGS_SECTIONS.filter((row) => !ACCOUNT_SECTIONS.slice(1).includes(row.id)).map(
-          (row) => (
+        {visibleSections
+          .filter((row) => !ACCOUNT_SECTIONS.slice(1).includes(row.id))
+          .map((row) => (
             <button
               key={row.id}
               type="button"
@@ -303,8 +314,7 @@ export function SettingsPage({
                 />
               ) : null}
             </button>
-          ),
-        )}
+          ))}
       </nav>
       {isAccount ? (
         <nav className={styles.accountNav} aria-label="账号管理">
@@ -324,7 +334,10 @@ export function SettingsPage({
       <div className={styles.options}>
         <h2 className={workspaceStyles.pageSectionTitle}>{activeSection.label}</h2>
         {children}
-        {section === 'chat' ? <ChatAvatars onSessionLost={onSessionLost} /> : null}
+        {section === 'chat' && chatAvailable ? <ChatAvatars onSessionLost={onSessionLost} /> : null}
+        {section === 'chat' && !chatAvailable ? (
+          <p className={styles.muted}>聊天头像仅对已解锁的管理员开放。</p>
+        ) : null}
         {section === 'account' ? (
           <>
             <section className={styles.section} aria-labelledby="account-heading">

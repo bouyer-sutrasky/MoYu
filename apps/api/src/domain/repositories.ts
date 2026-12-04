@@ -1,7 +1,13 @@
-import { eq } from 'drizzle-orm';
+import { and, eq, isNotNull, ne, or } from 'drizzle-orm';
 
 import type { Repository } from '@moyu/db';
-import { findAdminOwner, repositories, repositoryAuditEvents, type Database } from '@moyu/db';
+import {
+  findAdminOwner,
+  organizationMembers,
+  repositories,
+  repositoryAuditEvents,
+  type Database,
+} from '@moyu/db';
 
 import type { ApiConfig } from '../config';
 import { REPOSITORY_HISTORY_RETENTION_DAYS } from '@moyu/contracts';
@@ -52,19 +58,11 @@ export async function ensureConfiguredRepository(
   return repository ?? null;
 }
 
-export async function findOwnedRepository(
-  database: Database,
-  ownerId: string,
-  repositoryId: string,
-): Promise<Repository | undefined> {
-  const [repository] = await database
-    .select()
-    .from(repositories)
-    .where(eq(repositories.id, repositoryId))
-    .limit(1);
-  if (!repository || repository.ownerId !== ownerId) {
-    return undefined;
-  }
+/**
+ * Rejects a repository that is in the removal lifecycle. Shared and personal
+ * repositories use the same rules; only the access check differs.
+ */
+function assertRepositoryUsable(repository: Repository): Repository {
   if (repository.deletionState === 'removed') {
     const expired =
       repository.removedAt !== null &&
@@ -84,6 +82,91 @@ export async function findOwnedRepository(
     );
   }
   return repository;
+}
+
+export async function findOwnedRepository(
+  database: Database,
+  ownerId: string,
+  repositoryId: string,
+): Promise<Repository | undefined> {
+  const [repository] = await database
+    .select()
+    .from(repositories)
+    .where(eq(repositories.id, repositoryId))
+    .limit(1);
+  if (!repository || repository.ownerId !== ownerId) {
+    return undefined;
+  }
+  return assertRepositoryUsable(repository);
+}
+
+/**
+ * Returns a repository the account may use: its own personal repository, or a
+ * repository bound to an organisation where the account is an active member.
+ * A non-member who knows the repository UUID gets the same 404 as a missing
+ * repository, so the response cannot confirm that the row exists.
+ */
+export async function findAccessibleRepository(
+  database: Database,
+  ownerId: string,
+  repositoryId: string,
+): Promise<Repository | undefined> {
+  const [repository] = await database
+    .select()
+    .from(repositories)
+    .where(eq(repositories.id, repositoryId))
+    .limit(1);
+  if (!repository) {
+    return undefined;
+  }
+  if (repository.ownerId !== ownerId) {
+    if (!repository.organizationId) {
+      return undefined;
+    }
+    const [membership] = await database
+      .select({ id: organizationMembers.id })
+      .from(organizationMembers)
+      .where(
+        and(
+          eq(organizationMembers.organizationId, repository.organizationId),
+          eq(organizationMembers.ownerId, ownerId),
+        ),
+      )
+      .limit(1);
+    if (!membership) {
+      return undefined;
+    }
+  }
+  return assertRepositoryUsable(repository);
+}
+
+/**
+ * Every repository the account may use: personal rows plus rows shared by an
+ * organisation it belongs to. The same row appears once even if both conditions
+ * hold.
+ */
+export async function listAccessibleRepositories(
+  database: Database,
+  ownerId: string,
+): Promise<Repository[]> {
+  return database
+    .selectDistinct({ repository: repositories })
+    .from(repositories)
+    .leftJoin(
+      organizationMembers,
+      and(
+        eq(organizationMembers.organizationId, repositories.organizationId),
+        eq(organizationMembers.ownerId, ownerId),
+      ),
+    )
+    .where(
+      and(
+        ne(repositories.deletionState, 'removed'),
+        or(eq(repositories.ownerId, ownerId), isNotNull(organizationMembers.id)),
+      ),
+    )
+    .orderBy(repositories.fullName)
+    .then((rows) => rows.map((row) => row.repository));
 }
 
 function sameCommands(left: readonly string[] | null, right: readonly string[] | null): boolean {

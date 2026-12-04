@@ -2,6 +2,7 @@ import {
   AmbiguousAccountMigrationError,
   createDatabase,
   createPool,
+  ensureDefaultOrganization,
   migrateAccounts,
 } from '@moyu/db';
 
@@ -43,6 +44,7 @@ async function main(): Promise<void> {
     const result = await migrateAccounts(database, {
       adminOwnerId: readAdminOwnerArgument(process.argv.slice(2)),
     });
+    const organization = await ensureDefaultOrganization(database);
     process.stdout.write(
       [
         '',
@@ -53,6 +55,7 @@ async function main(): Promise<void> {
         result.unmappedLegacyOwnerIds.length > 0
           ? `  preserved unmapped legacy owners: ${result.unmappedLegacyOwnerIds.join(', ')}`
           : '  preserved unmapped legacy owners: none',
+        `  organisation: ${organization.organization.displayName} (${organization.memberCount} members)`,
         '',
         result.mappedLegacyOwnerId
           ? 'The chosen legacy owner row now belongs to sutrasky; its passkeys and history were preserved.'

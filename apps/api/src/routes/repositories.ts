@@ -13,13 +13,20 @@ import {
   uuidSchema,
   type RepositorySummary,
 } from '@moyu/contracts';
-import { repositories, repositoryAuditEvents, type Database, type Repository } from '@moyu/db';
+import {
+  organizations,
+  repositories,
+  repositoryAuditEvents,
+  type Database,
+  type Repository,
+} from '@moyu/db';
 
 import type { Authenticate } from '../auth/guards';
 import type { ApiConfig } from '../config';
 import {
   ensureConfiguredRepository,
-  findOwnedRepository,
+  findAccessibleRepository,
+  listAccessibleRepositories,
   setRepositoryCheckCommands,
 } from '../domain/repositories';
 import {
@@ -43,6 +50,8 @@ export interface RepositoryRouteDependencies {
   config: ApiConfig;
   database: Database;
   authenticate: Authenticate;
+  /** Deployment identity inventory and repository configuration require unlock. */
+  authenticateAdmin: Authenticate;
 }
 
 async function summarize(
@@ -52,6 +61,7 @@ async function summarize(
 ): Promise<RepositorySummary> {
   return {
     id: repository.id,
+    organizationId: repository.organizationId,
     fullName: repository.fullName,
     githubRepositoryId: repository.githubRepositoryId,
     defaultBranch: repository.defaultBranch,
@@ -73,7 +83,7 @@ export function registerRepositoryRoutes(
   app: FastifyInstance,
   dependencies: RepositoryRouteDependencies,
 ): void {
-  const { config, database, authenticate } = dependencies;
+  const { config, database, authenticate, authenticateAdmin } = dependencies;
 
   app.get('/api/v1/repositories', { preHandler: authenticate }, async (request, reply) => {
     const auth = request.auth;
@@ -83,13 +93,7 @@ export function registerRepositoryRoutes(
 
     await ensureConfiguredRepository(database, config);
 
-    const rows = await database
-      .select()
-      .from(repositories)
-      .where(
-        and(eq(repositories.ownerId, auth.owner.id), ne(repositories.deletionState, 'removed')),
-      )
-      .orderBy(repositories.fullName);
+    const rows = await listAccessibleRepositories(database, auth.owner.id);
 
     return sendData(
       reply,
@@ -102,17 +106,21 @@ export function registerRepositoryRoutes(
     );
   });
 
-  app.get('/api/v1/github/repositories', { preHandler: authenticate }, async (request, reply) => {
-    if (!request.auth) throw ApiProblem.unauthorized();
-    const query = parseInput(githubRepositoryListQuerySchema, request.query);
-    const result = await listGithubRepositories(config, {
-      ...(query.q ? { q: query.q } : {}),
-      limit: query.limit ?? 50,
-    });
-    return sendData(reply, request, githubRepositoryListDataSchema.parse(result));
-  });
+  app.get(
+    '/api/v1/github/repositories',
+    { preHandler: authenticateAdmin },
+    async (request, reply) => {
+      if (!request.auth) throw ApiProblem.unauthorized();
+      const query = parseInput(githubRepositoryListQuerySchema, request.query);
+      const result = await listGithubRepositories(config, {
+        ...(query.q ? { q: query.q } : {}),
+        limit: query.limit ?? 50,
+      });
+      return sendData(reply, request, githubRepositoryListDataSchema.parse(result));
+    },
+  );
 
-  app.post('/api/v1/repositories', { preHandler: authenticate }, async (request, reply) => {
+  app.post('/api/v1/repositories', { preHandler: authenticateAdmin }, async (request, reply) => {
     const auth = request.auth;
     if (!auth) throw ApiProblem.unauthorized();
     const input = parseInput(createRepositoryInputSchema, request.body);
@@ -148,6 +156,20 @@ export function registerRepositoryRoutes(
           // The pre-check above is only a fast path. Re-read under the row lock
           // a concurrent removal/purge uses, so ownership, state and expiry
           // cannot change between the check and the restore.
+          // Binding locks the organisation before the repository row. Restore
+          // uses the same order so the single-target check and the restore
+          // cannot interleave with a concurrent bind and create two targets.
+          const [scope] = await transaction
+            .select({ organizationId: repositories.organizationId })
+            .from(repositories)
+            .where(eq(repositories.id, existing.id));
+          if (scope?.organizationId) {
+            await transaction
+              .select({ id: organizations.id })
+              .from(organizations)
+              .where(eq(organizations.id, scope.organizationId))
+              .for('update');
+          }
           const [current] = await transaction
             .select()
             .from(repositories)
@@ -167,6 +189,26 @@ export function registerRepositoryRoutes(
                 ? 'The repository is still being removed; retry after it finishes'
                 : 'The repository is no longer in a removable state',
             );
+          }
+          // Restoring a removed shared repository must not resurrect a second
+          // organisation target after another repository was bound meanwhile.
+          if (current.organizationId) {
+            const [otherTarget] = await transaction
+              .select({ id: repositories.id, fullName: repositories.fullName })
+              .from(repositories)
+              .where(
+                and(
+                  eq(repositories.organizationId, current.organizationId),
+                  ne(repositories.id, current.id),
+                  ne(repositories.deletionState, 'removed'),
+                ),
+              )
+              .limit(1);
+            if (otherTarget) {
+              throw ApiProblem.conflict(
+                `该组织当前已绑定共享仓库 ${otherTarget.fullName}；恢复 ${current.fullName} 会出现第二个共享目标，请先解绑或改为个人仓库`,
+              );
+            }
           }
           if (repositoryHistoryExpired(current)) {
             await deleteRepositoryHistory(transaction, current.id);
@@ -264,27 +306,31 @@ export function registerRepositoryRoutes(
    * the column directly; the platform does not forward commands to it. `null`
    * restores the process-wide REVIEW_CHECK_COMMANDS default.
    */
-  app.patch('/api/v1/repositories/:id', { preHandler: authenticate }, async (request, reply) => {
-    const auth = request.auth;
-    if (!auth) throw ApiProblem.unauthorized();
-    const params = request.params as { id?: string };
-    const input = parseInput(updateRepositoryInputSchema, request.body);
-    const repository = await findOwnedRepository(database, auth.owner.id, params.id ?? '');
-    if (!repository) throw ApiProblem.notFound('Repository not found');
-    const updated = await setRepositoryCheckCommands({
-      database,
-      repository,
-      actorOwnerId: auth.owner.id,
-      commands: input.checkCommands,
-    });
-    return sendData(
-      reply,
-      request,
-      repositoryDataSchema.parse({
-        repository: await summarize(database, config, updated),
-      }),
-    );
-  });
+  app.patch(
+    '/api/v1/repositories/:id',
+    { preHandler: authenticateAdmin },
+    async (request, reply) => {
+      const auth = request.auth;
+      if (!auth) throw ApiProblem.unauthorized();
+      const params = request.params as { id?: string };
+      const input = parseInput(updateRepositoryInputSchema, request.body);
+      const repository = await findAccessibleRepository(database, auth.owner.id, params.id ?? '');
+      if (!repository) throw ApiProblem.notFound('Repository not found');
+      const updated = await setRepositoryCheckCommands({
+        database,
+        repository,
+        actorOwnerId: auth.owner.id,
+        commands: input.checkCommands,
+      });
+      return sendData(
+        reply,
+        request,
+        repositoryDataSchema.parse({
+          repository: await summarize(database, config, updated),
+        }),
+      );
+    },
+  );
 
   app.get(
     '/api/v1/repositories/:id/runtime',
@@ -293,7 +339,7 @@ export function registerRepositoryRoutes(
       const auth = request.auth;
       if (!auth) throw ApiProblem.unauthorized();
       const params = request.params as { id?: string };
-      const repository = await findOwnedRepository(database, auth.owner.id, params.id ?? '');
+      const repository = await findAccessibleRepository(database, auth.owner.id, params.id ?? '');
       if (!repository) throw ApiProblem.notFound('Repository not found');
       return sendData(
         reply,
@@ -312,12 +358,12 @@ export function registerRepositoryRoutes(
    */
   app.post(
     '/api/v1/repositories/:id/prepare',
-    { preHandler: authenticate },
+    { preHandler: authenticateAdmin },
     async (request, reply) => {
       const auth = request.auth;
       if (!auth) throw ApiProblem.unauthorized();
       const params = request.params as { id?: string };
-      const repository = await findOwnedRepository(database, auth.owner.id, params.id ?? '');
+      const repository = await findAccessibleRepository(database, auth.owner.id, params.id ?? '');
       if (!repository) throw ApiProblem.notFound('Repository not found');
       const supervisor = createSupervisorClient(config);
       if (!supervisor) {
@@ -350,39 +396,43 @@ export function registerRepositoryRoutes(
    * repository's local resources. Repeating the request while a removal is in
    * progress or failed retries it.
    */
-  app.delete('/api/v1/repositories/:id', { preHandler: authenticate }, async (request, reply) => {
-    const auth = request.auth;
-    if (!auth) throw ApiProblem.unauthorized();
-    const params = request.params as { id?: string };
-    const id = uuidSchema.safeParse(params.id);
-    if (!id.success) throw ApiProblem.notFound('Repository not found');
-    const [repository] = await database
-      .select()
-      .from(repositories)
-      .where(eq(repositories.id, id.data))
-      .limit(1);
-    if (!repository || repository.ownerId !== auth.owner.id) {
-      throw ApiProblem.notFound('Repository not found');
-    }
-    const result = await removeRepository(database, config, repository.id, auth.owner.id, {
-      log: request.log,
-    });
-    const [refreshed] = await database
-      .select()
-      .from(repositories)
-      .where(eq(repositories.id, repository.id))
-      .limit(1);
-    const status =
-      result.outcome === 'failed' ? 503 : result.outcome === 'already-removed' ? 200 : 202;
-    return sendData(
-      reply,
-      request,
-      repositoryDataSchema.parse({
-        repository: await summarize(database, config, refreshed ?? result.repository),
-      }),
-      status,
-    );
-  });
+  app.delete(
+    '/api/v1/repositories/:id',
+    { preHandler: authenticateAdmin },
+    async (request, reply) => {
+      const auth = request.auth;
+      if (!auth) throw ApiProblem.unauthorized();
+      const params = request.params as { id?: string };
+      const id = uuidSchema.safeParse(params.id);
+      if (!id.success) throw ApiProblem.notFound('Repository not found');
+      const [repository] = await database
+        .select()
+        .from(repositories)
+        .where(eq(repositories.id, id.data))
+        .limit(1);
+      if (!repository || repository.ownerId !== auth.owner.id) {
+        throw ApiProblem.notFound('Repository not found');
+      }
+      const result = await removeRepository(database, config, repository.id, auth.owner.id, {
+        log: request.log,
+      });
+      const [refreshed] = await database
+        .select()
+        .from(repositories)
+        .where(eq(repositories.id, repository.id))
+        .limit(1);
+      const status =
+        result.outcome === 'failed' ? 503 : result.outcome === 'already-removed' ? 200 : 202;
+      return sendData(
+        reply,
+        request,
+        repositoryDataSchema.parse({
+          repository: await summarize(database, config, refreshed ?? result.repository),
+        }),
+        status,
+      );
+    },
+  );
 
   app.post(
     '/api/v1/repositories/:id/wake',
@@ -391,7 +441,7 @@ export function registerRepositoryRoutes(
       const auth = request.auth;
       if (!auth) throw ApiProblem.unauthorized();
       const params = request.params as { id?: string };
-      const repository = await findOwnedRepository(database, auth.owner.id, params.id ?? '');
+      const repository = await findAccessibleRepository(database, auth.owner.id, params.id ?? '');
       if (!repository) throw ApiProblem.notFound('Repository not found');
       const runtime = await wakeRepository(database, config, repository);
       return sendData(
@@ -414,7 +464,7 @@ export function registerRepositoryRoutes(
       const auth = request.auth;
       if (!auth) throw ApiProblem.unauthorized();
       const params = request.params as { id?: string };
-      const repository = await findOwnedRepository(database, auth.owner.id, params.id ?? '');
+      const repository = await findAccessibleRepository(database, auth.owner.id, params.id ?? '');
       if (!repository) throw ApiProblem.notFound('Repository not found');
       const result = await sleepRepository(database, config, repository);
       return sendData(

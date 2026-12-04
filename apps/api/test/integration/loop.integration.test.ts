@@ -408,6 +408,190 @@ describe('work loop API on real PostgreSQL', () => {
     );
   });
 
+  it('refuses a callback for a refused routed target without binding it', async () => {
+    const conversation = await createConversation(harness);
+    const [task] = await harness.database
+      .select()
+      .from(taskLinks)
+      .where(eq(taskLinks.conversationId, conversation.id));
+    await harness.database
+      .update(taskLinks)
+      .set({
+        decision: {
+          kind: 'ignore',
+          decisionId: 'refused-decision',
+          at: new Date().toISOString(),
+          reason: [{ code: 'routed' }],
+          code: 'routed',
+          outcome: 'not_accepted',
+          routingState: 'failed',
+          targetTicketId: 'other-account-ticket',
+        },
+      })
+      .where(eq(taskLinks.id, task!.id));
+
+    const refused = await harness.app.inject({
+      method: 'POST',
+      url: '/api/internal/v1/runtime-events',
+      headers: { authorization: `Bearer ${harness.config.bridgeCallbackToken}` },
+      payload: {
+        sourceEventId: `refused-target:${randomUUID()}`,
+        type: 'channel.message',
+        conversationId: conversation.id,
+        ticketId: 'other-account-ticket',
+        triggerId: null,
+        messageKind: 'question',
+        text: 'Private target message',
+        at: new Date().toISOString(),
+      },
+    });
+    expect(refused.statusCode).toBe(409);
+
+    const accepted = await harness.app.inject({
+      method: 'POST',
+      url: '/api/internal/v1/runtime-events',
+      headers: { authorization: `Bearer ${harness.config.bridgeCallbackToken}` },
+      payload: {
+        sourceEventId: `refused-target-answer:${randomUUID()}`,
+        type: 'channel.message',
+        conversationId: conversation.id,
+        ticketId: null,
+        triggerId: null,
+        messageKind: 'result',
+        text: 'Source result only',
+        at: new Date().toISOString(),
+      },
+    });
+    expect(accepted.statusCode).toBe(200);
+    const [after] = await harness.database
+      .select({ upstreamTicketId: taskLinks.upstreamTicketId })
+      .from(taskLinks)
+      .where(eq(taskLinks.id, task!.id));
+    expect(after?.upstreamTicketId).toBeNull();
+  });
+
+  it('resolves a pending routed target owner before writing the callback', async () => {
+    const conversation = await createConversation(harness);
+    const [task] = await harness.database
+      .select()
+      .from(taskLinks)
+      .where(eq(taskLinks.conversationId, conversation.id));
+    const pendingTicket = 'pending-routed-ticket';
+    await harness.database
+      .update(taskLinks)
+      .set({
+        routingTargetTicketId: pendingTicket,
+        decision: {
+          kind: 'ignore',
+          decisionId: 'pending-routed',
+          at: new Date().toISOString(),
+          reason: [{ code: 'routed', values: { ticket: pendingTicket } }],
+          code: 'routed',
+          outcome: 'routed',
+          routingState: 'pending',
+        },
+      })
+      .where(eq(taskLinks.id, task!.id));
+    const payload = (sourceEventId: string) => ({
+      sourceEventId,
+      type: 'channel.message',
+      conversationId: conversation.id,
+      ticketId: pendingTicket,
+      triggerId: null,
+      messageKind: 'question',
+      text: 'Pending target reply',
+      at: new Date().toISOString(),
+    });
+    const beforeMessages = await harness.database
+      .select({ id: messages.id })
+      .from(messages)
+      .where(eq(messages.conversationId, conversation.id));
+
+    // Unknown owner: the callback is refused before any message/event write.
+    const unresolved = await harness.app.inject({
+      method: 'POST',
+      url: '/api/internal/v1/runtime-events',
+      headers: { authorization: `Bearer ${harness.config.bridgeCallbackToken}` },
+      payload: payload(`unresolved:${randomUUID()}`),
+    });
+    expect(unresolved.statusCode).toBe(409);
+    expect(
+      await harness.database
+        .select()
+        .from(messages)
+        .where(eq(messages.conversationId, conversation.id)),
+    ).toHaveLength(beforeMessages.length);
+
+    // A target task owned by another account is also refused.
+    const [otherOwner] = await harness.database
+      .insert(owners)
+      .values({ displayName: 'Other callback owner' })
+      .returning();
+    const [otherConversation] = await harness.database
+      .insert(conversations)
+      .values({
+        ownerId: otherOwner!.id,
+        repositoryId: harness.repositoryId,
+        mode: 'work',
+        baseBranch: 'main',
+      })
+      .returning();
+    await harness.database.insert(taskLinks).values({
+      conversationId: otherConversation!.id,
+      repositoryId: harness.repositoryId,
+      state: 'awaiting_review',
+      baseBranch: 'main',
+      upstreamTicketId: pendingTicket,
+    });
+    const crossOwner = await harness.app.inject({
+      method: 'POST',
+      url: '/api/internal/v1/runtime-events',
+      headers: { authorization: `Bearer ${harness.config.bridgeCallbackToken}` },
+      payload: payload(`cross-owner:${randomUUID()}`),
+    });
+    expect(crossOwner.statusCode).toBe(409);
+    expect(
+      await harness.database
+        .select()
+        .from(messages)
+        .where(eq(messages.conversationId, conversation.id)),
+    ).toHaveLength(beforeMessages.length);
+
+    // Once the same-owner target is projected, the same pending reference
+    // resolves and the confirmed callback is written.
+    await harness.database
+      .delete(taskLinks)
+      .where(eq(taskLinks.conversationId, otherConversation!.id));
+    const [targetConversation] = await harness.database
+      .insert(conversations)
+      .values({
+        ownerId: harness.ownerId,
+        repositoryId: harness.repositoryId,
+        mode: 'work',
+        baseBranch: 'main',
+      })
+      .returning();
+    await harness.database.insert(taskLinks).values({
+      conversationId: targetConversation!.id,
+      repositoryId: harness.repositoryId,
+      state: 'awaiting_review',
+      baseBranch: 'main',
+      upstreamTicketId: pendingTicket,
+    });
+    const confirmed = await harness.app.inject({
+      method: 'POST',
+      url: '/api/internal/v1/runtime-events',
+      headers: { authorization: `Bearer ${harness.config.bridgeCallbackToken}` },
+      payload: payload(`confirmed:${randomUUID()}`),
+    });
+    expect(confirmed.statusCode).toBe(200);
+    const wrote = await harness.database
+      .select({ body: messages.body })
+      .from(messages)
+      .where(eq(messages.conversationId, conversation.id));
+    expect(wrote.some((message) => message.body === 'Pending target reply')).toBe(true);
+  });
+
   it('accepts a Bridge channel callback exactly once and records a question', async () => {
     const conversation = await createConversation(harness);
     const [task] = await harness.database
@@ -537,6 +721,22 @@ describe('work loop API on real PostgreSQL', () => {
         },
       })
       .where(eq(taskLinks.conversationId, conversation.id));
+    const [targetConversation] = await harness.database
+      .insert(conversations)
+      .values({
+        ownerId: harness.ownerId,
+        repositoryId: harness.repositoryId,
+        mode: 'work',
+        baseBranch: 'main',
+      })
+      .returning();
+    await harness.database.insert(taskLinks).values({
+      conversationId: targetConversation!.id,
+      repositoryId: harness.repositoryId,
+      state: 'awaiting_review',
+      baseBranch: 'main',
+      upstreamTicketId: 'ticket-target',
+    });
 
     const payload = {
       sourceEventId: `result:${randomUUID()}`,

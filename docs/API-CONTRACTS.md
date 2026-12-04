@@ -48,6 +48,24 @@ Cookie：https origin 使用 `__Host-moyu_session` 与 `__Host-moyu_bootstrap`�
 - 管理员管理接口（当前为 `/api/v1/repositories/:id/superagent/*`）要求 `role=admin` 且当前会话已有管理员 Passkey 解锁；普通成员即使知道地址也返回 403。管理员可用名字登录开发、合并和查看，但读设置前必须单独解锁。
 - 旧库只有一个无登录名的 owner 时，`auth:migrate` 原位映射为 `sutrasky`，保留 UUID、Passkey、个人仓库和历史；多个候选时停止且不写入，由部署者选择后再迁移。阶段 2 完成前保持多账号入口默认关闭，旧单 owner 特权路径不会被成员会话使用。
 
+## 阶段 2 组织、团队动态与访问边界
+
+阶段 2 在 `0026_brief_ink` 迁移中增加 `organizations`、`organization_members`、`organization_publications`，并为 `repositories` 增加可空的 `organization_id`。五个固定账号由 `auth:migrate`（以及 API 启动时的可重复 seed）加入同一个组织 `back in panheadGG`。其中一个仓库行可通过 `organization_id` 变成共享仓库：所有成员复用同一行、同一运行实例与同一执行名额；未绑定仓库时组织存在但 `repository=null`，界面显示「等待管理员绑定仓库」。个人仓库（`organization_id=null`）保持原有的 owner 范围。
+
+| 接口 | 请求 | 响应/约束 |
+| --- | --- | --- |
+| GET /api/v1/organizations | 无 | 当前账号所属组织：`id`、`displayName`、GitHub 组织 login/数字 ID、当前成员角色、成员名单（uuid/loginName/displayName/role）与绑定仓库摘要（`id/fullName/githubRepositoryId/defaultBranch/status`）；非成员看不到该组织。 |
+| POST /api/v1/organizations/:id/repository | `{fullName}` | 仅 `role=admin` 且当前会话已用管理员 Passkey 解锁；服务端调用 GitHub 读取仓库，要求 owner 是 GitHub 组织，保存并比对组织数字 ID（后续绑定不能改到另一组织）。同名仓库行原位复用并设置 `organization_id`，不新建第二行/实例；个人仓库、非组织仓库、已绑定其它组织或数字 ID 不一致返回 409/422。 |
+| GET /api/v1/organizations/:id/activity | `cursor`/`limit`/`activityId` | 仅组织成员。只读取 `organization_publications` 中已发布的 Issue/PR 字段，按 Issue 聚合，`pr_state=open`（待审查）排在 merged/closed 之前，再按更新时间倒序。空团队动态返回 `items: []`、`empty: true`。`activityId` 按已发布行 ID 恢复单行（未知/非本组织行 404），供站内深链接登录后定位和刷新保留。不 join 会话、任务、消息或附件，因此共享 PR 行不会带出私人任务资料。`organization_publications` 由阶段 3 的发布流程写入；阶段 2 只提供契约、排序、分页与空状态。 |
+
+访问边界（服务端逐请求判断，客户端隐藏只作 UX）：仓库读取/运行控制、会话与消息、草稿附件、附件下载/撤销、历史搜索、活动中心、清理候选、SSE 回放与实时事件都先要求对象 owner 匹配；涉及仓库时再要求 `repositories.owner_id=当前账号` 或当前账号是 `organization_id` 的有效成员。非成员即使知道 UUID 也得到与不存在相同的 404。SSE 在事件写入时持久化 `owner_id`（从会话/任务解析）：只发送当前账号自己的事件；清除会话/任务后外键置空，但 `owner_id` 仍保留，不能把原私人事件变成组织广播。仅 `runtime.state_changed` 这类明确仓库级、无 owner 的事件或其仓库成员可见；无任何归属的全局系统事件只用于平台自身。不要用浏览器传来的账号名或正文署名推导权限。GitHub 导入会话的唯一键为 `(repository_id, owner_id, source, external_key)`，同一公开 Issue 被两个成员导入时各自保留私人会话。dispatcher 对共享仓库的 `ticket.imported` 不接受事件自报的 owner/成员资格：只有服务端已有 task 与 runtime ticket 关联时更新该任务，否则跳过，不按仓库和外部键创建或认领私人行；个人仓库保持原有单 owner 导入语义。`decision.ignored` 转交在 runtime attach 前、决定结果和实际 handoff 三处核对源/目标 owner：runtime 在写入目标 input/订阅/唤醒前拒绝跨 actor attach；平台把未解析目标放在不暴露的 `task_links.routing_target_ticket_id`（0028），跨账号或迟到拒绝时清除可见目标引用并改为 `not_accepted`，后续回执在写入前用待解析 ticket 查找目标 task 并核对源/目标 owner，未知或不一致时 409 且不写消息/事件；routed 通知不发送。共享仓库移除后若组织已绑定新目标，恢复旧仓库返回 409，不能产生第二个共享目标。
+
+部署专用 GitHub 身份与仓库配置只对已解锁管理员开放：`GET /api/v1/github/repositories`、`POST /api/v1/repositories`、`POST /api/v1/repositories/:id/prepare`、`PATCH /api/v1/repositories/:id`、`DELETE /api/v1/repositories/:id` 统一使用管理员解锁守卫；普通成员只能使用已授权目标，旧个人仓库归属不变。
+
+`/api/v1/chat/*` 的全部读写和 `/api/v1/repositories/:id/superagent/*` 管理接口统一使用管理员守卫：`role=admin` 且当前 session 的 `admin_unlocked_at` 非空，否则在触达 chat-agent/supervisor 前返回 403。普通成员看不到 Chat 与 Superagent 管理入口，旧 `?settings=chat` 链接由客户端回到 Work；服务端不依赖该隐藏。管理员取消 Passkey 时留在 Work，解锁成功后回到原入口。
+
+Web 缓存的隔离：草稿、附件草稿、通知去重与活动已读标记都以 owner id 分区/存储；换号会登出并重新加载页面，旧 SSE 连接随会话撤销关闭。普通成员仍可在 Work 使用「先讨论」，讨论数据仍按 owner 隔离。
+
 ## 仓库、任务与消息
 
 | 接口 | 主要字段与语义 |
@@ -165,7 +183,7 @@ executionSpec只接受平台已授权和冻结的modelId/baseCommit/mode。人�
 
 M3 实现细节见 [`M3-BRIDGE-PROTOCOL.md`](M3-BRIDGE-PROTOCOL.md)：trigger id 为 `workspace:<平台消息 id>`；平台 dispatcher 用 `FOR UPDATE SKIP LOCKED` 领取并重试；Bridge 事件日志 append-only、fsync、单调 seq；平台 cursor 与事件投影同事务提交。
 
-M4 机器协议增量见 [`M4-EXECUTION-CONTROL.md`](M4-EXECUTION-CONTROL.md)：`tickets/:id/{pause,resume,start,retry}`、`GET /operations/:id`、`ticket.paused` / `ticket.imported` 事件、`targetTicketId` 续接和讨论只读执行约束。
+Bridge 触发器新增可选 `sharedRepository`：共享组织仓库为 true，旧单 owner 个人仓库**省略该字段**（旧 strict Bridge 兼容）；Runtime 的共享模式一经设置永久 latched 并持久化，之后旧个人 Trigger 也不能跳过 actor 边界。组织绑定在开放成员访问前使用仓库级凭据调用 `POST /bridge/v1/mode`（`{sharedRepository:true}`），Runtime 持久化后才确认；凭据解析、连接或确认失败时绑定 409，尚无 Runtime 行的首次绑定保持 provisioning 且不绑定组织。协议 schema 与 RuntimeClient 接受该字段。M4 机器协议增量见 [`M4-EXECUTION-CONTROL.md`](M4-EXECUTION-CONTROL.md)：`tickets/:id/{pause,resume,start,retry}`、`GET /operations/:id`、`ticket.paused` / `ticket.imported` 事件、`targetTicketId` 续接和讨论只读执行约束。
 
 ## 上游真实接入点与差异
 

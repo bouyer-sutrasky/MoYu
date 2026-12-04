@@ -6,7 +6,7 @@ import fastifyCookie from '@fastify/cookie';
 import fastifyMultipart from '@fastify/multipart';
 import fastifyStatic from '@fastify/static';
 import { attachmentLimits, errorResponse, successResponse } from '@moyu/contracts';
-import type { Database } from '@moyu/db';
+import { ensureDefaultOrganization, type Database } from '@moyu/db';
 import { sql } from 'drizzle-orm';
 import Fastify, { type FastifyError, type FastifyInstance } from 'fastify';
 import { z } from 'zod';
@@ -31,6 +31,7 @@ import { registerAuthRoutes } from './routes/auth';
 import { registerConversationRoutes } from './routes/conversations';
 import { registerEventRoutes } from './routes/events';
 import { registerHistoryRoutes } from './routes/history';
+import { registerOrganizationRoutes } from './routes/organizations';
 import { registerPreferenceRoutes } from './routes/preferences';
 import { registerRuntimeRoutes } from './routes/runtime';
 import { registerRepositoryRoutes } from './routes/repositories';
@@ -167,14 +168,25 @@ export function buildApp({
     const authenticateAdmin = createAdminAuthenticate({ config, sessions: sessionService });
     const machineAuthenticate = createMachineAuthenticate(config);
     registerAuthRoutes(app, { config, database, sessions: sessionService });
-    registerRepositoryRoutes(app, { config, database, authenticate });
+    registerRepositoryRoutes(app, {
+      config,
+      database,
+      authenticate,
+      authenticateAdmin,
+    });
     registerSuperagentSettingsRoutes(app, {
       config,
       database,
       authenticate: authenticateAdmin,
       events: eventBus,
     });
-    registerChatRoutes(app, authenticate);
+    registerChatRoutes(app, authenticateAdmin);
+    registerOrganizationRoutes(app, {
+      config,
+      database,
+      authenticate,
+      authenticateAdmin,
+    });
     registerPreferenceRoutes(app, { config, database, authenticate });
     registerEventRoutes(app, {
       database,
@@ -201,6 +213,14 @@ export function buildApp({
     // Passkey registration simply waits for a later call (list, conversation,
     // model catalog) to bind it again.
     app.addHook('onReady', async () => {
+      try {
+        // Create the fixed organisation and add the five accounts as members.
+        // This is repeatable and also runs in `auth:migrate`; the extra call
+        // covers an upgraded stage-1 database without requiring the CLI again.
+        await ensureDefaultOrganization(database);
+      } catch (error) {
+        app.log.warn({ err: error, event: 'organization.seed_failed' }, 'organisation seed failed');
+      }
       try {
         const repository = await ensureConfiguredRepository(database, config);
         if (repository) {

@@ -1,0 +1,239 @@
+import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { readFile } from 'node:fs/promises';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+import { eq, sql } from 'drizzle-orm';
+import { afterEach, beforeAll, describe, expect, it } from 'vitest';
+
+import { migrateDatabase } from '../../src/migrate';
+import {
+  conversations,
+  organizationPublications,
+  organizations,
+  owners,
+  repositories,
+} from '../../src/schema';
+import { createTestDatabase, type TestDatabase } from './helpers';
+
+const ROOT = fileURLToPath(new URL('../../../../', import.meta.url));
+const ROLLBACK_0026 = path.join(ROOT, 'packages/db/migrations/rollback/0026_brief_ink.down.sql');
+const FORWARD_0026 = path.join(ROOT, 'packages/db/migrations/0026_brief_ink.sql');
+const ROLLBACK_0027 = path.join(ROOT, 'packages/db/migrations/rollback/0027_broken_naoko.down.sql');
+const FORWARD_0027 = path.join(ROOT, 'packages/db/migrations/0027_broken_naoko.sql');
+const ROLLBACK_0028 = path.join(
+  ROOT,
+  'packages/db/migrations/rollback/0028_routing_target.down.sql',
+);
+const FORWARD_0028 = path.join(ROOT, 'packages/db/migrations/0028_routing_target.sql');
+
+let hash0026 = '';
+let hash0027 = '';
+let hash0028 = '';
+const databases: TestDatabase[] = [];
+
+function runScript(database: TestDatabase, file: string, scriptHash: string) {
+  return spawnSync(
+    'psql',
+    [database.url, '-v', 'ON_ERROR_STOP=1', '-v', `hash=${scriptHash}`, '-f', file],
+    { encoding: 'utf8' },
+  );
+}
+
+async function organisationTables(database: TestDatabase): Promise<string[]> {
+  const result = await database.pool.query<{ table_name: string }>(
+    `select table_name from information_schema.tables
+      where table_schema = 'public'
+        and table_name in ('organizations', 'organization_members', 'organization_publications')
+      order by table_name`,
+  );
+  return result.rows.map((row) => row.table_name);
+}
+
+async function importedConversationDuplicates(database: TestDatabase): Promise<number> {
+  const result = await database.pool.query<{ count: number }>(
+    `select count(*)::int as count from (
+       select repository_id, source, external_key
+         from conversations
+        where external_key is not null
+        group by repository_id, source, external_key
+       having count(*) > 1
+     ) duplicates`,
+  );
+  return Number(result.rows[0]?.count ?? 0);
+}
+
+afterEach(async () => {
+  while (databases.length > 0) await databases.pop()?.drop();
+});
+
+describe('0026 rollback guard and authorised purge path', () => {
+  beforeAll(async () => {
+    hash0026 = createHash('sha256')
+      .update(await readFile(FORWARD_0026))
+      .digest('hex');
+    hash0027 = createHash('sha256')
+      .update(await readFile(FORWARD_0027))
+      .digest('hex');
+    hash0028 = createHash('sha256')
+      .update(await readFile(FORWARD_0028))
+      .digest('hex');
+  });
+
+  it('checks 0027 preconditions before purging 0026 data and stops at the stage-1 stop point', async () => {
+    const database = await createTestDatabase();
+    databases.push(database);
+
+    const ownerRows = await database.db
+      .insert(owners)
+      .values([{ displayName: 'Rollback Owner', role: 'admin' }, { displayName: 'Second Member' }])
+      .returning();
+    const [owner, secondOwner] = ownerRows;
+    const [organization] = await database.db
+      .insert(organizations)
+      .values({ displayName: 'back in panheadGG' })
+      .returning();
+    const [repository] = await database.db
+      .insert(repositories)
+      .values({
+        ownerId: owner!.id,
+        organizationId: organization!.id,
+        fullName: 'acme/rollback-target',
+        defaultBranch: 'main',
+        status: 'active',
+      })
+      .returning();
+    await database.db.insert(organizationPublications).values({
+      organizationId: organization!.id,
+      repositoryId: repository!.id,
+      issueNumber: 1,
+      issueUrl: 'https://github.com/acme/rollback-target/issues/1',
+      issueTitle: 'Published row',
+      sourceOwnerId: owner!.id,
+      prNumber: 2,
+      prUrl: 'https://github.com/acme/rollback-target/pull/2',
+      prState: 'open',
+    });
+    // Two owners imported the same public Issue in one shared repository.
+    await database.db.insert(conversations).values([
+      {
+        ownerId: owner!.id,
+        repositoryId: repository!.id,
+        mode: 'work',
+        executionMode: 'execute',
+        source: 'github',
+        externalKey: 'github:1',
+        baseBranch: 'main',
+      },
+      {
+        ownerId: secondOwner!.id,
+        repositoryId: repository!.id,
+        mode: 'work',
+        executionMode: 'execute',
+        source: 'github',
+        externalKey: 'github:1',
+        baseBranch: 'main',
+      },
+    ]);
+    expect(await importedConversationDuplicates(database)).toBe(1);
+
+    // The old workflow deleted publications and unbound the repository first,
+    // then hit 0027's duplicate-owner guard. The documented order now checks
+    // 0027 first and must leave all 0026 data untouched on refusal.
+    const guardedEvents = runScript(database, ROLLBACK_0027, hash0027);
+    expect(guardedEvents.status).not.toBe(0);
+    expect(guardedEvents.stderr).toContain('Refusing to reverse 0027');
+    const [stillBound] = await database.db
+      .select({ organizationId: repositories.organizationId })
+      .from(repositories)
+      .where(eq(repositories.id, repository!.id));
+    expect(stillBound?.organizationId).toBe(organization!.id);
+    expect(await database.db.select().from(organizationPublications)).toHaveLength(1);
+
+    // The operator resolves the duplicate (export/merge) before any purge.
+    await database.db
+      .update(conversations)
+      .set({
+        externalKey: 'github:2',
+        externalUrl: 'https://github.com/acme/rollback-target/issues/2',
+      })
+      .where(eq(conversations.ownerId, secondOwner!.id));
+    expect(await importedConversationDuplicates(database)).toBe(0);
+
+    const guardedOrganisation = runScript(database, ROLLBACK_0026, hash0026);
+    expect(guardedOrganisation.status).not.toBe(0);
+    expect(guardedOrganisation.stderr).toContain('Refusing to reverse 0026');
+    expect(await organisationTables(database)).toEqual([
+      'organization_members',
+      'organization_publications',
+      'organizations',
+    ]);
+
+    // Authorised purge of the published projection and the shared binding.
+    await database.db.delete(organizationPublications);
+    await database.db
+      .update(repositories)
+      .set({ organizationId: null })
+      .where(eq(repositories.id, repository!.id));
+    const [remaining] = await database.db
+      .execute<{
+        count: number;
+      }>(sql`select count(*)::int as count from repositories where organization_id is not null`)
+      .then((result) => result.rows);
+    expect(Number(remaining?.count)).toBe(0);
+
+    const [sourceConversation] = await database.db
+      .select({ id: conversations.id })
+      .from(conversations)
+      .limit(1);
+    const [routingTask] = await database.db
+      .execute<{ id: string }>(
+        sql`insert into task_links
+            (conversation_id, repository_id, state, base_branch, routing_target_ticket_id)
+          values (${sourceConversation!.id}, ${repository!.id}, 'not_accepted', 'main', 'pending-target')
+          returning id`,
+      )
+      .then((result) => result.rows);
+    const guardedRouting = runScript(database, ROLLBACK_0028, hash0028);
+    expect(guardedRouting.status).not.toBe(0);
+    expect(guardedRouting.stderr).toContain('Refusing to reverse 0028');
+    const stillReferenced = await database.db.execute<{ target: string | null }>(
+      sql`select routing_target_ticket_id as target from task_links where id = ${routingTask!.id}`,
+    );
+    expect(stillReferenced.rows[0]?.target).toBe('pending-target');
+    await database.db.execute(
+      sql`update task_links set routing_target_ticket_id = null where id = ${routingTask!.id}`,
+    );
+
+    // Documented reverse order: 0028, then 0027, then 0026. Stage 1 still
+    // needs 0025, so the stage-1 stop point is here; do not reverse 0025.
+    const routingDown = runScript(database, ROLLBACK_0028, hash0028);
+    expect(routingDown.stderr).toBe('');
+    expect(routingDown.status).toBe(0);
+    const eventsDown = runScript(database, ROLLBACK_0027, hash0027);
+    expect(eventsDown.stderr).toBe('');
+    expect(eventsDown.status).toBe(0);
+    const organisationDown = runScript(database, ROLLBACK_0026, hash0026);
+    expect(organisationDown.stderr).toBe('');
+    expect(organisationDown.status).toBe(0);
+    expect(await organisationTables(database)).toEqual([]);
+    const column = await database.pool.query(
+      `select column_name from information_schema.columns
+        where table_schema = 'public' and table_name = 'repositories' and column_name = 'organization_id'`,
+    );
+    expect(column.rowCount).toBe(0);
+    const accountColumn = await database.pool.query(
+      `select column_name from information_schema.columns
+        where table_schema = 'public' and table_name = 'owners' and column_name = 'login_name'`,
+    );
+    expect(accountColumn.rowCount).toBe(1);
+
+    await migrateDatabase(database.db);
+    expect(await organisationTables(database)).toEqual([
+      'organization_members',
+      'organization_publications',
+      'organizations',
+    ]);
+  }, 60_000);
+});

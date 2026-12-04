@@ -135,6 +135,38 @@ export function registerEventRoutes(
             .where(
               and(
                 sql`${events.seq} > ${lastWritten.toString()}`,
+                // Visibility is the owner persisted when the event was created.
+                // Deleting the conversation/task during cleanup nulls those foreign
+                // keys but must not turn the event into a repository broadcast.
+                // Only explicitly repository-scoped types without an owner may be
+                // shared with members who can access the repository. Events with
+                // no owner and no link at all are platform/test system events.
+                sql`(
+                  ${events.ownerId} = ${auth.owner.id}
+                  or (
+                    ${events.ownerId} is null
+                    and ${events.conversationId} is null
+                    and ${events.taskId} is null
+                    and ${events.repositoryId} is null
+                  )
+                  or (
+                    ${events.ownerId} is null
+                    and ${events.repositoryId} is not null
+                    and ${events.type} = 'runtime.state_changed'
+                    and exists (
+                      select 1 from repositories r
+                       where r.id = ${events.repositoryId}
+                         and (
+                           r.owner_id = ${auth.owner.id}
+                           or exists (
+                             select 1 from organization_members om
+                              where om.organization_id = r.organization_id
+                                and om.owner_id = ${auth.owner.id}
+                           )
+                         )
+                    )
+                  )
+                )`,
                 sql`exists (
                   select 1
                     from ${sessionTable} as session_gate

@@ -7,7 +7,9 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import {
   conversations,
   deliveries,
+  ensureDefaultOrganization,
   messages,
+  organizationMembers,
   owners,
   repositories,
   sessions,
@@ -25,6 +27,8 @@ let database: Database;
 let app: FastifyInstance;
 let testDatabase: TestDatabase;
 let cookie: string;
+let cookieName: string;
+let organizationId: string;
 let repositoryId: string;
 let githubConversationId: string;
 let webConversationId: string;
@@ -44,6 +48,19 @@ beforeAll(async () => {
     })
     .returning();
   repositoryId = repository!.id;
+  // The shared-repository regression needs an actual organisation membership;
+  // both accounts must be members of the organisation that owns the row.
+  const seeded = await ensureDefaultOrganization(database);
+  organizationId = seeded.organization.id;
+  await database
+    .update(repositories)
+    .set({ organizationId })
+    .where(eq(repositories.id, repositoryId));
+  await database.insert(organizationMembers).values({
+    organizationId,
+    ownerId: owner!.id,
+    role: 'admin',
+  });
   const token = randomToken(32);
   const config = loadConfig({
     NODE_ENV: 'test',
@@ -57,7 +74,8 @@ beforeAll(async () => {
     tokenHash: hashSecret(token),
     expiresAt: new Date(Date.now() + 86_400_000),
   });
-  cookie = `${sessionCookieName(config)}=${token}`;
+  cookieName = sessionCookieName(config);
+  cookie = `${cookieName}=${token}`;
   const [github] = await database
     .insert(conversations)
     .values({
@@ -639,5 +657,138 @@ describe('Web entry after a GitHub import', () => {
     expect(response.statusCode).toBe(202);
     const body = response.json() as { data: { message: { conversationId: string } } };
     expect(body.data.message.conversationId).toBe(web!.id);
+  });
+});
+
+describe('shared repository merge stays inside one account', () => {
+  async function createOwnerSession(displayName: string): Promise<{
+    ownerId: string;
+    cookie: string;
+  }> {
+    const [owner] = await database.insert(owners).values({ displayName }).returning();
+    if (!owner) throw new Error('owner insert returned no row');
+    await database.insert(organizationMembers).values({ organizationId, ownerId: owner.id });
+    const token = randomToken(32);
+    await database.insert(sessions).values({
+      ownerId: owner.id,
+      tokenHash: hashSecret(token),
+      expiresAt: new Date(Date.now() + 86_400_000),
+    });
+    return { ownerId: owner.id, cookie: `${cookieName}=${token}` };
+  }
+
+  async function createWebConversation(ownerId: string) {
+    const [conversation] = await database
+      .insert(conversations)
+      .values({
+        ownerId,
+        repositoryId,
+        mode: 'work',
+        executionMode: 'execute',
+        source: 'web',
+        baseBranch: 'main',
+      })
+      .returning();
+    if (!conversation) throw new Error('conversation insert returned no row');
+    await database.insert(taskLinks).values({
+      conversationId: conversation.id,
+      repositoryId,
+      state: 'pending_admission',
+      baseBranch: 'main',
+      executionMode: 'execute',
+    });
+    return conversation;
+  }
+
+  it('keeps a different account out of the imported GitHub conversation', async () => {
+    const member = await createOwnerSession('Merge Member B');
+    const source = await createWebConversation(member.ownerId);
+    const text = 'Same public issue: https://github.com/Bouyer12/m4-merge-test/issues/1';
+    const clientMessageId = `cross-${randomUUID()}`;
+    const response = await app.inject({
+      method: 'POST',
+      url: `/api/v1/conversations/${source.id}/messages`,
+      headers: { cookie: member.cookie },
+      payload: { clientMessageId, text },
+    });
+    expect(response.statusCode).toBe(202);
+    const body = response.json() as {
+      data: { message: { conversationId: string; id: string } };
+    };
+    // The other account's imported conversation is not a valid merge target.
+    expect(body.data.message.conversationId).toBe(source.id);
+
+    const [unchanged] = await database
+      .select({ mergedInto: conversations.mergedIntoConversationId })
+      .from(conversations)
+      .where(eq(conversations.id, source.id));
+    expect(unchanged?.mergedInto).toBeNull();
+
+    const foreignCopy = await database
+      .select({ id: messages.id })
+      .from(messages)
+      .where(
+        and(
+          eq(messages.conversationId, githubConversationId),
+          eq(messages.clientMessageId, clientMessageId),
+        ),
+      );
+    // The original owner's imported conversation never receives the other
+    // account's private message or its client idempotency key.
+    expect(foreignCopy).toHaveLength(0);
+  });
+
+  it('follows only the same account’s merge alias when a later message arrives', async () => {
+    const member = await createOwnerSession('Merge Member C');
+    const [imported] = await database
+      .insert(conversations)
+      .values({
+        ownerId: member.ownerId,
+        repositoryId,
+        mode: 'work',
+        executionMode: 'execute',
+        source: 'github',
+        externalKey: 'github:1',
+        externalUrl: 'https://github.com/Bouyer12/m4-merge-test/issues/1',
+        baseBranch: 'main',
+        title: 'Member C import',
+      })
+      .returning();
+    if (!imported) throw new Error('imported conversation insert returned no row');
+    await database.insert(taskLinks).values({
+      conversationId: imported.id,
+      repositoryId,
+      upstreamTicketId: 'member-c-ticket',
+      state: 'running',
+      baseBranch: 'main',
+      executionMode: 'execute',
+    });
+    const source = await createWebConversation(member.ownerId);
+    const merged = await app.inject({
+      method: 'POST',
+      url: `/api/v1/conversations/${source.id}/messages`,
+      headers: { cookie: member.cookie },
+      payload: {
+        clientMessageId: `own-${randomUUID()}`,
+        text: 'Merge my own: https://github.com/Bouyer12/m4-merge-test/issues/1',
+      },
+    });
+    expect(merged.statusCode).toBe(202);
+    expect(
+      (merged.json() as { data: { message: { conversationId: string } } }).data.message
+        .conversationId,
+    ).toBe(imported.id);
+
+    const later = await app.inject({
+      method: 'POST',
+      url: `/api/v1/conversations/${source.id}/messages`,
+      headers: { cookie: member.cookie },
+      payload: { clientMessageId: `later-${randomUUID()}`, text: 'Alias follow-up' },
+    });
+    expect(later.statusCode).toBe(202);
+    expect(
+      (later.json() as { data: { message: { conversationId: string } } }).data.message
+        .conversationId,
+    ).toBe(imported.id);
   });
 });

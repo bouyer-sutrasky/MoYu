@@ -37,6 +37,7 @@ function notificationUrl(data) {
 function clickTarget(data) {
   return {
     type: CLICK_MESSAGE,
+    ownerId: data && typeof data.ownerId === 'string' ? data.ownerId : null,
     repositoryId: data && typeof data.repositoryId === 'string' ? data.repositoryId : null,
     conversationId: data && typeof data.conversationId === 'string' ? data.conversationId : null,
   };

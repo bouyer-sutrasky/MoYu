@@ -13,6 +13,7 @@ export type NotificationPermissionState = 'unsupported' | 'default' | 'granted' 
 export type NotificationDeliveryPath = 'window' | 'service-worker';
 
 export interface NotificationTarget {
+  ownerId: string;
   conversationId: string;
   repositoryId: string;
 }
@@ -27,16 +28,111 @@ export interface DeliveryResult {
     | 'no-permission'
     | 'duplicate'
     | 'unsupported'
+    | 'stale-owner'
     | 'error';
 }
 
-const DEDUPE_KEY = 'moyu.notify.dedupe.v1';
+const DEDUPE_KEY_PREFIX = 'moyu.notify.dedupe.v2';
 const DEDUPE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 const DEDUPE_CAP = 1000;
-const LOCK_NAME = 'moyu.notify.dedupe.lock.v1';
+const LOCK_NAME_PREFIX = 'moyu.notify.dedupe.lock.v2';
+
+/**
+ * Dedupe state is scoped to the MoYu account, not to the browser. Switching
+ * accounts in the same browser must not reuse the previous account's claims:
+ * event ids are only unique within one owner's feed, and a stale claim could
+ * otherwise suppress a real notification for the next account.
+ */
+const dedupeKey = (ownerId: string) => `${DEDUPE_KEY_PREFIX}:${ownerId}`;
+const lockName = (ownerId: string) => `${LOCK_NAME_PREFIX}:${ownerId}`;
 const NOTIFICATION_SW_URL = '/sw.js';
 const NOTIFICATION_SW_TIMEOUT_MS = 10_000;
 const DEBUG_CAP = 100;
+
+/**
+ * Per-account delivery generation and live window notifications. Signing out
+ * or switching accounts increments the account's generation, closes its visible
+ * notifications and makes every in-flight delivery capture fail closed. The
+ * browser is shared, so a notification from the previous account must never
+ * remain clickable after the next account signs in.
+ */
+const ownerGeneration = new Map<string, number>();
+const stoppedOwners = new Set<string>();
+const liveNotifications = new Map<string, Set<Notification>>();
+
+function currentGeneration(ownerId: string): number {
+  return ownerGeneration.get(ownerId) ?? 0;
+}
+
+function isCurrentGeneration(ownerId: string, generation: number): boolean {
+  return currentGeneration(ownerId) === generation;
+}
+
+function rememberNotification(ownerId: string, notification: Notification): void {
+  const set = liveNotifications.get(ownerId) ?? new Set<Notification>();
+  set.add(notification);
+  liveNotifications.set(ownerId, set);
+}
+
+function forgetNotification(ownerId: string, notification: Notification): void {
+  const set = liveNotifications.get(ownerId);
+  if (!set) return;
+  set.delete(notification);
+  if (set.size === 0) liveNotifications.delete(ownerId);
+}
+
+function notificationTag(ownerId: string, eventId: string): string {
+  return `moyu:${ownerId}:${eventId}`;
+}
+
+/**
+ * Closes every notification this account caused in this browser and stops any
+ * delivery that is already awaiting the notification API. Called on logout and
+ * on an account/session change before the next account can render.
+ */
+/** Marks the current owner active again after a new sign-in. */
+export function activateOwnerNotifications(ownerId: string): void {
+  stoppedOwners.delete(ownerId);
+}
+
+export function stopOwnerNotifications(ownerId: string): void {
+  stoppedOwners.add(ownerId);
+  const next = currentGeneration(ownerId) + 1;
+  ownerGeneration.set(ownerId, next);
+
+  const visible = liveNotifications.get(ownerId);
+  liveNotifications.delete(ownerId);
+  for (const notification of visible ?? []) {
+    try {
+      notification.close();
+    } catch {
+      // Closing an already-dismissed notification is not an error.
+    }
+  }
+
+  if (typeof navigator === 'undefined' || !('serviceWorker' in navigator)) return;
+  const closePersistent = async () => {
+    try {
+      const registrations = await navigator.serviceWorker.getRegistrations();
+      for (const registration of registrations) {
+        const shown = await registration.getNotifications();
+        for (const notification of shown) {
+          const data = notification.data as { ownerId?: unknown } | undefined;
+          const tag = notification.tag;
+          // Before owner-scoped tags the worker used `moyu:<eventId>`. Those
+          // notifications cannot be attributed, so any logout removes them.
+          const legacyMoyuTag = tag.startsWith('moyu:') && tag.split(':').length === 2;
+          if (data?.ownerId === ownerId || tag.startsWith(`moyu:${ownerId}:`) || legacyMoyuTag) {
+            notification.close();
+          }
+        }
+      }
+    } catch {
+      // A browser without getNotifications still had the live set closed above.
+    }
+  };
+  void closePersistent();
+}
 
 interface NotificationDebug {
   attempts?: Array<{
@@ -47,8 +143,6 @@ interface NotificationDebug {
   }>;
   delivered?: Array<{
     id: string;
-    title: string;
-    body: string;
     tag: string;
     via: NotificationDeliveryPath;
   }>;
@@ -129,9 +223,9 @@ export async function requestNotificationPermission(): Promise<NotificationPermi
   }
 }
 
-function readDedupe(): Record<string, number> {
+function readDedupe(ownerId: string): Record<string, number> {
   try {
-    const raw = window.localStorage.getItem(DEDUPE_KEY);
+    const raw = window.localStorage.getItem(dedupeKey(ownerId));
     if (!raw) return {};
     const parsed = JSON.parse(raw) as unknown;
     if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return {};
@@ -141,9 +235,9 @@ function readDedupe(): Record<string, number> {
   }
 }
 
-function writeDedupe(values: Record<string, number>): void {
+function writeDedupe(ownerId: string, values: Record<string, number>): void {
   try {
-    window.localStorage.setItem(DEDUPE_KEY, JSON.stringify(values));
+    window.localStorage.setItem(dedupeKey(ownerId), JSON.stringify(values));
   } catch {
     // In-memory delivery still works for this page; only cross-refresh dedupe
     // is lost when the browser refuses storage.
@@ -164,20 +258,20 @@ function pruneDedupe(values: Record<string, number>): Record<string, number> {
  * serialises the read-check-write across tabs; the stored timestamp keeps the
  * claim across reloads. The event id (the persisted SSE id) is the dedupe key.
  */
-async function claimEvent(eventId: string): Promise<boolean> {
+async function claimEvent(ownerId: string, eventId: string): Promise<boolean> {
   const claim = (): boolean => {
-    const values = pruneDedupe(readDedupe());
+    const values = pruneDedupe(readDedupe(ownerId));
     if (typeof values[eventId] === 'number') {
       return false;
     }
     values[eventId] = Date.now();
-    writeDedupe(pruneDedupe(values));
+    writeDedupe(ownerId, pruneDedupe(values));
     return true;
   };
   const locks = typeof navigator !== 'undefined' ? navigator.locks : undefined;
   if (locks && typeof locks.request === 'function') {
     try {
-      return await locks.request(LOCK_NAME, claim);
+      return await locks.request(lockName(ownerId), claim);
     } catch {
       return claim();
     }
@@ -190,17 +284,17 @@ async function claimEvent(eventId: string): Promise<boolean> {
  * transient failure would suppress the same durable event for seven days, even
  * after a reconnect or reload.
  */
-async function releaseEvent(eventId: string): Promise<void> {
+async function releaseEvent(ownerId: string, eventId: string): Promise<void> {
   const release = (): void => {
-    const values = readDedupe();
+    const values = readDedupe(ownerId);
     if (typeof values[eventId] !== 'number') return;
     delete values[eventId];
-    writeDedupe(values);
+    writeDedupe(ownerId, values);
   };
   const locks = typeof navigator !== 'undefined' ? navigator.locks : undefined;
   if (locks && typeof locks.request === 'function') {
     try {
-      await locks.request(LOCK_NAME, release);
+      await locks.request(lockName(ownerId), release);
       return;
     } catch {
       release();
@@ -234,11 +328,21 @@ function titleFor(
  * permission or dedupe outcome.
  */
 export async function deliverWebNotification(input: {
+  /** Owner whose feed produced the event; dedupe state is namespaced by it. */
+  ownerId: string;
   event: WorkspaceEvent;
   settings: NotificationSettings;
   repositories: Array<{ id: string; fullName: string }>;
   onOpen: (target: NotificationTarget) => void;
 }): Promise<DeliveryResult> {
+  // Fix the account generation before the first await. Waiting for the dedupe
+  // lock must not let a logout in between turn this delivery into a new-account
+  // notification.
+  const generation = currentGeneration(input.ownerId);
+  if (stoppedOwners.has(input.ownerId)) {
+    return { delivered: false, reason: 'stale-owner' };
+  }
+
   const category = categoryForEvent(input.event);
   const record = (
     result: DeliveryResult['reason'],
@@ -262,12 +366,19 @@ export async function deliverWebNotification(input: {
     return record('background-only');
   }
   if (!permitted(input.settings)) return record('no-permission');
-  if (!(await claimEvent(input.event.id))) return record('duplicate');
+  if (!(await claimEvent(input.ownerId, input.event.id))) return record('duplicate');
+  if (!isCurrentGeneration(input.ownerId, generation) || stoppedOwners.has(input.ownerId)) {
+    return record('stale-owner');
+  }
 
   const title = titleFor(input.event, category, input.repositories);
+  if (!isCurrentGeneration(input.ownerId, generation) || stoppedOwners.has(input.ownerId)) {
+    return record('stale-owner');
+  }
   const body = summaryForEvent(input.event) || '任务状态已更新';
-  const tag = `moyu:${input.event.id}`;
+  const tag = notificationTag(input.ownerId, input.event.id);
   const data = {
+    ownerId: input.ownerId,
     conversationId: input.event.conversationId,
     repositoryId: input.event.repositoryId,
     eventId: input.event.id,
@@ -276,18 +387,26 @@ export async function deliverWebNotification(input: {
   // Desktop browsers construct a page-level notification and route the click
   // without leaving the document.
   try {
+    if (!isCurrentGeneration(input.ownerId, generation)) return record('stale-owner');
     const notification = new Notification(title, { body, tag, data });
+    rememberNotification(input.ownerId, notification);
     notification.onclick = () => {
+      if (!isCurrentGeneration(input.ownerId, generation)) {
+        notification.close();
+        return;
+      }
       window.focus();
       if (input.event.conversationId && input.event.repositoryId) {
         input.onOpen({
+          ownerId: input.ownerId,
           conversationId: input.event.conversationId,
           repositoryId: input.event.repositoryId,
         });
       }
       notification.close();
     };
-    pushBounded(debug().delivered, { id: input.event.id, title, body, tag, via: 'window' });
+    notification.onclose = () => forgetNotification(input.ownerId, notification);
+    pushBounded(debug().delivered, { id: input.event.id, tag, via: 'window' });
     return record('delivered', 'window');
   } catch {
     // Nearly every mobile browser throws from this constructor; fall through to
@@ -297,11 +416,23 @@ export async function deliverWebNotification(input: {
   const registration = await ensureNotificationServiceWorker();
   if (registration) {
     try {
+      if (!isCurrentGeneration(input.ownerId, generation)) return record('stale-owner');
       await registration.showNotification(title, { body, tag, data });
+      // The worker may show the notification after a logout completed. Close
+      // the late notification instead of leaving it clickable for the next
+      // account on this device.
+      if (!isCurrentGeneration(input.ownerId, generation) || stoppedOwners.has(input.ownerId)) {
+        try {
+          const shown = await registration.getNotifications({ tag });
+          for (const notification of shown) notification.close();
+        } catch {
+          // getNotifications is optional; the generation guard still stops the
+          // click from routing to the old account.
+        }
+        return record('stale-owner');
+      }
       pushBounded(debug().delivered, {
         id: input.event.id,
-        title,
-        body,
         tag,
         via: 'service-worker',
       });
@@ -312,6 +443,6 @@ export async function deliverWebNotification(input: {
     }
   }
 
-  await releaseEvent(input.event.id);
+  await releaseEvent(input.ownerId, input.event.id);
   return record('error');
 }

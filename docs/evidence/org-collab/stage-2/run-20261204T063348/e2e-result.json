@@ -1,0 +1,66 @@
+{
+  "runAt": "2026-12-04T06:34:17.140Z",
+  "afterPort": 4412,
+  "beforePort": 4414,
+  "checks": {
+    "adminRegistered": true,
+    "adminLockedChatEntry": true,
+    "adminUnlock": true,
+    "repositoryBinding": true,
+    "adminChat": true,
+    "sameBrowserAccountSwitch": true,
+    "lockedAdminChatRejected": true,
+    "memberMyTasks": true,
+    "memberChatTabAbsent": true,
+    "memberManagementRejected": true,
+    "sharedRepositoryId": true,
+    "fiveAccounts": {
+      "Xero-Blip": {
+        "sharedRepositoryId": "12eca320-11e3-4f18-8bfa-e2d40ea511c3",
+        "chatVisible": false
+      },
+      "IceLindesy666": {
+        "sharedRepositoryId": "12eca320-11e3-4f18-8bfa-e2d40ea511c3",
+        "chatVisible": false
+      },
+      "Rikkanary": {
+        "sharedRepositoryId": "12eca320-11e3-4f18-8bfa-e2d40ea511c3",
+        "chatVisible": false
+      },
+      "okarinQAQ": {
+        "sharedRepositoryId": "12eca320-11e3-4f18-8bfa-e2d40ea511c3",
+        "chatVisible": false
+      },
+      "sutrasky": {
+        "sharedRepositoryId": "12eca320-11e3-4f18-8bfa-e2d40ea511c3",
+        "chatVisible": true
+      }
+    },
+    "memberPrivateDiscussion": true,
+    "crossAccountIsolation": true,
+    "teamActivityVisible": true,
+    "teamActivityDeepLink": true,
+    "beforeWorkbench": true
+  },
+  "screenshots": [
+    "after-admin-locked-desktop-light.png",
+    "after-admin-drawer-mobile-light.png",
+    "after-team-unbound-desktop-light.png",
+    "after-team-bound-desktop-light.png",
+    "after-admin-chat-desktop-light.png",
+    "after-switch-member-desktop-light.png",
+    "after-my-tasks-member-desktop-light.png",
+    "after-team-published-member-desktop-light.png",
+    "after-my-tasks-member-mobile-light.png",
+    "after-account-drawer-mobile-light.png",
+    "after-team-published-desktop-dark.png",
+    "after-my-tasks-member-desktop-dark.png",
+    "after-admin-my-tasks-desktop-dark.png",
+    "after-admin-drawer-mobile-dark.png",
+    "before-work-admin-desktop-light.png",
+    "before-work-drawer-mobile-dark.png",
+    "before-work-admin-desktop-dark.png",
+    "before-member-sidebar-desktop-light.png",
+    "before-work-drawer-mobile-light.png"
+  ]
+}

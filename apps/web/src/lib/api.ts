@@ -18,6 +18,8 @@ import {
   newTaskFromTaskPreviewDataSchema,
   conversationListDataSchema,
   createMessageDataSchema,
+  organizationDataSchema,
+  organizationListDataSchema,
   credentialListDataSchema,
   loginVerifyDataSchema,
   messageDetailDataSchema,
@@ -36,6 +38,7 @@ import {
   sessionListDataSchema,
   taskCommandDataSchema,
   taskReviewDataSchema,
+  teamActivityDataSchema,
   type AccountLoginData,
   type AccountVerificationData,
   type ActivityData,
@@ -60,6 +63,8 @@ import {
   type NewTaskFromTaskData,
   type NewTaskFromTaskInput,
   type NewTaskFromTaskPreviewData,
+  type OrganizationData,
+  type OrganizationListData,
   type PasskeyCredentialSummary,
   type GithubRepositoryListData,
   type HistorySearchData,
@@ -75,6 +80,7 @@ import {
   type TaskCommandData,
   type TaskCommandInput,
   type TaskReviewData,
+  type TeamActivityData,
 } from '@moyu/contracts';
 import { z } from 'zod';
 
@@ -311,6 +317,30 @@ export const api = {
       method: 'DELETE',
     });
   },
+  organizations(): Promise<OrganizationListData> {
+    return request('/api/v1/organizations', organizationListDataSchema);
+  },
+  organizationActivity(
+    organizationId: string,
+    options: { cursor?: string; limit?: number; activityId?: string } = {},
+  ): Promise<TeamActivityData> {
+    const query = new URLSearchParams();
+    if (options.cursor) query.set('cursor', options.cursor);
+    if (options.limit) query.set('limit', String(options.limit));
+    if (options.activityId) query.set('activityId', options.activityId);
+    const suffix = query.toString() ? `?${query.toString()}` : '';
+    return request(
+      `/api/v1/organizations/${encodeURIComponent(organizationId)}/activity${suffix}`,
+      teamActivityDataSchema,
+    );
+  },
+  bindOrganizationRepository(organizationId: string, fullName: string): Promise<OrganizationData> {
+    return request(
+      `/api/v1/organizations/${encodeURIComponent(organizationId)}/repository`,
+      organizationDataSchema,
+      { method: 'POST', body: { fullName } },
+    );
+  },
   repositories(): Promise<{ repositories: RepositorySummary[] }> {
     return request('/api/v1/repositories', repositoryListDataSchema);
   },
@@ -398,6 +428,21 @@ export const api = {
   recentConversations(limit = 20): Promise<ConversationListData> {
     const query = new URLSearchParams({ limit: String(limit) });
     return request(`/api/v1/conversations?${query.toString()}`, conversationListDataSchema);
+  },
+  /**
+   * Lists conversations across every repository of the signed-in owner. The
+   * server scopes the query by the session owner, so omitting `repositoryId`
+   * returns the owner-wide view used by 我的任务.
+   */
+  conversationsAll(
+    options: { limit?: number; cursor?: string; pending?: boolean } = {},
+  ): Promise<ConversationListData> {
+    const query = new URLSearchParams();
+    if (options.limit) query.set('limit', String(options.limit));
+    if (options.cursor) query.set('cursor', options.cursor);
+    if (options.pending) query.set('pending', 'true');
+    const suffix = query.toString() ? `?${query.toString()}` : '';
+    return request(`/api/v1/conversations${suffix}`, conversationListDataSchema);
   },
   createConversation(input: CreateConversationInput): Promise<ConversationDetailData> {
     return request('/api/v1/conversations', conversationDetailDataSchema, {

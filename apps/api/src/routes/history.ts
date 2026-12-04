@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 
-import { and, desc, eq, isNull, sql, type SQL } from 'drizzle-orm';
+import { and, desc, eq, isNull, or, sql, type SQL } from 'drizzle-orm';
 import type { FastifyInstance } from 'fastify';
 
 import {
@@ -12,7 +12,7 @@ import { conversations, repositories, taskLinks, type Database } from '@moyu/db'
 
 import type { Authenticate } from '../auth/guards';
 import { toConversationSummary } from '../domain/serialize';
-import { findOwnedRepository } from '../domain/repositories';
+import { findAccessibleRepository } from '../domain/repositories';
 import { decodeCursorValue, encodeCursorValue } from '../lib/cursor';
 import { ApiProblem } from '../lib/errors';
 import { parseInput, sendData } from '../lib/http';
@@ -67,7 +67,11 @@ export function registerHistoryRoutes(
 
     let repositoryId: string | null = null;
     if (query.repositoryId) {
-      const repository = await findOwnedRepository(database, auth.owner.id, query.repositoryId);
+      const repository = await findAccessibleRepository(
+        database,
+        auth.owner.id,
+        query.repositoryId,
+      );
       if (!repository) {
         throw ApiProblem.notFound('Repository not found');
       }
@@ -88,7 +92,10 @@ export function registerHistoryRoutes(
     const conditions: SQL[] = [
       eq(conversations.ownerId, auth.owner.id),
       isNull(conversations.mergedIntoConversationId),
-      eq(repositories.ownerId, auth.owner.id),
+      or(
+        eq(repositories.ownerId, auth.owner.id),
+        sql`exists (select 1 from organization_members om where om.organization_id = ${repositories.organizationId} and om.owner_id = ${auth.owner.id})`,
+      )!,
     ];
     if (repositoryId) {
       conditions.push(eq(conversations.repositoryId, repositoryId));

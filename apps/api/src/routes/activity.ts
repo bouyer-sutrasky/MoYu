@@ -129,8 +129,8 @@ export function registerActivityRoutes(
         e.payload -> 'task' ->> 'state' as task_state,
         e.payload -> 'task' ->> 'question' as question
       from events e
-      join repositories r on r.id = e.repository_id and r.owner_id = ${auth.owner.id}
-      join conversations c on c.id = e.conversation_id
+      join repositories r on r.id = e.repository_id and (r.owner_id = ${auth.owner.id} or exists (select 1 from organization_members om where om.organization_id = r.organization_id and om.owner_id = ${auth.owner.id}))
+      join conversations c on c.id = e.conversation_id and c.owner_id = ${auth.owner.id}
       where e.type in ('task.question', 'task.state_changed')
         and (
           e.type = 'task.question'
@@ -191,8 +191,8 @@ export function registerActivityRoutes(
         r.id as repository_id,
         r.full_name as repository_name
       from task_links t
-      join conversations c on c.id = t.conversation_id
-      join repositories r on r.id = t.repository_id and r.owner_id = ${auth.owner.id}
+      join conversations c on c.id = t.conversation_id and c.owner_id = ${auth.owner.id}
+      join repositories r on r.id = t.repository_id and (r.owner_id = ${auth.owner.id} or exists (select 1 from organization_members om where om.organization_id = r.organization_id and om.owner_id = ${auth.owner.id}))
       where t.state::text in (${sql.join(
         RUNNING_STATES.map((state) => sql`${state}`),
         sql`, `,

@@ -10,6 +10,8 @@ export * from './enums';
 export * from './events';
 export * from './duplicate-tickets';
 export * from './messages';
+export * from './organization-publications';
+export * from './organizations';
 export * from './owners';
 export * from './repositories';
 export * from './repository-audit-events';

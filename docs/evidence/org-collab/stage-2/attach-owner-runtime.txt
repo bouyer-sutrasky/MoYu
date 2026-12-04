@@ -1,0 +1,29 @@
+# Fixed-upstream runtime account-boundary regression
+# Source: pinned dsh-superagent 6337fc823ce2
+
+# BEFORE 0033 (patches 0001..0032)
+$ pnpm exec vitest run tests/core-engine.spec.ts tests/bridge-control.spec.ts
+ ✓ tests/core-engine.spec.ts (113 tests) 285ms
+ ✓ tests/bridge-control.spec.ts (30 tests) 421ms
+ Test Files  2 passed (2)
+      Tests  143 passed (143)
+
+# AFTER 0033 (patches 0001..0033)
+# Contract: shared mode is persisted in Store KV by the production host callback, restored before background work, and survives a real Bridge POST /bridge/v1/mode plus stop/restart; rejected deliveries do not latch. Explicit attach, intake fanout/wake and stop decisions enforce the instance mode; old queued triggers cannot regain the personal exemption. Legacy personal deliveries omit sharedRepository.
+$ for p in patches/*.patch; do git apply --check "$p" && git apply "$p"; done
+ALL_APPLIED
+$ pnpm typecheck
+TYPECHECK:0
+$ pnpm exec vitest run tests/core-engine.spec.ts tests/bridge-control.spec.ts tests/runtime-accounts.spec.ts
+
+ RUN  v4.1.8 /tmp/sa-patch
+
+ ✓ tests/core-engine.spec.ts (114 tests) 332ms
+ ✓ tests/bridge-control.spec.ts (33 tests) 442ms
+ ✓ tests/runtime-accounts.spec.ts (4 tests) 454ms
+
+ Test Files  3 passed (3)
+      Tests  151 passed (151)
+   Start at  15:52:43
+   Duration  1.78s (transform 1.53s, setup 0ms, import 2.34s, tests 1.23s, environment 0ms)
+
