@@ -2,23 +2,22 @@ import type { FastifyInstance } from 'fastify';
 
 import {
   publicationDataSchema,
+  publicationDraftDataSchema,
   publicationListDataSchema,
   publicationListQuerySchema,
   publishTaskInputSchema,
   uuidSchema,
 } from '@moyu/contracts';
-import type { Database } from '@moyu/db';
 
 import type { Authenticate } from '../auth/guards';
-import type { ApiConfig } from '../config';
 import {
+  buildPublicationDraft,
   createPublication,
   getPublication,
   listPublications,
   retryPublication,
   type PublicationDependencies,
 } from '../domain/publications';
-import type { GitHubPublisher } from '../github/publish';
 import { ApiProblem } from '../lib/errors';
 import { parseInput, sendData } from '../lib/http';
 
@@ -60,6 +59,18 @@ export function registerPublicationRoutes(
     },
   );
 
+  app.get(
+    '/api/v1/conversations/:id/publish-draft',
+    { preHandler: authenticate },
+    async (request, reply) => {
+      const auth = request.auth;
+      if (!auth) throw ApiProblem.unauthorized();
+      const conversationId = parseInput(uuidSchema, (request.params as { id?: string }).id);
+      const draft = await buildPublicationDraft(database, auth.owner.id, conversationId);
+      return sendData(reply, request, publicationDraftDataSchema.parse(draft));
+    },
+  );
+
   app.get('/api/v1/publications', { preHandler: authenticate }, async (request, reply) => {
     const auth = request.auth;
     if (!auth) throw ApiProblem.unauthorized();
@@ -90,5 +101,3 @@ export function registerPublicationRoutes(
     },
   );
 }
-
-export type { ApiConfig, Database, GitHubPublisher };

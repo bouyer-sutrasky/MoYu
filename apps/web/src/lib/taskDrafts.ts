@@ -71,11 +71,15 @@ function parse(raw: string | null): TaskDraft | null {
   }
 }
 
-export function loadTaskDraft(ownerId: string, repositoryId: string): TaskDraft | null {
+export function loadTaskDraft(
+  ownerId: string,
+  repositoryId: string,
+  override?: StorageLike | null,
+): TaskDraft | null {
   const key = keyFor(ownerId, repositoryId);
   const cached = memory.get(key);
   if (cached) return cached;
-  const local = storage();
+  const local = override ?? storage();
   if (!local) return null;
   const parsed = parse(local.getItem(key));
   if (parsed) memory.set(key, parsed);
@@ -86,6 +90,7 @@ export function saveTaskDraft(
   ownerId: string,
   repositoryId: string,
   draft: Omit<TaskDraft, 'updatedAt'> & { updatedAt?: string },
+  override?: StorageLike | null,
 ): TaskDraft {
   const value: TaskDraft = {
     title: draft.title,
@@ -95,7 +100,7 @@ export function saveTaskDraft(
   };
   const key = keyFor(ownerId, repositoryId);
   memory.set(key, value);
-  const local = storage();
+  const local = override ?? storage();
   if (local) {
     try {
       local.setItem(key, JSON.stringify(value));

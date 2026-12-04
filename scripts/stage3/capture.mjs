@@ -34,7 +34,9 @@ await shot('workbench');
 log('workbench shot');
 
 const entry = variant === 'after' ? '提 Issue 并开始' : '新建任务';
-await page.getByRole('button', { name: entry, exact: true }).first().click();
+const entryButton = page.locator('button', { hasText: entry }).first();
+await entryButton.waitFor({ state: 'visible', timeout: 20000 });
+await entryButton.click({ timeout: 20000 });
 await page.waitForTimeout(800);
 await shot('new-task');
 log('new task shot');
@@ -80,7 +82,9 @@ await mpage.waitForTimeout(1500);
 await mpage.screenshot({
   path: path.join(outDir, `${variant}-workbench-mobile-light.png`),
 });
-await mpage.getByRole('button', { name: entry, exact: true }).first().click();
+const mobileEntry = mpage.locator('button', { hasText: entry }).first();
+await mobileEntry.waitFor({ state: 'visible', timeout: 20000 });
+await mobileEntry.click({ timeout: 20000 });
 await mpage.waitForTimeout(800);
 await mpage.screenshot({
   path: path.join(outDir, `${variant}-new-task-mobile-light.png`),

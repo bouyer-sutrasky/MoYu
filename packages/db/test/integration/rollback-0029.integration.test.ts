@@ -24,14 +24,20 @@ const ROLLBACK_0029 = path.join(
   'packages/db/migrations/rollback/0029_panoramic_dakota_north.down.sql',
 );
 const FORWARD_0029 = path.join(ROOT, 'packages/db/migrations/0029_panoramic_dakota_north.sql');
+const ROLLBACK_0030 = path.join(
+  ROOT,
+  'packages/db/migrations/rollback/0030_far_edwin_jarvis.down.sql',
+);
+const FORWARD_0030 = path.join(ROOT, 'packages/db/migrations/0030_far_edwin_jarvis.sql');
 
 let hash0029 = '';
+let hash0030 = '';
 const databases: TestDatabase[] = [];
 
-function runScript(database: TestDatabase) {
+function runScript(database: TestDatabase, file = ROLLBACK_0029, hash = hash0029) {
   return spawnSync(
     'psql',
-    [database.url, '-v', 'ON_ERROR_STOP=1', '-v', `hash=${hash0029}`, '-f', ROLLBACK_0029],
+    [database.url, '-v', 'ON_ERROR_STOP=1', '-v', `hash=${hash}`, '-f', file],
     { encoding: 'utf8' },
   );
 }
@@ -102,6 +108,9 @@ describe('0029 rollback guards the publication log', () => {
   beforeAll(async () => {
     hash0029 = createHash('sha256')
       .update(await readFile(FORWARD_0029))
+      .digest('hex');
+    hash0030 = createHash('sha256')
+      .update(await readFile(FORWARD_0030))
       .digest('hex');
   });
 
@@ -177,6 +186,9 @@ describe('0029 rollback guards the publication log', () => {
     const database = await createTestDatabase();
     databases.push(database);
 
+    const pollCursorDown = runScript(database, ROLLBACK_0030, hash0030);
+    expect(pollCursorDown.stderr).toBe('');
+    expect(pollCursorDown.status).toBe(0);
     const down = runScript(database);
     expect(down.stderr).toBe('');
     expect(down.status).toBe(0);

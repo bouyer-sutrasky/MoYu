@@ -53,7 +53,7 @@ export function registerOrganizationRoutes(
     const memberships = await listOrganizationsForMember(database, auth.owner.id);
     const summaries = await Promise.all(
       memberships.map(({ organization, membership }) =>
-        toOrganizationSummary(database, organization, membership),
+        toOrganizationSummary(config, database, organization, membership),
       ),
     );
     return sendData(reply, request, organizationListDataSchema.parse({ organizations: summaries }));

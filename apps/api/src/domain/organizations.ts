@@ -64,11 +64,23 @@ export async function findOrganizationBoundRepository(database: Database, organi
  * roster, membership role and the one bound repository; no personal repository,
  * conversation or credential is included.
  */
+export function organizationPublisherCapability(config: ApiConfig): {
+  configured: boolean;
+  login: string | null;
+} {
+  if (config.githubAppId && config.githubAppPrivateKeyPath) {
+    return { configured: true, login: `${config.githubAppSlug ?? 'moyu-publisher'}[bot]` };
+  }
+  return { configured: false, login: null };
+}
+
 export async function toOrganizationSummary(
+  config: ApiConfig,
   database: Database,
   organization: Organization,
   membership: OrganizationMember,
 ): Promise<OrganizationSummary> {
+  const publisher = organizationPublisherCapability(config);
   const [repository, members] = await Promise.all([
     findOrganizationBoundRepository(database, organization.id),
     listOrganizationMembers(database, organization.id),
@@ -92,6 +104,7 @@ export async function toOrganizationSummary(
           githubRepositoryId: repository.githubRepositoryId,
           defaultBranch: repository.defaultBranch,
           status: repository.status as RepositoryStatus,
+          publisher,
         }
       : null,
   };
@@ -260,6 +273,7 @@ export async function bindOrganizationRepository(
   }
   return {
     organization: await toOrganizationSummary(
+      config,
       database,
       refreshed.organization,
       refreshed.membership,

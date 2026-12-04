@@ -7,10 +7,10 @@ const outDir = process.argv[3];
 const repositoryId = process.argv[4];
 const conversationId = process.argv[5];
 mkdirSync(outDir, { recursive: true });
-const countFile = '/tmp/moyu-demo-gh/issue-count';
+const countFile = '/tmp/moyu-app-demo/state.json';
 const readCount = () => {
   try {
-    return readFileSync(countFile, 'utf8').trim();
+    return String(JSON.parse(readFileSync(countFile, 'utf8')).issues.length);
   } catch {
     return '0';
   }
@@ -38,7 +38,13 @@ console.log('publish button visible', await publishButton.isVisible());
 console.log('issue count unchanged', issueCountBefore === readCount());
 await page.screenshot({ path: path.join(outDir, 'after-discuss-private-task-light.png') });
 await publishButton.click();
-await page.waitForTimeout(1200);
+await page.waitForTimeout(2000);
+console.log(
+  'dialog text',
+  (await page.locator('[data-testid=publication-dialog]').innerText())
+    .slice(0, 500)
+    .replace(/\n/g, ' | '),
+);
 await page.screenshot({ path: path.join(outDir, 'after-discuss-publish-preview-light.png') });
 console.log('issue count after opening preview', readCount());
 await browser.close();

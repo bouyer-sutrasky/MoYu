@@ -70,6 +70,8 @@ export type PublicationData = z.infer<typeof publicationDataSchema>;
 
 export const publicationListQuerySchema = z.object({
   repositoryId: uuidSchema.optional(),
+  /** Lets a refreshed browser reconcile a request whose response it never saw. */
+  clientRequestId: z.string().trim().min(1).max(128).optional(),
   limit: z.coerce.number().int().min(1).max(50).optional(),
 });
 
@@ -80,3 +82,18 @@ export const publicationListDataSchema = z.object({
 });
 
 export type PublicationListData = z.infer<typeof publicationListDataSchema>;
+
+/**
+ * The editable starting snapshot for publishing a private discussion. It is
+ * compiled from every requirement message plus the latest Superagent result, so
+ * a final "按刚才的方案做" reply cannot drop earlier confirmed requirements.
+ */
+export const publicationDraftDataSchema = z.object({
+  draft: z.object({
+    title: z.string().min(1).max(256),
+    body: z.string().min(1).max(60_000),
+    sourceConversationId: uuidSchema,
+  }),
+});
+
+export type PublicationDraftData = z.infer<typeof publicationDraftDataSchema>;

@@ -211,6 +211,13 @@
       "when": 1796391187832,
       "tag": "0029_panoramic_dakota_north",
       "breakpoints": true
+    },
+    {
+      "idx": 30,
+      "version": "7",
+      "when": 1796395752729,
+      "tag": "0030_far_edwin_jarvis",
+      "breakpoints": true
     }
   ]
 }

@@ -70,17 +70,21 @@ let organizationId: string;
 
 let issueSequence = 0;
 
-function makePublisher(overrides: Partial<GitHubPublisher> = {}): GitHubPublisher & {
-  creates: number;
-  finds: number;
-} {
+function nextIssue(): GitHubIssue {
   issueSequence += 1;
-  const localIssue: GitHubIssue = {
+  return {
     ...issue,
     id: 7000 + issueSequence,
     number: 41 + issueSequence,
     url: `https://github.com/acme/widgets/issues/${41 + issueSequence}`,
   };
+}
+
+function makePublisher(overrides: Partial<GitHubPublisher> = {}): GitHubPublisher & {
+  creates: number;
+  finds: number;
+} {
+  const localIssue = nextIssue();
   const state = { creates: 0, finds: 0 };
   const publisher: GitHubPublisher & { creates: number; finds: number } = {
     kind: 'app',
@@ -92,10 +96,14 @@ function makePublisher(overrides: Partial<GitHubPublisher> = {}): GitHubPublishe
       publisher.creates = state.creates;
       return localIssue;
     },
-    async findIssueByMarker() {
+    async findIssueByMarker(
+      _fullName: string,
+      _operationId: string,
+      _options: { notBefore: string },
+    ) {
       state.finds += 1;
       publisher.finds = state.finds;
-      return localIssue;
+      return null;
     },
     async getPullRequest() {
       return pull;
@@ -172,7 +180,13 @@ afterAll(async () => {
 describe('publication recovery', () => {
   it('recovers a lost create answer by finding the Issue marker before creating again', async () => {
     const operationId = await seedOperation({ attempts: 1 });
-    const publisher = makePublisher();
+    const recoveredIssue = nextIssue();
+    const publisher = makePublisher({
+      async findIssueByMarker() {
+        publisher.finds += 1;
+        return recoveredIssue;
+      },
+    });
     const processed = await processPublishingOperations(dependencies(publisher), logger);
     expect(processed).toBeGreaterThan(0);
     expect(publisher.creates).toBe(0);
@@ -264,6 +278,101 @@ describe('publication recovery', () => {
       .where(eq(publicationOperations.id, operationId));
     expect(finished?.state).toBe('published');
     expect(succeeding.finds).toBeGreaterThan(0);
+  });
+
+  it('keeps a retry uncertain when the marker lookup fails, then reuses the original Issue', async () => {
+    const operationId = await seedOperation({ attempts: 1 });
+    const retriedIssue = nextIssue();
+    const denied = makePublisher({
+      async createIssue() {
+        denied.creates += 1;
+        throw new Error('must not create before the marker check succeeds');
+      },
+      async findIssueByMarker() {
+        denied.finds += 1;
+        throw new GitHubPublishError('GitHub publish failed: forbidden (HTTP 403)', {
+          status: 403,
+          retryable: false,
+        });
+      },
+    });
+    await processPublishingOperations(dependencies(denied), logger);
+    const [pending] = await database
+      .select()
+      .from(publicationOperations)
+      .where(eq(publicationOperations.id, operationId));
+    expect(pending?.state).toBe('publishing');
+    expect(pending?.error).toContain('无法确认');
+    expect(denied.creates).toBe(0);
+
+    // Restore read permission and press retry after the normal retry interval.
+    // The row keeps its attempt count, so the next attempt checks the marker
+    // before it may create anything and cannot race an in-flight attempt.
+    await database
+      .update(publicationOperations)
+      .set({ updatedAt: new Date(Date.now() - 60_000) })
+      .where(eq(publicationOperations.id, operationId));
+    const retried = await retryPublication(database, ownerId, operationId);
+    expect(retried.publication.state).toBe('publishing');
+    const recovered = makePublisher({
+      async findIssueByMarker() {
+        recovered.finds += 1;
+        return retriedIssue;
+      },
+    });
+    await processPublishingOperations(dependencies(recovered), logger);
+    const [published] = await database
+      .select()
+      .from(publicationOperations)
+      .where(eq(publicationOperations.id, operationId));
+    expect(published?.state).toBe('published');
+    expect(published?.issueNumber).toBe(retriedIssue.number);
+    expect(recovered.creates).toBe(0);
+    expect(recovered.finds).toBeGreaterThan(0);
+  });
+
+  it('polls every open published PR, including the eleventh oldest row', async () => {
+    const publications = await database
+      .select()
+      .from(organizationPublications)
+      .where(eq(organizationPublications.issueNumber, 42));
+    if (publications.length === 0) throw new Error('published row missing');
+    for (let index = 0; index < 11; index += 1) {
+      await database.insert(organizationPublications).values({
+        organizationId,
+        repositoryId,
+        issueNumber: 200 + index,
+        issueUrl: `https://github.com/acme/widgets/issues/${200 + index}`,
+        issueTitle: `Poll row ${index + 1}`,
+        sourceOwnerId: ownerId,
+        prNumber: 300 + index,
+        prUrl: `https://github.com/acme/widgets/pull/${300 + index}`,
+        prState: 'open',
+      });
+    }
+    const seen: number[] = [];
+    const publisher = makePublisher({
+      async getPullRequest(_fullName: string, number: number) {
+        seen.push(number);
+        return {
+          ...pull,
+          id: 9000 + number,
+          number,
+          url: `https://github.com/acme/widgets/pull/${number}`,
+          headSha: `head-${number}`,
+        };
+      },
+    });
+    await reconcilePublishedPullRequests(dependencies(publisher), logger);
+    await reconcilePublishedPullRequests(dependencies(publisher), logger);
+    const rows = await database
+      .select()
+      .from(organizationPublications)
+      .where(eq(organizationPublications.repositoryId, repositoryId));
+    const polled = rows.filter((row) => row.prNumber !== null && row.prNumber >= 300);
+    expect(polled).toHaveLength(11);
+    expect(polled.every((row) => row.prHeadSha === `head-${row.prNumber}`)).toBe(true);
+    expect(seen).toContain(310);
   });
 
   it('refreshes the published PR facts and the task mapping from GitHub', async () => {

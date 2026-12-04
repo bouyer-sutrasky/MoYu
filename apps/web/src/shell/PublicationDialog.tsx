@@ -4,12 +4,21 @@ import type { ModelSelection, PublicationSummary, RepositorySummary } from '@moy
 
 import { api, ApiClientError } from '../lib/api';
 import { describeApiError } from '../lib/errors';
+import {
+  loadPublicationRequest,
+  savePublicationRequest,
+  type PersistedPublicationRequest,
+} from '../lib/publicationRequests';
 import { loadTaskDraft, saveTaskDraft } from '../lib/taskDrafts';
 import styles from './WorkspaceShell.module.css';
 
 interface PublicationDialogProps {
-  /** The bound organisation target; shown so the member confirms where it goes. */
-  organization: { id: string; displayName: string };
+  /** The bound organisation target and its publishing identity. */
+  organization: {
+    id: string;
+    displayName: string;
+    publisher: { configured: boolean; login: string | null };
+  };
   repository: RepositorySummary;
   ownerId: string;
   /** Set when publishing from a private 先讨论 task. */
@@ -29,14 +38,15 @@ interface PublicationDialogProps {
 
 type Phase = 'editing' | 'busy' | 'confirming';
 
+function newRequestId(): string {
+  return typeof crypto.randomUUID === 'function' ? crypto.randomUUID() : `${Date.now()}`;
+}
+
 /**
- * The confirmed publish snapshot. Only the explicit "发布到 GitHub 并开始"
- * button sends it; every edit is first kept in the account's private task draft,
- * so returning to the discussion and reopening restores the manual title/body.
- *
- * While the remote outcome is unknown the dialog shows "正在确认发布结果" and
- * polls the same request. Only a confirmed failure offers retry; a network
- * interruption never turns into a second Issue.
+ * The confirmed publish snapshot. The request id and snapshot are persisted
+ * before the first network call; after a refresh the dialog reconciles the same
+ * id instead of creating a second Issue. Only the explicit button sends it, and
+ * only a confirmed failure offers a rewrite.
  */
 export function PublicationDialog({
   organization,
@@ -53,12 +63,14 @@ export function PublicationDialog({
   onStatus,
   onSessionLost,
 }: PublicationDialogProps) {
-  const draft = loadTaskDraft(ownerId, repository.id);
+  const sourceId = sourceConversationId ?? null;
+  const persisted = loadPublicationRequest(ownerId, repository.id, sourceId);
+  const taskDraft = loadTaskDraft(ownerId, repository.id);
   const [title, setTitle] = useState(
-    existing?.issue?.number ? initialTitle : draft?.title?.trim() ? draft.title : initialTitle,
+    persisted?.title ?? (taskDraft?.title?.trim() ? taskDraft.title : initialTitle),
   );
   const [body, setBody] = useState(
-    existing?.issue?.number ? initialBody : draft?.body?.trim() ? draft.body : initialBody,
+    persisted?.body ?? (taskDraft?.body?.trim() ? taskDraft.body : initialBody),
   );
   const [publication, setPublication] = useState<PublicationSummary | null>(existing ?? null);
   const [phase, setPhase] = useState<Phase>(
@@ -66,18 +78,106 @@ export function PublicationDialog({
   );
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [unconfirmed, setUnconfirmed] = useState(false);
+  const [loadingDraft, setLoadingDraft] = useState(
+    Boolean(sourceConversationId) && !persisted && !taskDraft?.body?.trim(),
+  );
   const announcedRef = useRef(false);
+  const submittedRef = useRef(false);
+  const createdAtRef = useRef(persisted?.createdAt ?? new Date().toISOString());
+  const clientRequestId = useRef(persisted?.clientRequestId ?? newRequestId());
+
   const reportStatus = (next: PublicationSummary) => {
     setPublication(next);
     onStatus?.(next);
+    const record: PersistedPublicationRequest = {
+      clientRequestId: clientRequestId.current,
+      title,
+      body,
+      baseBranch,
+      model,
+      sourceConversationId: sourceId,
+      publicationId: next.id,
+      state:
+        next.state === 'published'
+          ? 'published'
+          : next.state === 'failed'
+            ? 'failed'
+            : 'publishing',
+      createdAt: createdAtRef.current,
+      updatedAt: new Date().toISOString(),
+    };
+    savePublicationRequest(ownerId, repository.id, record);
   };
 
-  // One id per opened preview: a double click reuses it and the server keeps
-  // one operation. A different snapshot while editing still fails closed on the
-  // server's fingerprint check rather than creating a second Issue.
-  const clientRequestId = useRef(
-    typeof crypto.randomUUID === 'function' ? crypto.randomUUID() : `${Date.now()}`,
-  );
+  // The private discussion may contain several confirmed rounds. The server
+  // compiles all of them plus the Superagent conclusion; manual edits already in
+  // the task draft always win.
+  useEffect(() => {
+    if (!sourceConversationId || persisted || taskDraft?.body?.trim()) return;
+    let cancelled = false;
+    api
+      .publicationDraft(sourceConversationId)
+      .then((result) => {
+        if (cancelled) return;
+        if (!taskDraft?.title?.trim()) setTitle(result.draft.title);
+        setBody(result.draft.body);
+        saveTaskDraft(ownerId, repository.id, {
+          title: taskDraft?.title?.trim() ? taskDraft.title : result.draft.title,
+          body: result.draft.body,
+          entry: 'discuss',
+        });
+      })
+      .catch((caught: unknown) => {
+        if (cancelled) return;
+        if (caught instanceof ApiClientError && caught.status === 401) {
+          onSessionLost();
+          return;
+        }
+        setError(
+          caught instanceof ApiClientError && caught.status === 422
+            ? caught.message
+            : `讨论内容读取失败：${describeApiError(caught)}`,
+        );
+      })
+      .finally(() => {
+        if (!cancelled) setLoadingDraft(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [sourceConversationId, persisted, taskDraft, ownerId, repository.id, onSessionLost]);
+
+  // A refresh or a lost response: look for the exact request id before letting
+  // the member submit anything. Not finding the row means the server never
+  // accepted it, so the same id and snapshot may be sent safely.
+  useEffect(() => {
+    if (!persisted) return;
+    let cancelled = false;
+    void (async () => {
+      try {
+        const result = await api.publications({
+          repositoryId: repository.id,
+          clientRequestId: persisted.clientRequestId,
+        });
+        if (cancelled) return;
+        const found = result.publications[0] ?? null;
+        if (found) {
+          setPublication(found);
+          setPhase(found.state === 'publishing' ? 'confirming' : 'editing');
+          onStatus?.(found);
+        }
+      } catch (caught) {
+        if (cancelled) return;
+        if (caught instanceof ApiClientError && caught.status === 401) {
+          onSessionLost();
+        }
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [persisted, repository.id, onStatus, onSessionLost]);
 
   useEffect(() => {
     saveTaskDraft(ownerId, repository.id, {
@@ -99,7 +199,7 @@ export function PublicationDialog({
         reportStatus(result.publication);
         if (result.publication.state === 'published') {
           setPhase('editing');
-          if (!announcedRef.current) {
+          if (submittedRef.current && !announcedRef.current) {
             announcedRef.current = true;
             onPublished(result.publication);
           }
@@ -116,7 +216,6 @@ export function PublicationDialog({
           onSessionLost();
           return;
         }
-        // Keep polling: a transient read failure is not a confirmed failure.
       }
       timer = setTimeout(() => void poll(), 1500);
     };
@@ -125,13 +224,53 @@ export function PublicationDialog({
       cancelled = true;
       if (timer) clearTimeout(timer);
     };
-  }, [publication, onPublished, onSessionLost]);
+    // reportStatus is intentionally stable for this polling lifecycle.
+  }, [publication?.id, publication?.state, onPublished, onSessionLost]);
+
+  async function reconcileLostResponse(): Promise<void> {
+    for (let attempt = 0; attempt < 8; attempt += 1) {
+      try {
+        const result = await api.publications({
+          repositoryId: repository.id,
+          clientRequestId: clientRequestId.current,
+        });
+        const found = result.publications[0] ?? null;
+        if (found) {
+          reportStatus(found);
+          if (found.state !== 'publishing') return;
+          setPublication(found);
+          setPhase('confirming');
+          return;
+        }
+      } catch (caught) {
+        if (caught instanceof ApiClientError && caught.status === 401) {
+          onSessionLost();
+          return;
+        }
+      }
+      await new Promise((resolve) => setTimeout(resolve, 1200));
+    }
+    setUnconfirmed(true);
+  }
 
   const publish = async () => {
     if (busy || title.trim().length === 0 || body.trim().length === 0) return;
     setBusy(true);
     setError(null);
+    setUnconfirmed(false);
     setPhase('busy');
+    savePublicationRequest(ownerId, repository.id, {
+      clientRequestId: clientRequestId.current,
+      title,
+      body,
+      baseBranch,
+      model,
+      sourceConversationId: sourceId,
+      publicationId: publication?.id ?? null,
+      state: 'submitting',
+      createdAt: createdAtRef.current,
+      updatedAt: new Date().toISOString(),
+    });
     try {
       const result = await api.publishTask(organization.id, {
         repositoryId: repository.id,
@@ -140,8 +279,9 @@ export function PublicationDialog({
         body,
         baseBranch,
         model,
-        sourceConversationId: sourceConversationId ?? null,
+        sourceConversationId: sourceId,
       });
+      submittedRef.current = true;
       reportStatus(result.publication);
       if (result.publication.state === 'published') {
         if (!announcedRef.current) {
@@ -160,12 +300,21 @@ export function PublicationDialog({
         onSessionLost();
         return;
       }
-      setError(
-        caught instanceof ApiClientError && (caught.status === 409 || caught.status === 422)
-          ? caught.message
-          : describeApiError(caught),
-      );
-      setPhase('editing');
+      if (caught instanceof ApiClientError && caught.status === 409) {
+        // The server may already have the row with this exact id: show it
+        // instead of creating a second request.
+        await reconcileLostResponse();
+        setPhase('editing');
+        return;
+      }
+      if (caught instanceof ApiClientError && caught.status >= 400 && caught.status < 500) {
+        setError(caught.message);
+        setPhase('editing');
+        return;
+      }
+      // Unknown network/5xx outcome: keep the same id and check the server.
+      setPhase('confirming');
+      void reconcileLostResponse();
     } finally {
       setBusy(false);
     }
@@ -197,6 +346,7 @@ export function PublicationDialog({
   const published = publication?.state === 'published' && publication.issue;
   const confirming =
     phase === 'confirming' || phase === 'busy' || publication?.state === 'publishing';
+  const publisherReady = organization.publisher.configured;
 
   return (
     <div className={styles.dialogBackdrop} role="presentation">
@@ -213,6 +363,11 @@ export function PublicationDialog({
             <p className={styles.publicationTarget}>
               将发布到 <strong>{organization.displayName}</strong> ·{' '}
               <span>{repository.fullName}</span>
+            </p>
+            <p className={styles.publicationHint}>
+              {publisherReady
+                ? `机器人身份：${organization.publisher.login ?? '已配置'}`
+                : '等待管理员配置机器人安装身份后才能发布；不会改用个人账号。'}
             </p>
           </div>
           <button type="button" className={styles.dialogClose} onClick={onClose} aria-label="关闭">
@@ -250,13 +405,38 @@ export function PublicationDialog({
           <div className={styles.publicationResult} role="status" aria-live="polite">
             <p className={styles.publicationConfirming}>正在确认发布结果…</p>
             <p className={styles.publicationHint}>
-              已收到请求，正在核对 GitHub 上的 Issue。刷新页面或稍后回来会按同一请求继续核对；
-              在结果确认前不会重复发布。
+              已使用同一请求 ID 在 GitHub 上核对。刷新或稍后回来会继续核对；结果确认前不会创建第二条
+              Issue。
             </p>
+            {unconfirmed ? (
+              <p className={styles.formError} role="alert">
+                暂时无法在服务端确认该请求。可以关闭稍后重试，或按同一请求 ID 与同一快照再次提交。
+              </p>
+            ) : null}
             <div className={styles.dialogActions}>
               <button type="button" className={styles.secondaryButton} onClick={onClose}>
                 关闭，稍后继续
               </button>
+              {publication ? (
+                <button
+                  type="button"
+                  className={styles.secondaryButton}
+                  onClick={() => void retry()}
+                  disabled={busy}
+                >
+                  立即重新核对
+                </button>
+              ) : null}
+              {unconfirmed ? (
+                <button
+                  type="button"
+                  className={styles.primaryButton}
+                  onClick={() => void publish()}
+                  disabled={busy}
+                >
+                  按同一快照重试
+                </button>
+              ) : null}
             </div>
           </div>
         ) : (
@@ -267,6 +447,11 @@ export function PublicationDialog({
               void publish();
             }}
           >
+            {loadingDraft ? (
+              <p className={styles.publicationHint} aria-busy="true">
+                正在从讨论生成标题和正文…
+              </p>
+            ) : null}
             <label className={styles.field}>
               <span className={styles.fieldLabel}>标题</span>
               <input
@@ -300,6 +485,11 @@ export function PublicationDialog({
                 {error}
               </p>
             ) : null}
+            {!publisherReady ? (
+              <p className={styles.formError} role="alert">
+                管理员尚未配置机器人安装身份；当前环境只显示待配置状态，不会改用个人账号发布。
+              </p>
+            ) : null}
             <div className={styles.dialogActions}>
               <button type="button" className={styles.secondaryButton} onClick={onClose}>
                 返回讨论
@@ -317,7 +507,13 @@ export function PublicationDialog({
               <button
                 type="submit"
                 className={styles.primaryButton}
-                disabled={busy || title.trim().length === 0 || body.trim().length === 0}
+                disabled={
+                  busy ||
+                  !publisherReady ||
+                  loadingDraft ||
+                  title.trim().length === 0 ||
+                  body.trim().length === 0
+                }
               >
                 {busy ? '正在提交…' : '发布到 GitHub 并开始'}
               </button>

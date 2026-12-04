@@ -1,11 +1,7 @@
-import { execFile } from 'node:child_process';
 import { createSign } from 'node:crypto';
 import { readFileSync } from 'node:fs';
-import { promisify } from 'node:util';
 
 import type { ApiConfig } from '../config';
-
-const execFileAsync = promisify(execFile);
 
 /** The hidden marker that makes a lost create response recoverable: the next
  * attempt finds the Issue GitHub already created instead of opening a second. */
@@ -51,12 +47,20 @@ export interface CreateIssueInput {
  * App installation and must not be described as one.
  */
 export interface GitHubPublisher {
-  readonly kind: 'app' | 'cli';
-  /** Human-readable identity label for logs and stored bot identity fallback. */
+  readonly kind: 'app' | 'unconfigured';
+  /** Human-readable identity label for logs and the organisation capability. */
   readonly label: string;
   createIssue(input: CreateIssueInput): Promise<GitHubIssue>;
-  /** Finds the Issue a previous uncertain attempt created, if any. */
-  findIssueByMarker(fullName: string, operationId: string): Promise<GitHubIssue | null>;
+  /**
+   * Finds the Issue a previous uncertain attempt created, if any. `notBefore`
+   * is the request time: pagination must reach back past it, and a scan that
+   * cannot prove coverage returns an unconfirmed error instead of `null`.
+   */
+  findIssueByMarker(
+    fullName: string,
+    operationId: string,
+    options: { notBefore: string },
+  ): Promise<GitHubIssue | null>;
   getPullRequest(fullName: string, number: number): Promise<GitHubPullRequest>;
 }
 
@@ -120,129 +124,6 @@ function parsePullRequest(row: Record<string, unknown>): GitHubPullRequest {
     authorLogin: typeof user?.login === 'string' ? user.login : null,
     authorId: Number.isSafeInteger(Number(user?.id)) ? Number(user?.id) : null,
   };
-}
-
-interface GhError extends Error {
-  stderr?: string;
-  code?: string | number;
-  killed?: boolean;
-  signal?: string;
-}
-
-function classifyCliError(error: unknown): GitHubPublishError {
-  const candidate = error as GhError;
-  const stderr = typeof candidate.stderr === 'string' ? candidate.stderr : '';
-  if (candidate.code === 'ENOENT') {
-    return new GitHubPublishError(
-      'GitHub publish is not configured: the dedicated gh CLI was not found; the request was not sent',
-      { status: null, retryable: false },
-    );
-  }
-  const timedOut = candidate.killed === true || candidate.signal === 'SIGTERM';
-  if (timedOut) {
-    return new GitHubPublishError('GitHub did not answer in time; the result is unconfirmed', {
-      status: null,
-      retryable: true,
-    });
-  }
-  const statusMatch = /\b(401|403|404|409|422|429|5\d\d)\b/.exec(stderr);
-  const status = statusMatch ? Number(statusMatch[1]) : null;
-  const retryable = status === null || status === 429 || (status !== null && status >= 500);
-  const detail =
-    status === 403
-      ? 'the publishing identity is not allowed to do this'
-      : status === 404
-        ? 'the repository or object is not visible to the publishing identity'
-        : status === 422
-          ? 'GitHub rejected the Issue content'
-          : status === 401
-            ? 'the publishing identity is not authenticated'
-            : 'GitHub is unavailable or returned an unreadable answer';
-  return new GitHubPublishError(
-    `GitHub publish failed: ${detail}${status ? ` (HTTP ${status})` : ''}`,
-    { status, retryable },
-  );
-}
-
-/**
- * Publishes through the deployment's dedicated `gh` account. This is the
- * fallback when no GitHub App installation is configured; the account owns the
- * Issue it creates, so callers must record it as `cli` rather than a bot.
- */
-class CliGitHubPublisher implements GitHubPublisher {
-  readonly kind = 'cli' as const;
-
-  constructor(
-    private readonly config: ApiConfig,
-    readonly label: string,
-  ) {}
-
-  private async json<T>(
-    args: string[],
-    timeoutMs = this.config.githubPublishTimeoutMs,
-  ): Promise<T> {
-    try {
-      const { stdout } = await execFileAsync(this.config.githubCli, args, {
-        timeout: timeoutMs,
-        maxBuffer: 16 * 1024 * 1024,
-        env: { ...process.env, GH_TOKEN: undefined },
-      });
-      return JSON.parse(stdout) as T;
-    } catch (error) {
-      throw classifyCliError(error);
-    }
-  }
-
-  async createIssue(input: CreateIssueInput): Promise<GitHubIssue> {
-    const body = `${sanitizeIssueBody(input.body)}\n\n${publishMarker(input.operationId)}\n`;
-    const row = await this.json<Record<string, unknown>>([
-      'api',
-      '--method',
-      'POST',
-      `repos/${input.fullName}/issues`,
-      '-f',
-      `title=${input.title}`,
-      '-f',
-      `body=${body}`,
-    ]);
-    const issue = parseIssue(row);
-    if (issue.id <= 0 || issue.number <= 0) {
-      throw new GitHubPublishError('GitHub returned an invalid Issue identity', {
-        status: null,
-        retryable: false,
-      });
-    }
-    return issue;
-  }
-
-  async findIssueByMarker(fullName: string, operationId: string): Promise<GitHubIssue | null> {
-    const marker = publishMarker(operationId);
-    const pages = await this.json<unknown>([
-      'api',
-      '--paginate',
-      '--slurp',
-      `repos/${fullName}/issues?state=all&per_page=100&sort=created&direction=desc`,
-    ]);
-    const flattened = Array.isArray(pages)
-      ? pages.flatMap((entry) =>
-          Array.isArray(entry)
-            ? (entry as Record<string, unknown>[])
-            : [entry as Record<string, unknown>],
-        )
-      : [];
-    const found = flattened.find(
-      (row) => typeof row.body === 'string' && row.body.includes(marker),
-    );
-    return found ? parseIssue(found) : null;
-  }
-
-  async getPullRequest(fullName: string, number: number): Promise<GitHubPullRequest> {
-    const row = await this.json<Record<string, unknown>>([
-      `api`,
-      `repos/${fullName}/pulls/${number}`,
-    ]);
-    return parsePullRequest(row);
-  }
 }
 
 function base64url(value: string | Buffer): string {
@@ -361,14 +242,19 @@ class AppGitHubPublisher implements GitHubPublisher {
     return parseIssue(created.data);
   }
 
-  async findIssueByMarker(fullName: string, operationId: string): Promise<GitHubIssue | null> {
+  async findIssueByMarker(
+    fullName: string,
+    operationId: string,
+    options: { notBefore: string },
+  ): Promise<GitHubIssue | null> {
     const marker = publishMarker(operationId);
+    const notBefore = Date.parse(options.notBefore);
     const token = await this.installationToken(fullName);
-    // listForRepo is ordered by creation; the marker is unique to this request,
-    // so a bounded scan of the newest pages is enough and avoids Search's
-    // indexing delay right after a create.
+    // listForRepo is ordered by creation. Keep paging until the oldest Issue on
+    // the page predates the request; stopping at a fixed page count could miss
+    // the marker and create a second Issue.
     let path = `/repos/${fullName}/issues?state=all&per_page=100&sort=created&direction=desc`;
-    for (let page = 0; page < 5 && path; page += 1) {
+    for (let page = 0; page < 100 && path; page += 1) {
       const result = await this.request<Record<string, unknown>[]>(path, { token });
       const found = result.data.find(
         (row) => typeof row.body === 'string' && row.body.includes(marker),
@@ -376,11 +262,22 @@ class AppGitHubPublisher implements GitHubPublisher {
       if (found) {
         return parseIssue(found);
       }
+      const oldest = result.data.reduce((value, row) => {
+        const createdAt = typeof row.created_at === 'string' ? Date.parse(row.created_at) : NaN;
+        return Number.isNaN(createdAt) ? value : Math.min(value, createdAt);
+      }, Number.POSITIVE_INFINITY);
+      const covered = Number.isFinite(notBefore) && oldest < notBefore;
       const link = result.headers.get('link') ?? '';
       const next = /<([^>]+)>;\s*rel="next"/.exec(link);
-      path = next?.[1] ? next[1].replace(this.config.githubApiBaseUrl, '') : '';
+      if (covered || !next?.[1]) {
+        return null;
+      }
+      path = next[1].replace(this.config.githubApiBaseUrl, '');
     }
-    return null;
+    throw new GitHubPublishError(
+      'GitHub pagination did not reach the publication request time; the Issue may exist',
+      { status: null, retryable: true },
+    );
   }
 
   async getPullRequest(fullName: string, number: number): Promise<GitHubPullRequest> {
@@ -410,5 +307,34 @@ export function createGitHubPublisher(config: ApiConfig): GitHubPublisher {
       `${slug}[bot]`,
     );
   }
-  return new CliGitHubPublisher(config, 'dedicated-github-account');
+  return new UnconfiguredGitHubPublisher();
+}
+
+/**
+ * Publishing without an App installation is not allowed to fall back to a
+ * member or a dedicated personal account. The organisation page and publish
+ * preview show "waiting for administrator" instead.
+ */
+class UnconfiguredGitHubPublisher implements GitHubPublisher {
+  readonly kind = 'unconfigured' as const;
+  readonly label = 'unconfigured';
+
+  private unavailable(): never {
+    throw new GitHubPublishError(
+      'GitHub App installation identity is not configured; an administrator must configure it before publishing',
+      { status: null, retryable: false },
+    );
+  }
+
+  async createIssue(): Promise<GitHubIssue> {
+    return this.unavailable();
+  }
+
+  async findIssueByMarker(): Promise<GitHubIssue | null> {
+    return this.unavailable();
+  }
+
+  async getPullRequest(): Promise<GitHubPullRequest> {
+    return this.unavailable();
+  }
 }

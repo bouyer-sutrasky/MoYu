@@ -21,7 +21,11 @@ interface NewTaskPanelProps {
   repository: RepositorySummary;
   ownerId: string;
   /** The bound organisation target, or null for a personal repository. */
-  organization: { id: string; displayName: string } | null;
+  organization: {
+    id: string;
+    displayName: string;
+    publisher: { configured: boolean; login: string | null };
+  } | null;
   initialEntry: 'publish' | 'discuss' | 'execute';
   /** A still-unconfirmed publication of this account/repository, if any. */
   pendingPublication: PublicationSummary | null;
@@ -297,11 +301,13 @@ export function NewTaskPanel({
 
   const entryBlockedReason = shared
     ? entry === 'publish'
-      ? title.trim().length === 0
-        ? '请填写要发布的 Issue 标题。'
-        : body.trim().length === 0
-          ? '请填写要发布的 Issue 正文。'
-          : null
+      ? organization && !organization.publisher.configured
+        ? '等待管理员配置机器人安装身份后才能发布。'
+        : title.trim().length === 0
+          ? '请填写要发布的 Issue 标题。'
+          : body.trim().length === 0
+            ? '请填写要发布的 Issue 正文。'
+            : null
       : body.trim().length === 0
         ? '请填写要讨论的需求。'
         : null
@@ -546,7 +552,9 @@ export function NewTaskPanel({
           </div>
           <p className={styles.entryHint}>
             {entry === 'publish'
-              ? `将发布到 ${organization?.displayName ?? ''} · ${repository.fullName}，确认标题和正文后才创建 Issue。`
+              ? organization?.publisher.configured
+                ? `将发布到 ${organization.displayName} · ${repository.fullName}，确认标题和正文后才创建 Issue。`
+                : '等待管理员配置机器人安装身份后才能发布；不会改用个人账号。'
               : '先建立私人讨论任务，讨论期间 GitHub 不会新增 Issue 或 PR；确认后再发布。'}
           </p>
           <div className={styles.draftFields}>

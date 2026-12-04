@@ -7,7 +7,7 @@
     "build": "vite build",
     "dev": "vite",
     "preview": "vite preview",
-    "test": "node --import tsx --test src/shell/workspaceRoute.test.mjs src/shell/repositoryPreference.test.mjs src/shell/myTasks.test.mjs src/lib/serviceWorker.test.mjs src/lib/notifications.test.mjs src/lib/format.test.mjs",
+    "test": "node --import tsx --test src/shell/workspaceRoute.test.mjs src/shell/repositoryPreference.test.mjs src/shell/myTasks.test.mjs src/lib/serviceWorker.test.mjs src/lib/notifications.test.mjs src/lib/format.test.mjs src/lib/taskDrafts.test.mjs src/lib/publicationRequests.test.mjs",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {

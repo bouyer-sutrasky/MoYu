@@ -9,10 +9,10 @@
 
 | 项目 | 位置 |
 | --- | --- |
-| 迁移与回退 | `0029_panoramic_dakota_north`（发布操作、远端对象映射、活动投影字段）及 `rollback/0029_panoramic_dakota_north.down.sql` |
+| 迁移与回退 | `0029_panoramic_dakota_north`（发布操作、远端对象映射、活动投影字段）、`0030_far_edwin_jarvis`（独立 PR 轮询游标）及各自 rollback |
 | 发布操作/映射 schema | `packages/db/src/schema/publication-operations.ts`、`packages/db/src/schema/published-task-links.ts`、`packages/db/src/schema/organization-publications.ts` |
 | 共享契约 | `packages/contracts/src/publications.ts`、`organizations.ts` 的 Issue/PR 数字 ID |
-| GitHub 发布身份 | `apps/api/src/github/publish.ts`（App installation token，缺配置时专用 `gh` 账号显式回退，Issue 标记核对） |
+| GitHub 发布身份 | `apps/api/src/github/publish.ts`（仅 App installation token；缺配置时显示待配置并拒绝发布，Issue 标记持续分页核对） |
 | 发布域与恢复 | `apps/api/src/domain/publications.ts`（幂等创建、远端成功后本地事务、15 秒核对、PR 回填） |
 | API | `apps/api/src/routes/publications.ts`，`apps/api/src/app.ts` 后台核对 worker |
 | dispatcher | `apps/dispatcher/src/sync.ts`：共享仓库按远端对象映射关联；PR 投影与 `published_task_links` 写入 |
@@ -44,7 +44,9 @@
   `organization_publications`。远端成功后本地中断时，下一次核对按 Issue 正文中的
   `<!-- moyu-publish:<operationId> -->` 查找已有 Issue，不会重复创建。
 - 网络超时、429、5xx 保持 `publishing` 并每 15 秒重试；明确 4xx 才进入 `failed`，此时才允许
-  `POST /publications/:id/retry`。重试前同样先查标记。
+  `POST /publications/:id/retry`。重试保留已尝试次数，下一次领取必定先查标记；标记查询失败
+  （权限/网络）保持 `publishing`，不会盲建第二条 Issue。浏览器在首次发送前把请求 ID 与确认
+  快照保存到 owner+仓库+讨论分区，刷新后按同一 ID 查询服务端，找不到才允许同快照重提。
 - 共享仓库的 `ticket.imported` 先按 `(repository, kind, remote number)` 查
   `published_task_links`；命中已知 Issue/PR 时只记录关联，不按仓库 owner 或 PR 正文署名新建第二
   个私人任务。未命中的共享导入保持阶段 2 的跳过策略；个人仓库保留原导入行为。
@@ -61,13 +63,17 @@ pnpm db:migrate
 
 `0029` 新增 `publication_operations`、`published_task_links`，并给 `organization_publications`
 增加 `issue_id`、`pr_id`、`pr_author_login/id`、`bot_login/id`，把 `pr_state` 默认值改为
-`published` 并允许该值。`published_task_links` 只存公开 GitHub 对象与私人任务的内部映射，
-团队动态仍只读 `organization_publications`。
+`published` 并允许该值。`0030` 增加独立的 `pr_polled_at` 轮询游标，避免活动排序的
+`updated_at` 被轮询推进或第 11 条开放 PR 被饿死。`published_task_links` 只存公开 GitHub 对象
+与私人任务的内部映射，团队动态仍只读 `organization_publications`。
 
 回退（在维护窗口，先停 API/dispatcher）：
 
 ```bash
 set -euo pipefail
+psql "$DATABASE_URL" -v ON_ERROR_STOP=1 \
+  -v hash="$(sha256sum packages/db/migrations/0030_far_edwin_jarvis.sql | cut -d' ' -f1)" \
+  -f packages/db/migrations/rollback/0030_far_edwin_jarvis.down.sql
 psql "$DATABASE_URL" -v ON_ERROR_STOP=1 \
   -v hash="$(sha256sum packages/db/migrations/0029_panoramic_dakota_north.sql | cut -d' ' -f1)" \
   -f packages/db/migrations/rollback/0029_panoramic_dakota_north.down.sql
@@ -94,6 +100,23 @@ psql "$DATABASE_URL" -v ON_ERROR_STOP=1 \
 | 机器人身份 | `organization_publications.bot_login/bot_id`（创建 Issue 的身份）、`pr_author_login/pr_author_id`（PR 作者） |
 | 任务/分支 | 每个任务已有独立 `task_links.id`、`base_branch`、worktree 与 runtime ticket；阶段 4 可继续按 task id 读取差异 |
 
+## 复审批次（2026-12-04）
+
+本 PR 首轮复审提出六项返修，均已处理：
+
+1. 发布请求 ID 与确认快照在首次发送前持久化（owner+仓库+讨论分区），刷新/重开按同一 ID
+   查询服务端结果；Web 单元测试覆盖「刷新恢复原 ID」，API 集成测试覆盖按 ID 查回同一 Issue。
+2. 手动重试保留 `attempts`，下一次 worker 领取后先查标记；标记查询失败保持 `publishing`。
+   回归覆盖「查询权限失败 → 恢复权限 → 重试复用原 Issue」。
+3. App 标记扫描持续分页直到覆盖请求创建时间；无法证明覆盖时保持待核对。单测覆盖原标记在
+   第六页。
+4. 移除专用账号回退：未配置 App 时显示待配置并 409；新增组织投影 `publisher` 能力、UI 禁用
+   与未配置截图。建 Issue 使用 App；Runtime 推分支/开 PR 的机器人身份作为部署前置条件记录。
+5. 新增 `0030` 独立 `pr_polled_at` 轮询游标；集成测试用 11 条开放 PR 验证第 11 条 head 同步，
+   团队动态排序仍用 `updated_at`。
+6. 新增 `GET /api/v1/conversations/:id/publish-draft`，从全部讨论轮次与 Superagent 结果生成
+   可编辑标题/正文；集成测试覆盖三轮讨论与「按刚才的方案做」不丢需求。
+
 ## 验证记录
 
 环境：Node.js `24.22.2`、pnpm `11.7.0`、隔离 PostgreSQL 16.x、Playwright 1.56.1。
@@ -102,13 +125,13 @@ psql "$DATABASE_URL" -v ON_ERROR_STOP=1 \
 | --- | --- |
 | `pnpm check` | 通过（lint、Prettier、全仓 typecheck、单元与脚本测试） |
 | `pnpm build` | 通过（Web、API、dispatcher、supervisor） |
-| `pnpm test:integration`（真实 PostgreSQL） | 通过：db 20 文件/72 测试、API 24 文件/188 测试、dispatcher 21 文件/131 通过 + 1 跳过、supervisor 4 测试；原始输出见 `docs/evidence/org-collab/stage-3/run-20261204T214945/integration.txt` |
+| `pnpm test:integration`（真实 PostgreSQL） | 通过：db 20 文件/72 测试、API 24 文件/193 测试、dispatcher 21 文件/131 通过 + 1 跳过、supervisor 4 测试；原始输出见 `docs/evidence/org-collab/stage-3/run-20261204T214945/integration.txt` |
 | `pnpm test:e2e` | 通过：阶段 1/2 回归 21 项检查全部 true（首次绑定、五账号、Passkey、管理员解锁、SSE 撤销、附件、换号与恢复），证据在 `docs/evidence/org-collab/stage-3/e2e/` |
 | 发布 API 集成测试 | 通过：重复点击一个 Issue、同键不同 payload 409、两名成员相似需求各自 Issue/任务、私人发布状态 404/列表隔离、活动投影 |
 | 发布恢复域测试 | 通过：远端已创建但本地丢失应答时按标记恢复、不确定结果保持 publishing、明确失败才可重试、PR head/作者回填 |
 | dispatcher 映射测试 | 通过：已知远端 Issue 关联现有任务、未知共享导入仍跳过、PR artifact 写入映射与团队动态 |
 | 真实 GitHub Issue | 通过：测试仓库 `bouyer-sutrasky/m4-github-probe` 的 [Issue #4](https://github.com/bouyer-sutrasky/m4-github-probe/issues/4)，作者 `Bouyer12`（专用账号回退），标题/正文/标记与重复请求均核对 |
-| 浏览器证据 | Before：阶段 2 基线 `87256f3` 真实构建；After：本阶段构建；桌面 1440×900、手机 390×844、浅色/深色，见 `docs/evidence/org-collab/stage-3/` |
+| 浏览器证据 | Before：阶段 2 基线 `87256f3` 真实构建；After：本阶段构建（含配置/未配置发布身份与多轮讨论预览）；桌面 1440×900、手机 390×844、浅色/深色，见 `docs/evidence/org-collab/stage-3/` |
 
 ## 未验证项与所需条件
 

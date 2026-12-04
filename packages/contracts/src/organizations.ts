@@ -24,6 +24,15 @@ export const organizationRepositorySummarySchema = z.object({
   githubRepositoryId: z.number().int().nullable(),
   defaultBranch: z.string().min(1),
   status: repositoryStatusSchema,
+  /**
+   * The repository-bound publishing identity. Without a configured GitHub App
+   * installation the workbench shows "waiting for administrator" and never
+   * falls back to a personal/dedicated account for Issue creation.
+   */
+  publisher: z.object({
+    configured: z.boolean(),
+    login: z.string().nullable(),
+  }),
 });
 
 export type OrganizationRepositorySummary = z.infer<typeof organizationRepositorySummarySchema>;

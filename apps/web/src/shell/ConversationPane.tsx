@@ -76,7 +76,11 @@ interface ConversationPaneProps {
   repositoryActionError: string | null;
   onOpenRepositories: () => void;
   /** The bound organisation target when this repository is the shared one. */
-  organization: { id: string; displayName: string } | null;
+  organization: {
+    id: string;
+    displayName: string;
+    publisher: { configured: boolean; login: string | null };
+  } | null;
   ownerId: string;
   /** This account's recent publications for the repository. */
   publications: PublicationSummary[];
@@ -377,6 +381,12 @@ export function ConversationPane({
                 className={styles.secondaryButton}
                 onClick={() => setPublishOpen(true)}
                 data-testid="publish-discussion"
+                disabled={!organization.publisher.configured}
+                title={
+                  organization.publisher.configured
+                    ? undefined
+                    : '等待管理员配置机器人安装身份后才能发布'
+                }
               >
                 发布到 GitHub 并开始
               </button>

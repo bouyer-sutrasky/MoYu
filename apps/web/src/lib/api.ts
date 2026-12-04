@@ -21,6 +21,7 @@ import {
   organizationDataSchema,
   organizationListDataSchema,
   publicationDataSchema,
+  publicationDraftDataSchema,
   publicationListDataSchema,
   credentialListDataSchema,
   loginVerifyDataSchema,
@@ -68,6 +69,7 @@ import {
   type OrganizationData,
   type OrganizationListData,
   type PublicationData,
+  type PublicationDraftData,
   type PublicationListData,
   type PublishTaskInput,
   type PasskeyCredentialSummary,
@@ -346,14 +348,21 @@ export const api = {
       { method: 'POST', body: input },
     );
   },
+  publicationDraft(conversationId: string): Promise<PublicationDraftData> {
+    return request(
+      `/api/v1/conversations/${encodeURIComponent(conversationId)}/publish-draft`,
+      publicationDraftDataSchema,
+    );
+  },
   publication(id: string): Promise<PublicationData> {
     return request(`/api/v1/publications/${encodeURIComponent(id)}`, publicationDataSchema);
   },
   publications(
-    options: { repositoryId?: string; limit?: number } = {},
+    options: { repositoryId?: string; clientRequestId?: string; limit?: number } = {},
   ): Promise<PublicationListData> {
     const query = new URLSearchParams();
     if (options.repositoryId) query.set('repositoryId', options.repositoryId);
+    if (options.clientRequestId) query.set('clientRequestId', options.clientRequestId);
     if (options.limit) query.set('limit', String(options.limit));
     const suffix = query.toString() ? `?${query.toString()}` : '';
     return request(`/api/v1/publications${suffix}`, publicationListDataSchema);

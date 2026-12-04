@@ -31,6 +31,7 @@ import {
 } from '../lib/notifications';
 import { clearOwnerDrafts, moveDraftToAlias } from '../lib/drafts';
 import { clearOwnerTaskDrafts } from '../lib/taskDrafts';
+import { clearOwnerPublicationRequests } from '../lib/publicationRequests';
 import { clearOwnerDraftFiles } from '../lib/attachmentDrafts';
 import { describeApiError } from '../lib/errors';
 import { Icon } from '../components/Icon';
@@ -301,7 +302,14 @@ export function WorkspaceShell({
     [organizations, selectedRepositoryId],
   );
   const organizationTarget = selectedOrganization
-    ? { id: selectedOrganization.id, displayName: selectedOrganization.displayName }
+    ? {
+        id: selectedOrganization.id,
+        displayName: selectedOrganization.displayName,
+        publisher: selectedOrganization.repository?.publisher ?? {
+          configured: false,
+          login: null,
+        },
+      }
     : null;
 
   const isAdmin = me.owner.role === 'admin';
@@ -526,6 +534,7 @@ export function WorkspaceShell({
     }
     clearOwnerDrafts(me.owner.id);
     clearOwnerTaskDrafts(me.owner.id);
+    clearOwnerPublicationRequests(me.owner.id);
     try {
       await clearOwnerDraftFiles(me.owner.id);
     } catch {

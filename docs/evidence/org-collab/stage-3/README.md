@@ -49,6 +49,8 @@ Before 只捕获阶段 2 已有的「新建任务」入口与面板；After 捕�
 | `run-20261204T214945/after-discuss-private-task-light.png` | 私人讨论任务与「发布到 GitHub 并开始」 |
 | `run-20261204T214945/after-discuss-publish-preview-light.png` | 讨论转发布预览（打开预览前后 Issue 数不变） |
 | `run-20261204T214945/after-discuss-draft-light.png` | 先讨论草稿输入 |
+| `run-20261204T214945/after-publisher-unconfigured-home-light.png` | 未配置机器人安装身份：Workbench 显示待配置并禁用发布 |
+| `run-20261204T214945/after-publisher-unconfigured-panel-light.png` | 未配置身份：新建面板仍可先讨论，发布入口被禁用 |
 
 所有 PNG 均为真实 Chromium 截图：桌面 1440×900，手机 390×844；`file` 回读尺寸一致。
 
@@ -64,22 +66,31 @@ deliveries: 1 行（任务首条消息已排队）
 ```
 
 重复打开预览／讨论不增加 Issue；先讨论脚本输出 `publish button visible true` 与
-`issue count unchanged true`。
+`issue count unchanged true`。发布作者回读为 `moyu-publisher[bot]`（本地假 App API）。
+未配置身份脚本输出 `banner count 1`、`publish disabled true`、`hint count 1`。
 
-## 真实 GitHub 验收（测试仓库）
+## 发布身份（返修后）
 
-- 仓库：`bouyer-sutrasky/m4-github-probe`（组织仓库，公开测试仓库）
-- Issue：[#4](https://github.com/bouyer-sutrasky/m4-github-probe/issues/4)
-- 标题：`[stage3-verify] 登录页焦点问题`
-- 作者：`Bouyer12`（本机未配置 GitHub App，使用专用账号回退；如实记录，不冒充 App）
-- 正文尾部包含隐藏标记 `<!-- moyu-publish:95d3c82a-... -->`；同一 `clientRequestId`
-  重发返回同一 publication 与原 Issue，Issue 数不变。
-- 本地回读：`state=published`，`issue_number=4`，`issue_id=6793659331`，私人会话与任务已创建，
-  `issue_author_login=Bouyer12`。
+- 返修后发布接口只接受 GitHub App installation 身份；未配置时组织投影
+  `publisher.configured=false`，Workbench 显示「发布身份待配置」并禁用发布按钮/接口 409，
+  不再回退到专用账号。演示用本地假 GitHub App API（安装 ID 77、slug `moyu-publisher`）验证
+  UI/接口路径，After 截图中的发布作者为 `moyu-publisher[bot]`。
+- 未配置状态的截图：`after-publisher-unconfigured-home-light.png`、
+  `after-publisher-unconfigured-panel-light.png`。
+- 文件中记录的旧 Issue [#4](https://github.com/bouyer-sutrasky/m4-github-probe/issues/4)
+  是返修前用专用 `gh` 账号创建的探索证据，**不能**作为 App installation 身份的验收证据；
+  真实 App 身份与 runtime PR 仍需在所有者提供 App 安装和在线测试 runtime 后补验。
+
+## 讨论转发布（返修后）
+
+- 预览由服务端把该讨论全部需求消息与最新 Superagent 结果编译成可编辑标题/正文；最后只说
+  「按刚才的方案做」也不会丢掉前几轮确认项（集成测试覆盖三轮讨论）。
+- `after-discuss-private-task-light.png` 与 `after-discuss-publish-preview-light.png` 使用多轮
+  讨论任务重新捕获；原任务消息与附件不进入 Issue。
 
 ## 未覆盖
 
-- GitHub App installation 身份（缺 App id/私钥/安装）。
+- 真实 GitHub App installation 身份（本机没有 App id/私钥/测试仓库安装）。
 - 真实 Superagent runtime 执行到 PR（缺测试 runtime）；因此 PR 作者、PR 正文「发起人」、
   独立分支/worktree 与团队动态 PR 行仍需在阶段 4 前用真实 runtime 补验。
 - 生产部署与真实设备 Passkey 不在本阶段范围。

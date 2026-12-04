@@ -1,10 +1,11 @@
 import { createHash } from 'node:crypto';
 
-import { and, desc, eq, isNotNull, sql } from 'drizzle-orm';
+import { and, asc, desc, eq, inArray, isNotNull, sql } from 'drizzle-orm';
 import type { FastifyBaseLogger } from 'fastify';
 
 import type {
   PublicationData,
+  PublicationDraftData,
   PublicationListData,
   PublicationSummary,
   PublishTaskInput,
@@ -138,6 +139,76 @@ export async function publicationById(
   return row;
 }
 
+/**
+ * Builds the editable publish snapshot for a private discussion from *all*
+ * requirement messages plus the latest Superagent result. A final "do what we
+ * agreed" reply therefore cannot drop the requirements confirmed in earlier
+ * rounds. The owner still edits the result before publishing.
+ */
+export async function buildPublicationDraft(
+  database: Database,
+  ownerId: string,
+  conversationId: string,
+): Promise<PublicationDraftData> {
+  const [conversation] = await database
+    .select()
+    .from(conversations)
+    .where(and(eq(conversations.id, conversationId), eq(conversations.ownerId, ownerId)))
+    .limit(1);
+  if (!conversation) {
+    throw ApiProblem.notFound('Conversation not found');
+  }
+  const rows = await database
+    .select({
+      direction: messages.direction,
+      kind: messages.kind,
+      body: messages.body,
+    })
+    .from(messages)
+    .where(eq(messages.conversationId, conversationId))
+    .orderBy(asc(messages.createdAt), asc(messages.id))
+    .limit(500);
+
+  const requirements = rows
+    .filter((row) => row.direction === 'inbound' && row.kind === 'user')
+    .map((row) => row.body.trim())
+    .filter((body) => body.length > 0);
+  const results = rows
+    .filter((row) => row.direction === 'outbound' && row.kind === 'result')
+    .map((row) => row.body.trim())
+    .filter((body) => body.length > 0);
+  if (requirements.length === 0 && results.length === 0) {
+    throw ApiProblem.invalid('讨论还没有可用于发布的内容');
+  }
+
+  const latestResult = results.at(-1) ?? null;
+  const heading = latestResult
+    ?.split('\n')
+    .map((line) => line.replace(/^#+\s*/, '').trim())
+    .find((line) => line.length > 0);
+  const fallbackTitle = conversation.title?.trim() || requirements[0]?.split('\n')[0]?.trim();
+  const title = (heading ?? fallbackTitle ?? '讨论发布').slice(0, 120);
+
+  const sections: string[] = [];
+  if (requirements.length > 0) {
+    sections.push(
+      '## 已确认的需求\n\n' +
+        requirements.map((body, index) => `### 需求 ${index + 1}\n${body}`).join('\n\n'),
+    );
+  }
+  if (latestResult) {
+    sections.push(`## Superagent 讨论结论\n\n${latestResult}`);
+  }
+  const body = sections.join('\n\n').slice(0, 60_000);
+  return {
+    draft: {
+      title: title.length > 0 ? title : '讨论发布',
+      body: body.length > 0 ? body : '请补充发布正文。',
+      sourceConversationId: conversationId,
+    },
+  };
+}
+
 export async function getPublication(
   database: Database,
   ownerId: string,
@@ -151,11 +222,14 @@ export async function getPublication(
 export async function listPublications(
   database: Database,
   ownerId: string,
-  query: { repositoryId?: string; limit?: number },
+  query: { repositoryId?: string; clientRequestId?: string; limit?: number },
 ): Promise<PublicationListData> {
   const conditions = [eq(publicationOperations.sourceOwnerId, ownerId)];
   if (query.repositoryId) {
     conditions.push(eq(publicationOperations.repositoryId, query.repositoryId));
+  }
+  if (query.clientRequestId) {
+    conditions.push(eq(publicationOperations.clientRequestId, query.clientRequestId));
   }
   const rows = await database
     .select()
@@ -205,6 +279,9 @@ export async function createPublication(
   input: PublishTaskInput,
 ): Promise<PublicationData> {
   const { database } = dependencies;
+  if (dependencies.publisher.kind === 'unconfigured') {
+    throw ApiProblem.conflict('GitHub App 机器人安装身份尚未配置；请等待管理员完成安装后再发布');
+  }
   const access = await requireOrganizationMember(database, organizationId, auth.owner.id);
   const repository = await findOrganizationBoundRepository(database, organizationId);
   if (!repository) {
@@ -280,17 +357,25 @@ export async function retryPublication(
   if (row.state === 'published') {
     return { publication: toPublicationSummary(row) };
   }
-  if (row.state === 'publishing') {
+  // Keep `attempts`: a row that already tried GitHub must be marker-checked
+  // before any retry may create another Issue. A `failed` row has no worker in
+  // flight. A `publishing` row may be mid-call: only make it claimable again
+  // once the normal retry interval has elapsed, so a manual click cannot race
+  // the active attempt into a second worker.
+  if (
+    row.state === 'publishing' &&
+    Date.now() - row.updatedAt.getTime() < PUBLISH_RETRY_INTERVAL_MS
+  ) {
     return { publication: toPublicationSummary(row) };
   }
+  const claimableAt = new Date(Date.now() - PUBLISH_RETRY_INTERVAL_MS - 1_000);
   const [updated] = await database
     .update(publicationOperations)
-    .set({ state: 'publishing', error: null, attempts: 0, updatedAt: new Date() })
+    .set({ state: 'publishing', error: null, updatedAt: claimableAt })
     .where(
       and(
         eq(publicationOperations.id, publicationId),
         eq(publicationOperations.sourceOwnerId, ownerId),
-        eq(publicationOperations.state, 'failed'),
       ),
     )
     .returning();
@@ -508,6 +593,18 @@ async function completePublicationLocally(
   return { conversationId: conversation.id, taskId: task.id };
 }
 
+/**
+ * The remote Issue may exist but could not be confirmed (for example the App
+ * token lost read permission). The operation must stay `publishing`; creating a
+ * second Issue would be worse than waiting for a verified retry.
+ */
+export class PublicationUnconfirmedError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'PublicationUnconfirmedError';
+  }
+}
+
 async function processOperation(
   dependencies: PublicationDependencies,
   operation: PublicationOperation,
@@ -528,7 +625,15 @@ async function processOperation(
       authorId: operation.issueAuthorId,
     };
   } else if (operation.attempts > 1) {
-    issue = await publisher.findIssueByMarker(repository.fullName, operation.id);
+    try {
+      issue = await publisher.findIssueByMarker(repository.fullName, operation.id, {
+        notBefore: operation.createdAt.toISOString(),
+      });
+    } catch (error) {
+      throw new PublicationUnconfirmedError(
+        `无法确认 GitHub 上是否已创建 Issue：${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
     if (issue) {
       current = await saveIssueIdentity(database, operation, issue);
     }
@@ -624,7 +729,9 @@ export async function processPublishingOperations(
       processed += 1;
     } catch (error) {
       const githubError = error instanceof GitHubPublishError ? error : null;
-      const retryable = githubError ? githubError.options.retryable : true;
+      const retryable =
+        error instanceof PublicationUnconfirmedError ||
+        (githubError ? githubError.options.retryable : true);
       const message =
         error instanceof Error ? error.message.slice(0, 500) : String(error).slice(0, 500);
       await dependencies.database
@@ -660,7 +767,7 @@ export async function reconcilePublishedPullRequests(
   logger: FastifyBaseLogger,
 ): Promise<number> {
   const { database, publisher } = dependencies;
-  const staleBefore = new Date(Date.now() - RECONCILE_INTERVAL_MS);
+  const pollableBefore = new Date(Date.now() - RECONCILE_INTERVAL_MS);
   const rows = await database
     .select({
       publication: organizationPublications,
@@ -672,11 +779,29 @@ export async function reconcilePublishedPullRequests(
       and(
         isNotNull(organizationPublications.prNumber),
         eq(organizationPublications.prState, 'open'),
-        sql`${organizationPublications.updatedAt} < ${staleBefore}`,
+        sql`(${organizationPublications.prPolledAt} is null or ${organizationPublications.prPolledAt} < ${pollableBefore})`,
       ),
     )
-    .orderBy(organizationPublications.updatedAt)
+    // The poll cursor is separate from `updated_at`, so a stable feed still
+    // advances and the eleventh open PR is not starved behind the first ten.
+    .orderBy(
+      sql`${organizationPublications.prPolledAt} asc nulls first`,
+      organizationPublications.updatedAt,
+      organizationPublications.id,
+    )
     .limit(RECONCILE_BATCH);
+
+  if (rows.length > 0) {
+    await database
+      .update(organizationPublications)
+      .set({ prPolledAt: new Date() })
+      .where(
+        inArray(
+          organizationPublications.id,
+          rows.map((row) => row.publication.id),
+        ),
+      );
+  }
 
   let updated = 0;
   for (const row of rows) {

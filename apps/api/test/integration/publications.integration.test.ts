@@ -1,7 +1,4 @@
 import { randomUUID } from 'node:crypto';
-import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
 
 import { eq } from 'drizzle-orm';
 import type { FastifyInstance } from 'fastify';
@@ -27,6 +24,7 @@ import {
 import { buildApp } from '../../src/app';
 import { hashSecret, randomToken } from '../../src/auth/crypto';
 import { loadConfig } from '../../src/config';
+import type { GitHubIssue, GitHubPublisher, GitHubPullRequest } from '../../src/github/publish';
 import { createTestDatabase, type TestDatabase } from './helpers';
 
 interface Harness {
@@ -36,49 +34,50 @@ interface Harness {
   repositoryId: string;
   cookiesByLogin: Map<string, string>;
   idsByLogin: Map<string, string>;
-  ghDir: string;
+  publisher: FakePublisher;
+}
+
+interface FakePublisher extends GitHubPublisher {
+  creates: number;
+}
+
+function fakePublisher(): FakePublisher {
+  const publisher: FakePublisher = {
+    kind: 'app',
+    label: 'moyu-publisher[bot]',
+    creates: 0,
+    async createIssue() {
+      publisher.creates += 1;
+      const sequence = publisher.creates;
+      return {
+        id: 7000 + sequence,
+        number: 41 + sequence,
+        url: `https://github.com/acme/widgets/issues/${41 + sequence}`,
+        authorLogin: 'moyu-publisher[bot]',
+        authorId: 9001,
+      } satisfies GitHubIssue;
+    },
+    async findIssueByMarker() {
+      return null;
+    },
+    async getPullRequest(_fullName, number): Promise<GitHubPullRequest> {
+      return {
+        id: 8000 + number,
+        number,
+        url: `https://github.com/acme/widgets/pull/${number}`,
+        state: 'open',
+        headSha: 'a'.repeat(40),
+        authorLogin: 'moyu-publisher[bot]',
+        authorId: 9001,
+      };
+    },
+  };
+  return publisher;
 }
 
 let testDatabase: TestDatabase;
 let harness: Harness;
-
-function writeFakeGh(directory: string): string {
-  const path = join(directory, 'gh');
-  writeFileSync(
-    path,
-    `#!/bin/sh
-set -eu
-count_file="${directory}/issue-count"
-marker_file="${directory}/marker-issue.json"
-case "$*" in
-  *"--method POST repos/acme/widgets/issues"*)
-    count=0
-    if [ -f "$count_file" ]; then count=$(cat "$count_file"); fi
-    count=$((count + 1))
-    echo "$count" > "$count_file"
-    number=$((41 + count))
-    id=$((7000 + count))
-    printf '{"id":%s,"number":%s,"html_url":"https://github.com/acme/widgets/issues/%s","user":{"login":"moyu-publisher[bot]","id":9001}}' "$id" "$number" "$number"
-    ;;
-  *"repos/acme/widgets/issues?state=all"*)
-    if [ -f "$marker_file" ]; then cat "$marker_file"; else echo '[]'; fi
-    ;;
-  *"repos/acme/widgets/pulls/"*)
-    printf '{"id":8001,"number":77,"html_url":"https://github.com/acme/widgets/pull/77","state":"open","merged_at":null,"head":{"sha":"%s"},"user":{"login":"moyu-runner","id":9002}}' "$(printf 'a%.0s' $(seq 1 40))"
-    ;;
-  *"repos/acme/widgets"*)
-    echo '{"id":900,"full_name":"acme/widgets","default_branch":"main","private":true,"owner":{"id":501,"login":"acme","type":"Organization"},"permissions":{"admin":true,"push":true}}'
-    ;;
-  *)
-    echo 'gh: not found' >&2
-    exit 1
-    ;;
-esac
-`,
-  );
-  chmodSync(path, 0o755);
-  return path;
-}
+let firstPublishedRequestId = '';
 
 async function createSession(database: Database, ownerId: string): Promise<string> {
   const token = randomToken(32);
@@ -141,19 +140,18 @@ beforeAll(async () => {
     .returning();
   if (!repository) throw new Error('repository insert returned no row');
 
-  const ghDir = mkdtempSync(join(tmpdir(), 'moyu-gh-publish-'));
-  const gh = writeFakeGh(ghDir);
+  const publisher = fakePublisher();
   const config = loadConfig({
     NODE_ENV: 'test',
     DATABASE_URL: testDatabase.url,
-    GITHUB_CLI: gh,
+    GITHUB_CLI: '/bin/false',
     AUTH_ACCOUNTS_ENABLED: 'true',
     AUTH_COOKIE_SECURE: 'false',
     WEBAUTHN_ORIGIN: 'http://localhost:3100',
     WEBAUTHN_RP_ID: 'localhost',
     LOG_LEVEL: 'error',
   });
-  const app = buildApp({ config, database });
+  const app = buildApp({ config, database, publisher });
   await app.ready();
 
   const cookieByName = new Map<string, string>();
@@ -172,14 +170,13 @@ beforeAll(async () => {
     repositoryId: repository.id,
     cookiesByLogin: cookieByName,
     idsByLogin: idByName,
-    ghDir,
+    publisher,
   };
 });
 
 afterAll(async () => {
   await harness?.app.close();
   await testDatabase?.drop();
-  if (harness?.ghDir) rmSync(harness.ghDir, { recursive: true, force: true });
 });
 
 describe('publishing a private requirement', () => {
@@ -194,6 +191,7 @@ describe('publishing a private requirement', () => {
       model: null,
     };
 
+    firstPublishedRequestId = payload.clientRequestId;
     const first = await harness.app.inject({
       method: 'POST',
       url: `/api/v1/organizations/${harness.organizationId}/publications`,
@@ -219,8 +217,8 @@ describe('publishing a private requirement', () => {
     expect(published.conversationId).toBeTruthy();
     expect(published.taskId).toBeTruthy();
 
-    // The fake GitHub counted exactly one issue creation.
-    expect(readFileSync(join(harness.ghDir, 'issue-count'), 'utf8').trim()).toBe('1');
+    // The fake publisher counted exactly one issue creation.
+    expect(harness.publisher.creates).toBe(1);
 
     const operations = await harness.database
       .select()
@@ -362,5 +360,180 @@ describe('publishing a private requirement', () => {
     const listed = envelope(otherList.json()).publications as { id: string }[];
     expect(listed.some((item) => item.id === publicationA.id)).toBe(false);
     expect(listed.some((item) => item.id === publicationB.id)).toBe(true);
+  });
+
+  it('answers a refreshed browser by client request id and never opens a second Issue', async () => {
+    const cookie = harness.cookiesByLogin.get('Xero-Blip') ?? '';
+    const response = await harness.app.inject({
+      method: 'GET',
+      url: `/api/v1/publications?repositoryId=${harness.repositoryId}&clientRequestId=${encodeURIComponent(firstPublishedRequestId)}`,
+      headers: { cookie },
+    });
+    expect(response.statusCode).toBe(200);
+    const listed = envelope(response.json()).publications as Record<string, unknown>[];
+    expect(listed).toHaveLength(1);
+    const recovered = listed[0]!;
+    expect(recovered.state).toBe('published');
+    expect((recovered.issue as Record<string, unknown>).number).toBe(42);
+
+    const before = harness.publisher.creates;
+    const repost = await harness.app.inject({
+      method: 'POST',
+      url: `/api/v1/organizations/${harness.organizationId}/publications`,
+      headers: { cookie },
+      payload: {
+        repositoryId: harness.repositoryId,
+        clientRequestId: firstPublishedRequestId,
+        title: 'Login page loses focus after a failed sign-in',
+        body: 'After a failed sign-in the focus moves to the browser chrome instead of the name field.',
+        baseBranch: 'main',
+        model: null,
+      },
+    });
+    expect([200, 202]).toContain(repost.statusCode);
+    expect(harness.publisher.creates).toBe(before);
+  });
+
+  it('compiles every discussion round and the Superagent result into the editable draft', async () => {
+    const cookie = harness.cookiesByLogin.get('Xero-Blip') ?? '';
+    const [discussion] = await harness.database
+      .insert(conversations)
+      .values({
+        ownerId: harness.idsByLogin.get('Xero-Blip') ?? '',
+        repositoryId: harness.repositoryId,
+        mode: 'work',
+        executionMode: 'discuss',
+        source: 'web',
+        baseBranch: 'main',
+        title: '登录页问题的讨论',
+      })
+      .returning();
+    if (!discussion) throw new Error('discussion insert returned no row');
+    await harness.database.insert(taskLinks).values({
+      conversationId: discussion.id,
+      repositoryId: harness.repositoryId,
+      state: 'discussing',
+      baseBranch: 'main',
+      executionMode: 'discuss',
+    });
+    await harness.database.insert(messages).values([
+      {
+        conversationId: discussion.id,
+        direction: 'inbound',
+        kind: 'user',
+        body: '第一轮：失败登录后焦点应回到账号名输入框。',
+        source: 'web',
+      },
+      {
+        conversationId: discussion.id,
+        direction: 'outbound',
+        kind: 'result',
+        body: '## 方案\n保留焦点并显示可读错误。',
+        source: 'bridge',
+      },
+      {
+        conversationId: discussion.id,
+        direction: 'inbound',
+        kind: 'user',
+        body: '第二轮：错误文案要说明账号名大小写不敏感。',
+        source: 'web',
+      },
+      {
+        conversationId: discussion.id,
+        direction: 'inbound',
+        kind: 'user',
+        body: '按刚才的方案做。',
+        source: 'web',
+      },
+    ]);
+
+    const draftResponse = await harness.app.inject({
+      method: 'GET',
+      url: `/api/v1/conversations/${discussion.id}/publish-draft`,
+      headers: { cookie },
+    });
+    expect(draftResponse.statusCode).toBe(200);
+    const draft = envelope(draftResponse.json()).draft as {
+      title: string;
+      body: string;
+      sourceConversationId: string;
+    };
+    expect(draft.sourceConversationId).toBe(discussion.id);
+    expect(draft.title).toContain('方案');
+    expect(draft.body).toContain('第一轮：失败登录后焦点应回到账号名输入框。');
+    expect(draft.body).toContain('第二轮：错误文案要说明账号名大小写不敏感。');
+    expect(draft.body).toContain('按刚才的方案做。');
+    expect(draft.body).toContain('Superagent 讨论结论');
+    expect(draft.body).toContain('保留焦点并显示可读错误。');
+
+    // The compiled draft is only a suggestion: publishing still uses the
+    // exact snapshot the member confirmed in the preview.
+    const publish = await harness.app.inject({
+      method: 'POST',
+      url: `/api/v1/organizations/${harness.organizationId}/publications`,
+      headers: { cookie },
+      payload: {
+        repositoryId: harness.repositoryId,
+        clientRequestId: `discussion-${randomUUID()}`,
+        title: draft.title,
+        body: draft.body,
+        baseBranch: 'main',
+        model: null,
+        sourceConversationId: discussion.id,
+      },
+    });
+    expect([200, 202]).toContain(publish.statusCode);
+    const publication = envelope(publish.json()).publication as Record<string, unknown>;
+    expect(publication.sourceConversationId).toBe(discussion.id);
+    await waitForPublication(harness.app, cookie, publication.id as string);
+  });
+
+  it('fails closed when no App installation identity is configured', async () => {
+    const cookie = harness.cookiesByLogin.get('Xero-Blip') ?? '';
+    const unconfiguredApp = buildApp({
+      config: loadConfig({
+        NODE_ENV: 'test',
+        DATABASE_URL: testDatabase.url,
+        AUTH_ACCOUNTS_ENABLED: 'true',
+        AUTH_COOKIE_SECURE: 'false',
+        WEBAUTHN_ORIGIN: 'http://localhost:3100',
+        WEBAUTHN_RP_ID: 'localhost',
+        LOG_LEVEL: 'error',
+      }),
+      database: harness.database,
+      publisher: {
+        kind: 'unconfigured',
+        label: 'unconfigured',
+        async createIssue() {
+          throw new Error('must not be called');
+        },
+        async findIssueByMarker() {
+          return null;
+        },
+        async getPullRequest() {
+          throw new Error('must not be called');
+        },
+      } satisfies GitHubPublisher,
+    });
+    await unconfiguredApp.ready();
+    try {
+      const response = await unconfiguredApp.inject({
+        method: 'POST',
+        url: `/api/v1/organizations/${harness.organizationId}/publications`,
+        headers: { cookie },
+        payload: {
+          repositoryId: harness.repositoryId,
+          clientRequestId: `unconfigured-${randomUUID()}`,
+          title: '不应发布',
+          body: '缺少安装身份时不能回退到专用账号。',
+          baseBranch: 'main',
+          model: null,
+        },
+      });
+      expect(response.statusCode).toBe(409);
+      expect(response.json().error.message).toContain('机器人安装身份');
+    } finally {
+      await unconfiguredApp.close();
+    }
   });
 });

@@ -52,6 +52,12 @@ export const organizationPublications = pgTable(
     /** GitHub identity that authored the PR (the runtime's robot account). */
     prAuthorLogin: text('pr_author_login'),
     prAuthorId: bigint('pr_author_id', { mode: 'number' }),
+    /**
+     * When the API last polled GitHub for this open PR. It is independent from
+     * `updatedAt` (which orders team activity), so every open PR gets its turn
+     * even when the first ten pages of the feed do not change.
+     */
+    prPolledAt: timestamp('pr_polled_at', { withTimezone: true }),
     /** GitHub identity that created the Issue through the repository's installation. */
     botLogin: text('bot_login'),
     botId: bigint('bot_id', { mode: 'number' }),

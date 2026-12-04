@@ -72,19 +72,21 @@ Web 缓存的隔离：草稿、附件草稿、通知去重与活动已读标记�
 
 | 接口 | 请求 | 响应/约束 |
 | --- | --- | --- |
-| POST /api/v1/organizations/:id/publications | `{repositoryId,clientRequestId,title,body,baseBranch,model?,sourceConversationId?}` | 组织成员可发布自己的快照；`repositoryId` 必须是该组织已绑定的共享仓库。`clientRequestId` 是幂等键：相同 payload 返回同一行，不同 payload 409。事务先保存发起账号、仓库、标题/正文快照、请求 ID；随后用绑定仓库的机器人安装身份创建 Issue，保存远端数字 ID/编号/链接后，**在同一事务**创建私人会话、任务、首条消息和 `deliveries` 行，再沿 dispatcher → Bridge → Superagent 执行。返回 202 的 `publication` 可能仍是 `publishing`，表示远端结果未确认。 |
+| POST /api/v1/organizations/:id/publications | `{repositoryId,clientRequestId,title,body,baseBranch,model?,sourceConversationId?}` | 组织成员可发布自己的快照；`repositoryId` 必须是该组织已绑定的共享仓库。没有配置 GitHub App installation 身份时直接 409「等待管理员配置机器人安装身份」，不会回退到专用或个人账号。`clientRequestId` 是幂等键：相同 payload 返回同一行，不同 payload 409。事务先保存发起账号、仓库、标题/正文快照、请求 ID；随后用绑定仓库的机器人安装身份创建 Issue，保存远端数字 ID/编号/链接后，**在同一事务**创建私人会话、任务、首条消息和 `deliveries` 行，再沿 dispatcher → Bridge → Superagent 执行。返回 202 的 `publication` 可能仍是 `publishing`，表示远端结果未确认。 |
 | GET /api/v1/publications/:id | 无 | 仅发起账号可读；其他账号 404。`state=publishing` 表示正在核对（断线/刷新后继续核对），`failed` 才是确认失败并开放重试；返回 Issue 编号/URL/数字 ID、私人会话与任务 id。 |
-| GET /api/v1/publications?repositoryId=&limit= | 无 | 当前账号最近的发布请求，用于刷新后恢复「正在确认发布结果」横幅。 |
-| POST /api/v1/publications/:id/retry | 无 | 仅发起账号且仅 `failed` 时重置为 `publishing`；`publishing`/`published` 幂等返回原状态。重试前先按请求标记在仓库中查找已创建的 Issue，远端已成功时不会创建第二个。 |
+| GET /api/v1/publications?repositoryId=&clientRequestId=&limit= | 无 | 当前账号的发布请求。`clientRequestId` 用于浏览器刷新后按原请求 ID 核对；解析结果包含 `publicationId`（已知时）、Issue 身份与任务 id。 |
+| GET /api/v1/conversations/:id/publish-draft | 无 | 仅会话 owner。把该讨论任务的**全部**需求消息与最新 Superagent 结果编译成可编辑的标题/正文，供「发布到 GitHub 并开始」预览；不读取附件，不创建 GitHub 对象。多轮讨论中最后一轮只说「按刚才的方案做」也不会丢失前面已确认的需求。 |
+| POST /api/v1/publications/:id/retry | 无 | 仅发起账号。`failed` 或 `publishing` 都可立即重新核对；`published` 幂等返回。重试**保留已尝试次数**，因此下一次 worker 领取后先按 Issue 正文的发布标记查重，确认失败/无标记后才允许创建。标记查询失败（权限/网络）时保持 `publishing`，不会盲建第二条 Issue。 |
 | GET /api/v1/organizations/:id/activity | 同阶段 2 | 只读已发布投影；新增 `issue.id`、`pullRequest.id` 与 `status='published'`（Issue 已发布、PR 尚未上报）。不 join 私人会话、任务、消息或附件。 |
 
 发布语义：
 
 - 两个入口（「提 Issue 并开始」「先讨论」）共用当前账号在同一仓库的私人任务草稿（浏览器按 owner+repository 分区）；只有点击「发布到 GitHub 并开始」才把编辑后的标题/正文作为确认快照提交。讨论期间不创建任何 GitHub 对象，私人消息和附件留在原讨论任务。
-- 机器人身份：设置 `GITHUB_APP_ID` + `GITHUB_APP_PRIVATE_KEY_PATH`（可选 `GITHUB_APP_SLUG`）时通过 App installation token 创建 Issue 并记录 App 身份；未配置时使用部署的专用 `gh` 账号作为显式回退，实际作者随 Issue 响应保存，不冒充 App 安装身份。
+- 机器人身份：必须设置 `GITHUB_APP_ID` + `GITHUB_APP_PRIVATE_KEY_PATH`（可选 `GITHUB_APP_SLUG`），通过目标仓库的 App installation token 创建 Issue 并记录 App 身份。未配置时组织投影 `repository.publisher.configured=false`，Workbench 与预览显示待配置，发布接口 409；不存在专用或个人账号回退。Runtime 推分支/开 PR 也必须使用同一个机器人安装身份（部署侧配置，平台不代为推送）。
 - PR 由执行 runtime 的单一入口创建；平台在 `artifact.created` 到达时写入 PR 映射并把编号/链接投影到团队动态，随后用 GitHub API 回填 PR 数字 ID、完整 head SHA 和作者。平台自己不推任务分支、不重复开 PR。
 - 共享仓库的 `ticket.imported` 先按 `(repository, kind, remote number)` 查 `published_task_links`；命中已知发布对象时只关联到该任务，不按仓库 owner 或 PR 正文署名新建第二个人任务。未命中的共享导入继续保持阶段 2 的跳过策略；个人仓库保留原单 owner 导入语义。
-- 远端创建成功但本地写回中断：Issue 正文末尾有不可见的 `moyu-publish:<operationId>` 标记；下一次核对先按该标记查找已有 Issue，再补齐本地任务/投递，不会重复创建。网络超时/5xx 保持 `publishing`，只有明确的 4xx 才进入 `failed`。
+- 远端创建成功但本地写回中断：Issue 正文末尾有不可见的 `moyu-publish:<operationId>` 标记；下一次核对先按该标记查找已有 Issue，再补齐本地任务/投递，不会重复创建。App 模式会持续分页直到覆盖请求创建时间；分页无法证明覆盖或标记查询失败时保持 `publishing`，不创建新 Issue。浏览器在首次发送前把请求 ID 与确认快照保存到 owner+仓库+讨论分区；刷新后按同一 ID 查询服务端结果，找不到才允许用同一快照重新提交。网络超时/5xx 保持 `publishing`，只有明确的 4xx 才进入 `failed`。
+- PR 轮询使用独立的 `pr_polled_at` 游标（`0030_far_edwin_jarvis`），不复用团队动态的 `updated_at`；每轮轮询会推进游标，因此第 11 条开放 PR 不会被前十条饿死，同时活动排序仍只在真实状态/head/作者变化时更新。
 - 凭据留在受控服务：App 私钥路径与 installation token 只在 API 进程内使用，浏览器只提交标题/正文等快照字段。
 
 ## 仓库、任务与消息

@@ -81,7 +81,11 @@ export function WorkbenchHome({
   repositoryActionError,
 }: {
   repository: RepositorySummary;
-  organization: { id: string; displayName: string } | null;
+  organization: {
+    id: string;
+    displayName: string;
+    publisher: { configured: boolean; login: string | null };
+  } | null;
   publications: PublicationSummary[];
   conversations: ConversationSummary[];
   conversationsLoading: boolean;
@@ -131,6 +135,12 @@ export function WorkbenchHome({
                   className={styles.primaryButton}
                   onClick={() => onNewTask('publish')}
                   data-testid="new-published-task"
+                  disabled={!organization.publisher.configured}
+                  title={
+                    organization.publisher.configured
+                      ? undefined
+                      : '等待管理员配置机器人安装身份后才能发布'
+                  }
                 >
                   <Icon name="work" />提 Issue 并开始
                 </button>
@@ -206,6 +216,18 @@ export function WorkbenchHome({
               {activation?.detail ?? failedPreparation?.detail}
             </p>
           ) : null}
+        </div>
+      ) : null}
+
+      {organization && !organization.publisher.configured ? (
+        <div className={styles.publicationBanner} data-state="failed" role="status">
+          <div>
+            <strong>发布身份待配置</strong>
+            <p>
+              管理员尚未为 {repository.fullName} 配置机器人安装身份；当前不会改用个人账号创建
+              Issue。
+            </p>
+          </div>
         </div>
       ) : null}
 
