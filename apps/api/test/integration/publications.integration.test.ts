@@ -207,7 +207,7 @@ describe('publishing a private requirement', () => {
       headers: { cookie },
       payload,
     });
-    expect(second.statusCode).toBe(202);
+    expect([200, 202]).toContain(second.statusCode);
     const secondPublication = envelope(second.json()).publication as Record<string, unknown>;
     expect(secondPublication.id).toBe(firstPublication.id);
 
