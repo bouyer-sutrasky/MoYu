@@ -241,7 +241,9 @@ export function ConversationPane({
         initialEntry={newTaskEntry}
         pendingPublication={
           publications.find(
-            (publication) => publication.state === 'publishing' || publication.state === 'failed',
+            (publication) =>
+              publication.sourceConversationId === null &&
+              (publication.state === 'publishing' || publication.state === 'failed'),
           ) ?? null
         }
         onCancel={onCancelNewTask}
