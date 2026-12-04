@@ -103,3 +103,16 @@ deliveries: 1 行（任务首条消息已排队）
 追加/撤销 Passkey、最后一个凭据保护、SSE 撤销关闭、附件撤销前后、换号回登录、登出与恢复码。
 截图与结果在 `e2e/`（`e2e-result.json` 与四张桌面/手机浅色/深色图）。虚拟认证器只作自动化证据，
 不代表真实硬件 Passkey。
+
+## 第二轮返修浏览器回归（2026-12-05）
+
+`scripts/stage3/verify-review2.mjs` 在隔离数据库 + 本地假 GitHub App API 上执行：
+
+- 同一账号连续发布两条不同需求：假 App 远端恰好新增 2 个 Issue，标题分别为
+  `返修二-A 丢回包需求`、`返修二-B 第二条需求`。
+- 第一次发布由浏览器路由丢弃回包；刷新并按同一请求 ID 重开预览后显示原 Issue，远端只增加 1 个。
+- 多轮讨论首次预览正文包含「第二轮补充」与「Superagent 讨论结论」；手工改标题后返回重开仍保留。
+- 截图：`review2/review2-lost-response-recovered-light.png`、
+  `review2/review2-second-publish-light.png`、
+  `review2/review2-discussion-first-preview-light.png`、
+  `review2/review2-discussion-manual-reopen-light.png`（桌面 1440×900，浅色）。

@@ -5,11 +5,15 @@ import type { ModelSelection, PublicationSummary, RepositorySummary } from '@moy
 import { api, ApiClientError } from '../lib/api';
 import { describeApiError } from '../lib/errors';
 import {
+  clearManualPublicationDraft,
+  loadManualPublicationDraft,
   loadPublicationRequest,
+  removePublicationRequest,
+  saveManualPublicationDraft,
   savePublicationRequest,
   type PersistedPublicationRequest,
 } from '../lib/publicationRequests';
-import { loadTaskDraft, saveTaskDraft } from '../lib/taskDrafts';
+import { loadTaskDraft, removeTaskDraft, saveTaskDraft } from '../lib/taskDrafts';
 import styles from './WorkspaceShell.module.css';
 
 interface PublicationDialogProps {
@@ -66,11 +70,25 @@ export function PublicationDialog({
   const sourceId = sourceConversationId ?? null;
   const persisted = loadPublicationRequest(ownerId, repository.id, sourceId);
   const taskDraft = loadTaskDraft(ownerId, repository.id);
+  const manualDraft = sourceId
+    ? loadManualPublicationDraft(ownerId, repository.id, sourceId)
+    : null;
+  const explicitPublished = existing?.state === 'published';
+  // A completed request must not hijack the next requirement's preview. Only an
+  // explicit success page (parent passed the published row) or an unresolved
+  // request keeps the old id; a fresh direct preview starts a new one.
+  const usablePersisted =
+    persisted && (persisted.state !== 'published' || explicitPublished) ? persisted : null;
+  const useTaskDraft = sourceId === null && !usablePersisted;
   const [title, setTitle] = useState(
-    persisted?.title ?? (taskDraft?.title?.trim() ? taskDraft.title : initialTitle),
+    usablePersisted?.title ??
+      manualDraft?.title ??
+      (useTaskDraft && taskDraft?.title?.trim() ? taskDraft.title : initialTitle),
   );
   const [body, setBody] = useState(
-    persisted?.body ?? (taskDraft?.body?.trim() ? taskDraft.body : initialBody),
+    usablePersisted?.body ??
+      manualDraft?.body ??
+      (useTaskDraft && taskDraft?.body?.trim() ? taskDraft.body : initialBody),
   );
   const [publication, setPublication] = useState<PublicationSummary | null>(existing ?? null);
   const [phase, setPhase] = useState<Phase>(
@@ -80,12 +98,12 @@ export function PublicationDialog({
   const [error, setError] = useState<string | null>(null);
   const [unconfirmed, setUnconfirmed] = useState(false);
   const [loadingDraft, setLoadingDraft] = useState(
-    Boolean(sourceConversationId) && !persisted && !taskDraft?.body?.trim(),
+    Boolean(sourceConversationId) && !usablePersisted && !manualDraft && !explicitPublished,
   );
   const announcedRef = useRef(false);
   const submittedRef = useRef(false);
-  const createdAtRef = useRef(persisted?.createdAt ?? new Date().toISOString());
-  const clientRequestId = useRef(persisted?.clientRequestId ?? newRequestId());
+  const createdAtRef = useRef(usablePersisted?.createdAt ?? new Date().toISOString());
+  const clientRequestId = useRef(usablePersisted?.clientRequestId ?? newRequestId());
 
   const reportStatus = (next: PublicationSummary) => {
     setPublication(next);
@@ -108,13 +126,19 @@ export function PublicationDialog({
       updatedAt: new Date().toISOString(),
     };
     savePublicationRequest(ownerId, repository.id, record);
+    if (next.state === 'published' && sourceId === null) {
+      // A direct snapshot is finished; the next requirement must get its own
+      // request id and an empty draft instead of reopening the old success.
+      removePublicationRequest(ownerId, repository.id, null);
+      removeTaskDraft(ownerId, repository.id);
+    }
   };
 
   // The private discussion may contain several confirmed rounds. The server
   // compiles all of them plus the Superagent conclusion; manual edits already in
   // the task draft always win.
   useEffect(() => {
-    if (!sourceConversationId || persisted || taskDraft?.body?.trim()) return;
+    if (!sourceConversationId || usablePersisted || manualDraft || explicitPublished) return;
     let cancelled = false;
     api
       .publicationDraft(sourceConversationId)
@@ -146,19 +170,27 @@ export function PublicationDialog({
     return () => {
       cancelled = true;
     };
-  }, [sourceConversationId, persisted, taskDraft, ownerId, repository.id, onSessionLost]);
+  }, [
+    sourceConversationId,
+    usablePersisted,
+    manualDraft,
+    explicitPublished,
+    ownerId,
+    repository.id,
+    onSessionLost,
+  ]);
 
   // A refresh or a lost response: look for the exact request id before letting
   // the member submit anything. Not finding the row means the server never
   // accepted it, so the same id and snapshot may be sent safely.
   useEffect(() => {
-    if (!persisted) return;
+    if (!usablePersisted) return;
     let cancelled = false;
     void (async () => {
       try {
         const result = await api.publications({
           repositoryId: repository.id,
-          clientRequestId: persisted.clientRequestId,
+          clientRequestId: usablePersisted.clientRequestId,
         });
         if (cancelled) return;
         const found = result.publications[0] ?? null;
@@ -177,7 +209,21 @@ export function PublicationDialog({
     return () => {
       cancelled = true;
     };
-  }, [persisted, repository.id, onStatus, onSessionLost]);
+  }, [usablePersisted, repository.id, onStatus, onSessionLost]);
+
+  const updateTitle = (value: string) => {
+    setTitle(value);
+    if (sourceId) {
+      saveManualPublicationDraft(ownerId, repository.id, sourceId, { title: value, body });
+    }
+  };
+
+  const updateBody = (value: string) => {
+    setBody(value);
+    if (sourceId) {
+      saveManualPublicationDraft(ownerId, repository.id, sourceId, { title, body: value });
+    }
+  };
 
   useEffect(() => {
     saveTaskDraft(ownerId, repository.id, {
@@ -186,6 +232,23 @@ export function PublicationDialog({
       entry: sourceConversationId ? 'discuss' : 'publish',
     });
   }, [ownerId, repository.id, title, body, sourceConversationId]);
+
+  /** Finishes with this snapshot and lets the next direct request start fresh. */
+  const startAnother = () => {
+    removePublicationRequest(ownerId, repository.id, sourceId);
+    if (sourceId) clearManualPublicationDraft(ownerId, repository.id, sourceId);
+    removeTaskDraft(ownerId, repository.id);
+    clientRequestId.current = newRequestId();
+    createdAtRef.current = new Date().toISOString();
+    announcedRef.current = false;
+    submittedRef.current = false;
+    setPublication(null);
+    setTitle('');
+    setBody('');
+    setError(null);
+    setUnconfirmed(false);
+    setPhase('editing');
+  };
 
   useEffect(() => {
     if (publication?.state !== 'publishing') return;
@@ -389,6 +452,9 @@ export function PublicationDialog({
               私人讨论与附件仍留在原任务；GitHub 上只有本次确认的标题和正文。
             </p>
             <div className={styles.dialogActions}>
+              <button type="button" className={styles.secondaryButton} onClick={startAnother}>
+                发布另一条需求
+              </button>
               <button type="button" className={styles.secondaryButton} onClick={onClose}>
                 关闭
               </button>
@@ -457,7 +523,7 @@ export function PublicationDialog({
               <input
                 className={styles.textInput}
                 value={title}
-                onChange={(event) => setTitle(event.target.value)}
+                onChange={(event) => updateTitle(event.target.value)}
                 maxLength={256}
                 placeholder="Issue 标题"
                 disabled={busy}
@@ -469,7 +535,7 @@ export function PublicationDialog({
               <textarea
                 className={styles.publicationBodyInput}
                 value={body}
-                onChange={(event) => setBody(event.target.value)}
+                onChange={(event) => updateBody(event.target.value)}
                 rows={12}
                 placeholder="确认后将作为 Issue 正文发布"
                 disabled={busy}

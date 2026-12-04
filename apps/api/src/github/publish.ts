@@ -266,7 +266,14 @@ class AppGitHubPublisher implements GitHubPublisher {
         const createdAt = typeof row.created_at === 'string' ? Date.parse(row.created_at) : NaN;
         return Number.isNaN(createdAt) ? value : Math.min(value, createdAt);
       }, Number.POSITIVE_INFINITY);
-      const covered = Number.isFinite(notBefore) && oldest < notBefore;
+      // GitHub timestamps have second precision while the request time has
+      // milliseconds. Only stop when the whole page is older than the request
+      // *second* (plus a small clock-skew margin); a page ending in the same
+      // second may still be followed by the marker.
+      const cutoff = Number.isFinite(notBefore)
+        ? Math.floor(notBefore / 1000) * 1000 - 5_000
+        : Number.NEGATIVE_INFINITY;
+      const covered = Number.isFinite(notBefore) && oldest < cutoff;
       const link = result.headers.get('link') ?? '';
       const next = /<([^>]+)>;\s*rel="next"/.exec(link);
       if (covered || !next?.[1]) {

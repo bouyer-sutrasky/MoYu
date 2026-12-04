@@ -1,6 +1,6 @@
 {
-  "ranAt": "2026-12-04T15:07:27.715Z",
-  "baseUrl": "http://localhost:4331",
+  "ranAt": "2026-12-04T17:40:06.149Z",
+  "baseUrl": "http://localhost:4332",
   "rpId": "localhost",
   "browser": "Chromium (Playwright) + CDP virtual authenticator",
   "virtualAuthenticatorOnly": true,

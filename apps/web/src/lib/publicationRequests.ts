@@ -10,6 +10,7 @@
 import type { ModelSelection } from '@moyu/contracts';
 
 const PREFIX = 'moyu:publication-request:v1';
+const MANUAL_PREFIX = 'moyu:publication-manual:v1';
 
 export type PersistedPublicationState = 'submitting' | 'publishing' | 'published' | 'failed';
 
@@ -24,6 +25,12 @@ export interface PersistedPublicationRequest {
   publicationId: string | null;
   state: PersistedPublicationState;
   createdAt: string;
+  updatedAt: string;
+}
+
+export interface ManualPublicationDraft {
+  title: string;
+  body: string;
   updatedAt: string;
 }
 
@@ -148,14 +155,75 @@ export function removePublicationRequest(
   }
 }
 
+function manualKeyFor(ownerId: string, repositoryId: string, sourceConversationId: string): string {
+  return `${MANUAL_PREFIX}:${ownerId}:${repositoryId}:${sourceConversationId}`;
+}
+
+/** Manual edits made in a discussion's publish preview; they outrank the compiled draft. */
+export function loadManualPublicationDraft(
+  ownerId: string,
+  repositoryId: string,
+  sourceConversationId: string,
+  override?: StorageLike | null,
+): ManualPublicationDraft | null {
+  const local = override ?? storage();
+  if (!local) return null;
+  try {
+    const raw = local.getItem(manualKeyFor(ownerId, repositoryId, sourceConversationId));
+    if (!raw) return null;
+    const value = JSON.parse(raw) as Partial<ManualPublicationDraft> | null;
+    if (!value || typeof value.title !== 'string' || typeof value.body !== 'string') return null;
+    return {
+      title: value.title,
+      body: value.body,
+      updatedAt: typeof value.updatedAt === 'string' ? value.updatedAt : new Date().toISOString(),
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function saveManualPublicationDraft(
+  ownerId: string,
+  repositoryId: string,
+  sourceConversationId: string,
+  draft: { title: string; body: string },
+  override?: StorageLike | null,
+): void {
+  const local = override ?? storage();
+  if (!local) return;
+  try {
+    local.setItem(
+      manualKeyFor(ownerId, repositoryId, sourceConversationId),
+      JSON.stringify({ ...draft, updatedAt: new Date().toISOString() }),
+    );
+  } catch {
+    // Without storage the current dialog still keeps the edit.
+  }
+}
+
+export function clearManualPublicationDraft(
+  ownerId: string,
+  repositoryId: string,
+  sourceConversationId: string,
+): void {
+  const local = storage();
+  if (!local) return;
+  try {
+    local.removeItem(manualKeyFor(ownerId, repositoryId, sourceConversationId));
+  } catch {
+    // Nothing to clear.
+  }
+}
+
 /** Sign-out clears only the leaving account's publish snapshots. */
 export function clearOwnerPublicationRequests(
   ownerId: string,
   override?: StorageLike | null,
 ): void {
-  const prefix = `${PREFIX}:${ownerId}:`;
+  const prefixes = [`${PREFIX}:${ownerId}:`, `${MANUAL_PREFIX}:${ownerId}:`];
   for (const key of [...memory.keys()]) {
-    if (key.startsWith(prefix)) memory.delete(key);
+    if (prefixes.some((prefix) => key.startsWith(prefix))) memory.delete(key);
   }
   const local = override ?? storage();
   if (!local) return;
@@ -163,7 +231,7 @@ export function clearOwnerPublicationRequests(
     const keys: string[] = [];
     for (let index = 0; index < local.length; index += 1) {
       const key = local.key(index);
-      if (key?.startsWith(prefix)) keys.push(key);
+      if (key && prefixes.some((prefix) => key.startsWith(prefix))) keys.push(key);
     }
     for (const key of keys) local.removeItem(key);
   } catch {

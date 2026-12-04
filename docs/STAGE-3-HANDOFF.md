@@ -96,8 +96,16 @@ psql "$DATABASE_URL" -v ON_ERROR_STOP=1 \
 - API：配置 `GITHUB_APP_ID`、`GITHUB_APP_PRIVATE_KEY_PATH`（可选 `GITHUB_APP_SLUG`）；配置后
   组织投影 `repository.publisher.configured=true`。未配置时发布入口显示待配置并 409，无专用
   或个人账号回退。
-- Runtime：Superagent 实例的 GitHub 推送/PR 凭据必须使用同一个机器人安装身份（或该安装身份
-  的等价受控凭据），不能再用个人账号；否则 Issue 作者与 PR 作者不一致，阶段 3 验收不成立。
+- Runtime：Superagent 实例的 GitHub 推送/PR 凭据必须使用同一个机器人安装身份。仓库提供
+  `scripts/stage3/github-app-credential.mjs`：把同一文件链接为 `gh` 与
+  `git-credential-moyu-app`，放在实例 `PATH` 最前；实例 `.env` 配置
+  `MOYU_GITHUB_APP_ID`、`MOYU_GITHUB_APP_PRIVATE_KEY_PATH`、`MOYU_GITHUB_REPOSITORY`，
+  以及 `GIT_CONFIG_COUNT=1` / `GIT_CONFIG_KEY_0=credential.https://github.com.helper` /
+  `GIT_CONFIG_VALUE_0=<helper>`；`gh` wrapper 用 installation token 调用真实 `gh`，
+  git credential helper 为 `git push` 提供同一 token。私钥只读挂载给实例 uid，不进入仓库。
+  这样 Issue、分支与 PR 都由同一个 `<app>[bot]` 创建。仍需停用该实例沿用个人
+  `gh-agent` 配置的路径（或把 wrapper 放在 PATH 最前并确认实际作者），这部分属于部署切换，
+  本机无 App 安装/在线测试实例，未做真实两成员闭环。
 - 验证：同一测试仓库由两名成员分别发布，核对两个 Issue、两个独立任务/分支、两个 PR 的作者
   均为 `<app>[bot]`，PR 正文含各自「发起人」，团队动态两行独立。
 
@@ -129,6 +137,19 @@ psql "$DATABASE_URL" -v ON_ERROR_STOP=1 \
    团队动态排序仍用 `updated_at`。
 6. 新增 `GET /api/v1/conversations/:id/publish-draft`，从全部讨论轮次与 Superagent 结果生成
    可编辑标题/正文；集成测试覆盖三轮讨论与「按刚才的方案做」不丢需求。
+
+## 第二轮复审批次（2026-12-05）
+
+1. 直接发布完成后不再恢复旧请求：`published` 的直接记录在成功时清除，下一次预览生成新请求 ID；
+   未确认/失败仍沿用原 ID。浏览器回归连续发布两条不同需求得到恰好两个 Issue，丢回包刷新后
+   仍只一条（`scripts/stage3/verify-review2.mjs`，证据在 `docs/evidence/org-collab/stage-3/review2/`）。
+2. App 查重分页按请求**整秒**截止并留 5 秒时钟偏差余量；新增「第一页与请求同秒、标记在下一页」
+   单测，确认继续分页并复用原 Issue。
+3. Runtime 身份接入路径：`scripts/stage3/github-app-credential.mjs` 提供 `gh` wrapper 与
+   git credential helper，共享目标仓库 installation token；配置方式见「启用前置条件」。本机无
+   App 安装/在线测试实例，真实两成员 Issue/分支/PR 作者仍未验证。
+4. 讨论预览只在当前讨论已有手改稿时使用手改稿；首次预览始终使用服务端汇总全部轮次与
+   Superagent 结果的草稿。浏览器回归覆盖第二轮补充和「按刚才的方案做」，返回重开保留手改。
 
 ## 验证记录
 

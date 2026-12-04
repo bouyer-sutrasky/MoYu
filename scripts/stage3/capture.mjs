@@ -77,8 +77,11 @@ await mpage.click('button[type="submit"]');
 await mpage.waitForSelector('#main-content', { timeout: 15000 });
 const mobileMenu = mpage.getByRole('button', { name: '打开导航' });
 if (await mobileMenu.count()) await mobileMenu.click();
-await mpage.locator('button[role=tab]', { hasText: 'Work' }).first().click({ timeout: 15000 });
-await mpage.waitForTimeout(1500);
+for (let attempt = 0; attempt < 5; attempt += 1) {
+  await mpage.locator('button[role=tab]', { hasText: 'Work' }).first().click({ timeout: 15000 });
+  await mpage.waitForTimeout(900);
+  if (await mpage.locator('[data-testid=new-published-task]').isVisible()) break;
+}
 await mpage.screenshot({
   path: path.join(outDir, `${variant}-workbench-mobile-light.png`),
 });
@@ -102,8 +105,12 @@ await dpage.goto(base, { waitUntil: 'domcontentloaded' });
 await dpage.fill('#login-name', 'Rikkanary');
 await dpage.click('button[type="submit"]');
 await dpage.waitForSelector('#main-content', { timeout: 15000 });
-await dpage.getByRole('tab', { name: 'Work' }).click({ timeout: 15000 });
-await dpage.waitForTimeout(1500);
+await dpage.waitForTimeout(800);
+for (let attempt = 0; attempt < 5; attempt += 1) {
+  await dpage.locator('button[role=tab]', { hasText: 'Work' }).first().click({ timeout: 15000 });
+  await dpage.waitForTimeout(900);
+  if (await dpage.locator('[data-testid=new-published-task]').isVisible()) break;
+}
 await dpage.screenshot({
   path: path.join(outDir, `${variant}-workbench-dark.png`),
 });

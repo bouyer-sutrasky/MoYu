@@ -122,6 +122,35 @@ describe('App installation Issue recovery', () => {
     expect(issue?.number).toBe(1505);
   });
 
+  it('does not stop when the first page ends in the same second as the request', async () => {
+    const requestSecond = '2026-12-04T12:00:00.500Z';
+    pageCount = 2;
+    pages = [
+      Array.from({ length: 100 }, (_, index) =>
+        issueRow({
+          id: 3000 + index,
+          number: 3000 + index,
+          body: 'same-second page one',
+          // GitHub reports whole seconds: the page's oldest row shares the
+          // request second but the marker is on the next page.
+          createdAt: '2026-12-04T12:00:00Z',
+        }),
+      ),
+      [
+        issueRow({
+          id: 9999,
+          number: 9999,
+          body: '<!-- moyu-publish:same-second-marker -->',
+          createdAt: '2026-12-04T12:00:00Z',
+        }),
+      ],
+    ];
+    const issue = await publisherFor().findIssueByMarker('acme/widgets', 'same-second-marker', {
+      notBefore: requestSecond,
+    });
+    expect(issue?.number).toBe(9999);
+  });
+
   it('returns null only after paging past the request time without a marker', async () => {
     const now = Date.now();
     pageCount = 6;
