@@ -1,6 +1,6 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import { createServer, type Server } from 'node:http';
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -15,6 +15,8 @@ let root: string;
 let socketPath: string;
 let broker: Server;
 const validTokens = new Set(['client-token']);
+const taskUid = process.getuid?.() === 0 ? 65_533 : (process.getuid?.() ?? 0);
+const taskGid = process.getuid?.() === 0 ? 65_533 : (process.getgid?.() ?? 0);
 
 beforeAll(async () => {
   root = mkdtempSync(join(tmpdir(), 'moyu-status-'));
@@ -30,6 +32,8 @@ beforeAll(async () => {
     response.end(JSON.stringify({ error: 'invalid token' }));
   });
   await new Promise<void>((resolve) => broker.listen(socketPath, resolve));
+  chmodSync(root, process.getuid?.() === 0 ? 0o755 : 0o700);
+  chmodSync(socketPath, process.getuid?.() === 0 ? 0o666 : 0o600);
 });
 
 afterAll(() => {
@@ -39,6 +43,7 @@ afterAll(() => {
 
 function runtimeProcess(token: string): ChildProcess {
   return spawn('sleep', ['30'], {
+    ...(process.getuid?.() === 0 ? { uid: taskUid, gid: taskGid } : {}),
     env: {
       PATH: process.env.PATH,
       MOYU_GITHUB_BROKER_SOCKET: socketPath,
@@ -95,7 +100,19 @@ describe('github credential generation status', () => {
     const config = {
       dshHome,
       instanceEnvDir,
-      pinned: new Map(),
+      pinned: new Map([
+        [
+          'acme/widgets',
+          {
+            profile: 'profile',
+            dshPort: 1,
+            bridgePort: 2,
+            runtimeUid: taskUid,
+            runtimeGid: taskGid,
+          },
+        ],
+      ]),
+      reviewCheckSetpriv: '/usr/bin/setpriv',
     } as unknown as SupervisorConfig;
     const manager = new InstanceManager(
       config,

@@ -269,6 +269,18 @@ describe('runtime home provisioning', () => {
   it('wires shared repositories to the broker and never copies personal gh config', async () => {
     const sharedConfig = {
       ...config,
+      pinned: new Map([
+        [
+          'bouyer-sutrasky/shared-one',
+          {
+            profile: 'shared',
+            dshPort: 39_010,
+            bridgePort: 39_011,
+            runtimeUid: process.getuid?.() ?? 0,
+            runtimeGid: process.getgid?.() ?? 0,
+          },
+        ],
+      ]),
       githubAppBrokerSocket: configBroker.socket,
       githubAppBrokerTokensFile: configBroker.tokens,
       githubAppRuntimeHelper: configBroker.helper,
@@ -314,6 +326,18 @@ describe('runtime home provisioning', () => {
     writeFileSync(notSocket, '');
     const broken = {
       ...config,
+      pinned: new Map([
+        [
+          'bouyer-sutrasky/shared-one',
+          {
+            profile: 'shared',
+            dshPort: 39_010,
+            bridgePort: 39_011,
+            runtimeUid: process.getuid?.() ?? 0,
+            runtimeGid: process.getgid?.() ?? 0,
+          },
+        ],
+      ]),
       githubAppBrokerSocket: notSocket,
       githubAppBrokerTokensFile: configBroker.tokens,
       githubAppRuntimeHelper: configBroker.helper,
@@ -323,9 +347,33 @@ describe('runtime home provisioning', () => {
     );
   });
 
+  it('refuses a shared repository without a pinned runtime identity', async () => {
+    const unprepared = {
+      ...config,
+      githubAppBrokerSocket: configBroker.socket,
+      githubAppBrokerTokensFile: configBroker.tokens,
+      githubAppRuntimeHelper: configBroker.helper,
+    } as SupervisorConfig;
+    await expect(prepareInstance(unprepared, store as never, sharedRepositoryId)).rejects.toThrow(
+      /pinned low-privilege/,
+    );
+  });
+
   it('blocks a shared repository when the broker socket is unavailable', async () => {
     const broken = {
       ...config,
+      pinned: new Map([
+        [
+          'bouyer-sutrasky/shared-one',
+          {
+            profile: 'shared',
+            dshPort: 39_010,
+            bridgePort: 39_011,
+            runtimeUid: process.getuid?.() ?? 0,
+            runtimeGid: process.getgid?.() ?? 0,
+          },
+        ],
+      ]),
       githubAppBrokerSocket: join(root, 'missing-broker.sock'),
       githubAppBrokerTokensFile: configBroker.tokens,
       githubAppRuntimeHelper: configBroker.helper,

@@ -522,6 +522,11 @@ export async function prepareInstance(
   const { profileDir, created: profileCreated } = installProfile(config, profile, dshPort);
   const pinned = config.pinned?.get(repository.fullName);
   const shared = repository.organizationId !== null;
+  if (shared && (pinned?.runtimeUid === undefined || pinned?.runtimeGid === undefined)) {
+    throw new Error(
+      'Shared repositories require a pinned low-privilege runtimeUid/runtimeGid; refusing to start a shared runtime as the supervisor identity.',
+    );
+  }
   const identity = prepareRuntimeIdentity(config, profile, profileDir, pinned, shared);
   const sharedGithub = shared
     ? await prepareSharedGithubAccess(

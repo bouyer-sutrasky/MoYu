@@ -4,7 +4,6 @@ import {
   closeSync,
   mkdirSync,
   openSync,
-  readFileSync,
   rmSync,
   writeFileSync,
 } from 'node:fs';
@@ -61,7 +60,7 @@ import {
   selfCgroupPath,
   type AdmissionDecision,
 } from './resources';
-import type { InstanceRow, SupervisorStore } from './store';
+import type { InstanceRow, RepositoryRow, SupervisorStore } from './store';
 
 /**
  * The exact prepare command the supervisor writes into a new instance. It is
@@ -790,6 +789,82 @@ export class InstanceManager {
     });
   }
 
+  /**
+   * Runs a probe as the Runtime uid. Same-uid processes may read
+   * /proc/<pid>/environ without CAP_SYS_PTRACE; the supervisor only needs its
+   * existing CAP_SETUID/CAP_SETGID, so independent-uid runtimes stay supported.
+   */
+  private async runtimeCredentialProbe(
+    instance: InstanceRow,
+    repository: RepositoryRow,
+  ): Promise<{ current: boolean; error?: string }> {
+    if (instance.state !== 'online' || !instance.pid) return { current: false };
+    const pinned = this.config.pinned.get(repository.fullName);
+    if (pinned?.runtimeUid === undefined || pinned.runtimeGid === undefined) {
+      return { current: false, error: 'shared runtime has no pinned low-privilege identity' };
+    }
+    const handle = this.handles.get(repository.id);
+    if (handle?.pid !== instance.pid) {
+      return { current: false, error: 'current pid has no launch handle' };
+    }
+    const script = `
+const fs = require('fs');
+const http = require('http');
+const pid = process.argv[1];
+const repository = process.env.PROBE_REPOSITORY;
+let entries;
+try { entries = fs.readFileSync('/proc/' + pid + '/environ', 'utf8').split('\\0'); }
+catch (error) { console.error(String(error)); process.exit(2); }
+const values = new Map();
+for (const entry of entries) {
+  if (!entry) continue;
+  const index = entry.indexOf('=');
+  values.set(entry.slice(0, index), entry.slice(index + 1));
+}
+const socket = values.get('MOYU_GITHUB_BROKER_SOCKET');
+const token = values.get('MOYU_GITHUB_BROKER_TOKEN');
+const bound = values.get('MOYU_GITHUB_REPOSITORY');
+if (!socket || !token || bound !== repository) { console.error('missing broker env'); process.exit(3); }
+const body = JSON.stringify({ repository });
+const req = http.request({ socketPath: socket, path: '/token', method: 'POST', headers: {
+  authorization: 'Bearer ' + token, 'content-type': 'application/json',
+  'content-length': Buffer.byteLength(body) },
+  timeout: 5000 }, (res) => {
+  let data = ''; res.on('data', (chunk) => (data += chunk));
+  res.on('end', () => {
+    if (res.statusCode === 200 && data.includes('token')) process.exit(0);
+    console.error('broker status ' + res.statusCode);
+    process.exit(4);
+  });
+});
+req.on('timeout', () => { req.destroy(); process.exit(5); });
+req.on('error', (error) => { console.error(String(error)); process.exit(6); });
+req.end(body);
+`;
+    const child = spawn(
+      this.config.reviewCheckSetpriv,
+      [
+        `--reuid=${pinned.runtimeUid}`,
+        `--regid=${pinned.runtimeGid}`,
+        '--clear-groups',
+        process.execPath,
+        '-e',
+        script,
+        String(instance.pid),
+      ],
+      {
+        env: { PATH: process.env.PATH, PROBE_REPOSITORY: repository.fullName },
+        stdio: ['ignore', 'ignore', 'pipe'],
+      },
+    );
+    let stderr = '';
+    child.stderr.on('data', (chunk) => (stderr += chunk));
+    const code = await new Promise<number | null>((resolve) => child.on('exit', resolve));
+    return code === 0
+      ? { current: true }
+      : { current: false, error: stderr.trim().slice(0, 300) || `probe exited ${code}` };
+  }
+
   /** Reads the instance env and performs a real broker handshake. */
   async githubCredentialStatus(repositoryId: string): Promise<GithubCredentialStatus> {
     const repository = await this.store.getRepository(repositoryId);
@@ -821,7 +896,6 @@ export class InstanceManager {
     if (!socket || !token) {
       return { mode: 'personal', prepared: false, current: false, brokerReady: false, online };
     }
-    const handle = this.handles.get(repositoryId);
     let prepared = false;
     try {
       await requestBrokerToken(socket, token, repository.fullName);
@@ -831,29 +905,10 @@ export class InstanceManager {
     }
     let current = false;
     let runtimeError: string | undefined;
-    if (prepared && instance?.state === 'online' && handle?.pid === instance.pid) {
-      try {
-        const runtimeEnv = readFileSync(`/proc/${instance.pid}/environ`)
-          .toString('utf8')
-          .split('\0');
-        const values = new Map(
-          runtimeEnv.filter(Boolean).map((entry) => {
-            const index = entry.indexOf('=');
-            return [entry.slice(0, index), entry.slice(index + 1)] as const;
-          }),
-        );
-        const runtimeToken = values.get('MOYU_GITHUB_BROKER_TOKEN');
-        const runtimeSocket = values.get('MOYU_GITHUB_BROKER_SOCKET');
-        const runtimeRepository = values.get('MOYU_GITHUB_REPOSITORY');
-        if (runtimeToken && runtimeSocket && runtimeRepository === repository.fullName) {
-          await requestBrokerToken(runtimeSocket, runtimeToken, runtimeRepository);
-          current = true;
-        } else {
-          runtimeError = 'running process does not carry broker credentials';
-        }
-      } catch (error) {
-        runtimeError = error instanceof Error ? error.message.slice(0, 300) : String(error);
-      }
+    if (prepared && instance) {
+      const probe = await this.runtimeCredentialProbe(instance, repository);
+      current = probe.current;
+      runtimeError = probe.error;
     }
     return {
       mode: 'broker',
