@@ -2003,7 +2003,7 @@ export class InstanceManager {
         repository: prepared.repository.fullName,
         ownerId,
         githubAllowedUsers: this.config.githubAllowedUsers,
-        githubCli: this.config.githubCli,
+        githubCli: prepared.githubCli,
         model: {
           ...model,
           ...(this.config.executorReasoningEffort

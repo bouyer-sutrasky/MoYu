@@ -149,6 +149,15 @@ const environmentSchema = z
     EXECUTOR_REASONING_EFFORT: z.string().min(1).optional(),
     GITHUB_CLI: z.string().min(1).default('/root/.local/bin/gh-agent'),
     /**
+     * Shared/team repositories use the GitHub App broker instead of the personal
+     * gh-agent. All three are required before such an instance may start; a
+     * missing socket blocks publishing rather than falling back to personal
+     * credentials.
+     */
+    GITHUB_APP_BROKER_SOCKET: z.string().min(1).optional(),
+    GITHUB_APP_BROKER_TOKENS_FILE: z.string().min(1).optional(),
+    GITHUB_APP_RUNTIME_HELPER: z.string().min(1).optional(),
+    /**
      * The supervisor's `gh-agent` config directory, copied into every runtime
      * home. Defaults to `<dirname(DSH_HOME)>/.config/gh-agent`; an explicit
      * value lets an isolated test deployment use a separate credential store
@@ -221,6 +230,9 @@ export interface SupervisorConfig {
   executorModel: string;
   executorReasoningEffort?: string;
   githubCli: string;
+  githubAppBrokerSocket?: string;
+  githubAppBrokerTokensFile?: string;
+  githubAppRuntimeHelper?: string;
   githubConfigDir?: string;
   githubAllowedUsers: string[];
   githubAccount: string;
@@ -342,6 +354,15 @@ export function loadSupervisorConfig(
       ? { executorReasoningEffort: data.EXECUTOR_REASONING_EFFORT }
       : {}),
     githubCli: data.GITHUB_CLI,
+    ...(data.GITHUB_APP_BROKER_SOCKET
+      ? { githubAppBrokerSocket: resolve(data.GITHUB_APP_BROKER_SOCKET) }
+      : {}),
+    ...(data.GITHUB_APP_BROKER_TOKENS_FILE
+      ? { githubAppBrokerTokensFile: resolve(data.GITHUB_APP_BROKER_TOKENS_FILE) }
+      : {}),
+    ...(data.GITHUB_APP_RUNTIME_HELPER
+      ? { githubAppRuntimeHelper: resolve(data.GITHUB_APP_RUNTIME_HELPER) }
+      : {}),
     ...(data.GITHUB_CONFIG_DIR ? { githubConfigDir: resolve(data.GITHUB_CONFIG_DIR) } : {}),
     githubAllowedUsers: data.GITHUB_ALLOWED_USERS.split(',')
       .map((value) => value.trim())

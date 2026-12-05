@@ -69,12 +69,19 @@ async function request(path, init = {}) {
   return response.json();
 }
 
-const allowed = JSON.parse(
-  readFileSync(required('MOYU_GITHUB_BROKER_TOKENS_FILE', tokensFile), 'utf8'),
-);
 const cache = new Map();
 
-function tokenMatches(candidate) {
+function allowedTokens() {
+  const parsed = JSON.parse(
+    readFileSync(required('MOYU_GITHUB_BROKER_TOKENS_FILE', tokensFile), 'utf8'),
+  );
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error('broker token file must be a JSON object');
+  }
+  return parsed;
+}
+
+function tokenMatches(candidate, allowed) {
   let match = '';
   const candidateBuffer = Buffer.from(candidate);
   for (const token of Object.keys(allowed)) {
@@ -126,7 +133,14 @@ const server = createServer((req, res) => {
     return;
   }
   const supplied = (req.headers.authorization ?? '').replace(/^Bearer\s+/i, '');
-  const clientToken = tokenMatches(supplied);
+  let allowed;
+  try {
+    allowed = allowedTokens();
+  } catch (error) {
+    send(503, { error: error instanceof Error ? error.message : 'token file unavailable' });
+    return;
+  }
+  const clientToken = tokenMatches(supplied, allowed);
   if (!clientToken) {
     send(401, { error: 'invalid client token' });
     return;

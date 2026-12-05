@@ -127,3 +127,10 @@ deliveries: 1 行（任务首条消息已排队）
   「第二轮补充」与「Superagent 讨论结论」，发布按钮可用；手改标题返回重开仍保留。
 - 截图：`review3/review3-lost-reconcile-light.png`、`review3-second-publish-light.png`、
   `review3-slow-draft-loading-light.png`、`review3-discussion-loaded-light.png`。
+
+## 第四轮返修浏览器回归（2026-12-05）
+
+- 失败记录恢复的查回只发生一次：`review3-failed-reconcile-light.png`。浏览器统计带
+  `clientRequestId` 的 `GET /publications`，断言 1–2 次（回归时会连续查询，断言失败）。
+- 完整流程（丢回包/刷新/查回/关闭/第二条/慢草稿）继续由 `verify-review3.mjs` 断言；
+  本轮证据目录 `review4/`。

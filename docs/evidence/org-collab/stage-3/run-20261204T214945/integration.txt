@@ -3,496 +3,495 @@ $ vitest run test/integration
 
  RUN  v3.2.7 /root/src/stage-three-publish-db142c02fc5a/packages/db
 
- ✓ test/integration/rollback-0025.integration.test.ts (3 tests) 5064ms
-   ✓ 0025 rollback and re-apply on real PostgreSQL > re-applies after a rollback even though the enrollment enum value remains  1796ms
-   ✓ 0025 rollback and re-apply on real PostgreSQL > refuses while several accounts exist and preserves their data  1653ms
-   ✓ 0025 rollback and re-apply on real PostgreSQL > round-trips a single mapped legacy owner through rollback and re-upgrade  1605ms
- ✓ test/integration/rollback-0019.integration.test.ts (6 tests) 6053ms
-   ✓ 0019 rollback script on real PostgreSQL > pins the deployed 0019 forward hash and restores the old global index  1347ms
-   ✓ 0019 rollback script on real PostgreSQL > refuses when the 0019 ledger row is absent and leaves schema and data untouched  1011ms
-   ✓ 0019 rollback script on real PostgreSQL > refuses duplicate 0019 ledger rows and leaves schema and data untouched  902ms
-   ✓ 0019 rollback script on real PostgreSQL > refuses to roll back underneath a later migration and keeps the 0019 index  933ms
-   ✓ 0019 rollback script on real PostgreSQL > refuses a cross-repository duplicate that the old global index cannot represent  1012ms
-   ✓ 0019 rollback script on real PostgreSQL > refuses a drifted index definition instead of guessing at the replacement  838ms
- ✓ test/integration/rollback-0014.integration.test.ts (12 tests) 10018ms
-   ✓ 0014 rollback script on real PostgreSQL > refuses to roll back underneath later applied migrations  1114ms
-   ✓ 0014 rollback script on real PostgreSQL > refuses a ledger row without created_at instead of guessing its order  859ms
-   ✓ 0014 rollback script on real PostgreSQL > refuses when the applied 0014 ledger row has no created_at  942ms
-   ✓ 0014 rollback script on real PostgreSQL > refuses a drifted 0014 ledger hash without dropping the table  767ms
-   ✓ 0014 rollback script on real PostgreSQL > refuses a missing 0014 ledger row without dropping the table  894ms
-   ✓ 0014 rollback script on real PostgreSQL > refuses a duplicated 0014 ledger row without dropping the table  877ms
-   ✓ 0014 rollback script on real PostgreSQL > refuses when 0014 is not applied at all  649ms
-   ✓ 0014 rollback script on real PostgreSQL > rolls the whole transaction back when a later statement fails  659ms
-   ✓ 0014 rollback script on real PostgreSQL > rolls back legally, refuses a second rollback and re-applies cleanly  1055ms
-   ✓ 0014 rollback script on real PostgreSQL > waits for the migration ledger lock before refusing  1085ms
-   ✓ 0014 rollback script on real PostgreSQL > makes migrateDatabase wait for the same ledger lock  1105ms
- ✓ test/integration/rollback-0029.integration.test.ts (4 tests) 4833ms
-   ✓ 0029 rollback guards the publication log > refuses while a publication still has an unresolved remote outcome  1241ms
-   ✓ 0029 rollback guards the publication log > refuses while any publication operation row exists  1190ms
-   ✓ 0029 rollback guards the publication log > refuses a team-activity row that has no PR yet  1100ms
-   ✓ 0029 rollback guards the publication log > reverses cleanly, restores the stage-2 constraint and can be re-applied  1297ms
- ✓ test/integration/rollback.integration.test.ts (5 tests) 4373ms
-   ✓ 0004 rollback script on real PostgreSQL > rolls back with the correct hash, keeps business data and re-applies the constraints  1595ms
-   ✓ 0004 rollback script on real PostgreSQL > rejects a wrong hash and keeps the schema, migration history and data  682ms
-   ✓ 0004 rollback script on real PostgreSQL > rejects a missing hash and keeps the schema and migration history  719ms
-   ✓ 0004 rollback script on real PostgreSQL > rejects a hash whose migration record is no longer the latest applied row  582ms
-   ✓ 0004 rollback script on real PostgreSQL > rolls back all DDL when a later statement in the same transaction fails  786ms
- ✓ test/integration/rollback-0008.integration.test.ts (3 tests) 3491ms
-   ✓ 0008 rollback script on real PostgreSQL > deletes exactly the 0008 ledger row and restores immediate FKs, then re-applies deferred FKs  1139ms
-   ✓ 0008 rollback script on real PostgreSQL > moves a reply graph between conversations after re-apply, proving deferred checking  596ms
-   ✓ 0008 rollback script on real PostgreSQL > refuses wrong, missing and non-latest hashes without changing schema or ledger  1748ms
- ✓ test/integration/rollback-0005.integration.test.ts (3 tests) 3025ms
-   ✓ 0005 rollback script on real PostgreSQL > rolls back M4 DDL with the correct hash, keeps business rows, and re-applies the migration  1282ms
-   ✓ 0005 rollback script on real PostgreSQL > rejects a wrong hash without changing the schema or data  882ms
-   ✓ 0005 rollback script on real PostgreSQL > rejects a missing hash and keeps the M4 schema  832ms
- ✓ test/integration/rollback-0018.integration.test.ts (3 tests) 3049ms
-   ✓ 0018 rollback script on real PostgreSQL > drops the audit table and the column, refuses a second rollback, and re-applies cleanly  1128ms
-   ✓ 0018 rollback script on real PostgreSQL > refuses to roll back underneath a later migration and keeps the new schema  888ms
-   ✓ 0018 rollback script on real PostgreSQL > upgrades an existing database without rewriting repository rows and enforces the shape check  1028ms
- ✓ test/integration/rollback-0009.integration.test.ts (2 tests) 2853ms
-   ✓ 0009 rollback script on real PostgreSQL > drops repository_preferences and the keyset index, then re-applies both  1105ms
-   ✓ 0009 rollback script on real PostgreSQL > refuses wrong, missing and non-latest hashes without changing schema or ledger  1727ms
- ✓ test/integration/rollback-0015.integration.test.ts (2 tests) 2616ms
-   ✓ 0015 rollback script on real PostgreSQL > refuses a second rollback instead of silently deleting nothing  1360ms
-   ✓ 0015 rollback script on real PostgreSQL > re-applies the attachment link and rejects an unknown message id  1251ms
- ✓ test/integration/integrity.integration.test.ts (9 tests) 2294ms
-   ✓ message reply and task link integrity on real PostgreSQL > on the 0003 schema with existing data > refuses to validate the new constraints until the stored defects are remediated  593ms
- ✓ test/integration/rollback-0016.integration.test.ts (2 tests) 1943ms
-   ✓ 0016 rollback script on real PostgreSQL > drops revoked_at, refuses a second rollback, and re-applies cleanly  1134ms
-   ✓ 0016 rollback script on real PostgreSQL > refuses to roll back underneath a later migration and leaves the column in place  803ms
- ✓ test/integration/rollback-0017.integration.test.ts (2 tests) 1944ms
-   ✓ 0017 rollback script on real PostgreSQL > drops the cleanup audit tables, refuses a second rollback, and re-applies cleanly  1174ms
-   ✓ 0017 rollback script on real PostgreSQL > refuses to roll back underneath a later migration and keeps the tables  761ms
- ✓ test/integration/rollback-0026.integration.test.ts (1 test) 2422ms
-   ✓ 0026 rollback guard and authorised purge path > checks 0027 preconditions before purging 0026 data and stops at the stage-1 stop point  2389ms
- ✓ test/integration/rollback-0006.integration.test.ts (2 tests) 1959ms
-   ✓ 0006 rollback script on real PostgreSQL > drops the durable duplicate queue and re-applies it  1176ms
-   ✓ 0006 rollback script on real PostgreSQL > rejects a missing or wrong hash and keeps the table  768ms
- ✓ test/integration/rollback-0013.integration.test.ts (1 test) 1371ms
-   ✓ 0013 rollback script on real PostgreSQL > removes the lease/resource schema and re-applies it  1360ms
- ✓ test/integration/rollback-0021.integration.test.ts (1 test) 958ms
-   ✓ 0021 rollback script on real PostgreSQL > drops only the decision and PR-order projections and can be re-applied  944ms
- ✓ test/integration/rollback-0012.integration.test.ts (1 test) 1121ms
-   ✓ 0012 rollback script on real PostgreSQL > removes the allocation indexes and re-applies them  1115ms
- ✓ test/integration/messages.integration.test.ts (4 tests) 937ms
- ✓ test/integration/migrations.integration.test.ts (6 tests) 847ms
+ ✓ test/integration/rollback-0025.integration.test.ts (3 tests) 3654ms
+   ✓ 0025 rollback and re-apply on real PostgreSQL > re-applies after a rollback even though the enrollment enum value remains  1164ms
+   ✓ 0025 rollback and re-apply on real PostgreSQL > refuses while several accounts exist and preserves their data  1204ms
+   ✓ 0025 rollback and re-apply on real PostgreSQL > round-trips a single mapped legacy owner through rollback and re-upgrade  1282ms
+ ✓ test/integration/rollback-0019.integration.test.ts (6 tests) 4557ms
+   ✓ 0019 rollback script on real PostgreSQL > pins the deployed 0019 forward hash and restores the old global index  1259ms
+   ✓ 0019 rollback script on real PostgreSQL > refuses when the 0019 ledger row is absent and leaves schema and data untouched  700ms
+   ✓ 0019 rollback script on real PostgreSQL > refuses duplicate 0019 ledger rows and leaves schema and data untouched  784ms
+   ✓ 0019 rollback script on real PostgreSQL > refuses to roll back underneath a later migration and keeps the 0019 index  611ms
+   ✓ 0019 rollback script on real PostgreSQL > refuses a cross-repository duplicate that the old global index cannot represent  651ms
+   ✓ 0019 rollback script on real PostgreSQL > refuses a drifted index definition instead of guessing at the replacement  545ms
+ ✓ test/integration/rollback-0029.integration.test.ts (4 tests) 3729ms
+   ✓ 0029 rollback guards the publication log > refuses while a publication still has an unresolved remote outcome  834ms
+   ✓ 0029 rollback guards the publication log > refuses while any publication operation row exists  856ms
+   ✓ 0029 rollback guards the publication log > refuses a team-activity row that has no PR yet  954ms
+   ✓ 0029 rollback guards the publication log > reverses cleanly, restores the stage-2 constraint and can be re-applied  1081ms
+ ✓ test/integration/rollback-0014.integration.test.ts (12 tests) 8661ms
+   ✓ 0014 rollback script on real PostgreSQL > refuses to roll back underneath later applied migrations  1259ms
+   ✓ 0014 rollback script on real PostgreSQL > refuses a ledger row without created_at instead of guessing its order  687ms
+   ✓ 0014 rollback script on real PostgreSQL > refuses when the applied 0014 ledger row has no created_at  762ms
+   ✓ 0014 rollback script on real PostgreSQL > refuses a drifted 0014 ledger hash without dropping the table  635ms
+   ✓ 0014 rollback script on real PostgreSQL > refuses a missing 0014 ledger row without dropping the table  615ms
+   ✓ 0014 rollback script on real PostgreSQL > refuses a duplicated 0014 ledger row without dropping the table  582ms
+   ✓ 0014 rollback script on real PostgreSQL > refuses when 0014 is not applied at all  555ms
+   ✓ 0014 rollback script on real PostgreSQL > rolls the whole transaction back when a later statement fails  771ms
+   ✓ 0014 rollback script on real PostgreSQL > rolls back legally, refuses a second rollback and re-applies cleanly  1171ms
+   ✓ 0014 rollback script on real PostgreSQL > waits for the migration ledger lock before refusing  796ms
+   ✓ 0014 rollback script on real PostgreSQL > makes migrateDatabase wait for the same ledger lock  820ms
+ ✓ test/integration/rollback.integration.test.ts (5 tests) 3185ms
+   ✓ 0004 rollback script on real PostgreSQL > rolls back with the correct hash, keeps business data and re-applies the constraints  959ms
+   ✓ 0004 rollback script on real PostgreSQL > rejects a wrong hash and keeps the schema, migration history and data  553ms
+   ✓ 0004 rollback script on real PostgreSQL > rejects a missing hash and keeps the schema and migration history  535ms
+   ✓ 0004 rollback script on real PostgreSQL > rejects a hash whose migration record is no longer the latest applied row  587ms
+   ✓ 0004 rollback script on real PostgreSQL > rolls back all DDL when a later statement in the same transaction fails  546ms
+ ✓ test/integration/rollback-0005.integration.test.ts (3 tests) 2331ms
+   ✓ 0005 rollback script on real PostgreSQL > rolls back M4 DDL with the correct hash, keeps business rows, and re-applies the migration  963ms
+   ✓ 0005 rollback script on real PostgreSQL > rejects a wrong hash without changing the schema or data  698ms
+   ✓ 0005 rollback script on real PostgreSQL > rejects a missing hash and keeps the M4 schema  665ms
+ ✓ test/integration/rollback-0008.integration.test.ts (3 tests) 2645ms
+   ✓ 0008 rollback script on real PostgreSQL > deletes exactly the 0008 ledger row and restores immediate FKs, then re-applies deferred FKs  953ms
+   ✓ 0008 rollback script on real PostgreSQL > moves a reply graph between conversations after re-apply, proving deferred checking  614ms
+   ✓ 0008 rollback script on real PostgreSQL > refuses wrong, missing and non-latest hashes without changing schema or ledger  1074ms
+ ✓ test/integration/rollback-0018.integration.test.ts (3 tests) 2469ms
+   ✓ 0018 rollback script on real PostgreSQL > drops the audit table and the column, refuses a second rollback, and re-applies cleanly  935ms
+   ✓ 0018 rollback script on real PostgreSQL > refuses to roll back underneath a later migration and keeps the new schema  765ms
+   ✓ 0018 rollback script on real PostgreSQL > upgrades an existing database without rewriting repository rows and enforces the shape check  764ms
+ ✓ test/integration/rollback-0026.integration.test.ts (1 test) 1365ms
+   ✓ 0026 rollback guard and authorised purge path > checks 0027 preconditions before purging 0026 data and stops at the stage-1 stop point  1361ms
+ ✓ test/integration/rollback-0015.integration.test.ts (2 tests) 1685ms
+   ✓ 0015 rollback script on real PostgreSQL > refuses a second rollback instead of silently deleting nothing  853ms
+   ✓ 0015 rollback script on real PostgreSQL > re-applies the attachment link and rejects an unknown message id  827ms
+ ✓ test/integration/rollback-0009.integration.test.ts (2 tests) 1922ms
+   ✓ 0009 rollback script on real PostgreSQL > drops repository_preferences and the keyset index, then re-applies both  952ms
+   ✓ 0009 rollback script on real PostgreSQL > refuses wrong, missing and non-latest hashes without changing schema or ledger  961ms
+ ✓ test/integration/integrity.integration.test.ts (9 tests) 1889ms
+   ✓ message reply and task link integrity on real PostgreSQL > on the 0003 schema with existing data > refuses to validate the new constraints until the stored defects are remediated  413ms
+ ✓ test/integration/rollback-0006.integration.test.ts (2 tests) 1580ms
+   ✓ 0006 rollback script on real PostgreSQL > drops the durable duplicate queue and re-applies it  954ms
+   ✓ 0006 rollback script on real PostgreSQL > rejects a missing or wrong hash and keeps the table  622ms
+ ✓ test/integration/rollback-0017.integration.test.ts (2 tests) 1519ms
+   ✓ 0017 rollback script on real PostgreSQL > drops the cleanup audit tables, refuses a second rollback, and re-applies cleanly  898ms
+   ✓ 0017 rollback script on real PostgreSQL > refuses to roll back underneath a later migration and keeps the tables  615ms
+ ✓ test/integration/rollback-0013.integration.test.ts (1 test) 981ms
+   ✓ 0013 rollback script on real PostgreSQL > removes the lease/resource schema and re-applies it  978ms
+ ✓ test/integration/rollback-0012.integration.test.ts (1 test) 906ms
+   ✓ 0012 rollback script on real PostgreSQL > removes the allocation indexes and re-applies them  903ms
+ ✓ test/integration/rollback-0016.integration.test.ts (2 tests) 1570ms
+   ✓ 0016 rollback script on real PostgreSQL > drops revoked_at, refuses a second rollback, and re-applies cleanly  984ms
+   ✓ 0016 rollback script on real PostgreSQL > refuses to roll back underneath a later migration and leaves the column in place  579ms
+ ✓ test/integration/messages.integration.test.ts (4 tests) 813ms
+ ✓ test/integration/rollback-0021.integration.test.ts (1 test) 811ms
+   ✓ 0021 rollback script on real PostgreSQL > drops only the decision and PR-order projections and can be re-applied  807ms
+ ✓ test/integration/migrations.integration.test.ts (6 tests) 706ms
 
  Test Files  20 passed (20)
       Tests  72 passed (72)
-   Start at  12:10:58
-   Duration  33.59s (transform 885ms, setup 0ms, collect 27.46s, tests 61.17s, environment 6ms, prepare 2.88s)
+   Start at  12:44:18
+   Duration  23.19s (transform 556ms, setup 0ms, collect 16.58s, tests 46.98s, environment 4ms, prepare 1.59s)
 
 $ vitest run test/integration
 
  RUN  v3.2.7 /root/src/stage-three-publish-db142c02fc5a/apps/api
 
- ✓ test/integration/legacy-accounts.integration.test.ts (1 test) 5230ms
- ✓ test/integration/recovery-sse.integration.test.ts (2 tests) 5441ms
-   ✓ operator recovery closes only the target SSE stream > drops a post-recovery event on the target stream and keeps other accounts live  390ms
- ✓ test/integration/organizations.integration.test.ts (10 tests) 6754ms
-   ✓ organisation workspace, binding and private-data isolation > keeps another account’s private conversation, messages, attachment, search and task control out of reach  1298ms
- ✓ test/integration/accounts.integration.test.ts (5 tests) 4507ms
-   ✓ fixed account seed and legacy migration on real PostgreSQL > maps a single legacy owner onto sutrasky in place  1051ms
-   ✓ fixed account seed and legacy migration on real PostgreSQL > maps an explicitly selected administrator and preserves other owners  840ms
-   ✓ fixed account seed and legacy migration on real PostgreSQL > refuses an explicit administrator id that is not an unmapped owner  893ms
-   ✓ fixed account seed and legacy migration on real PostgreSQL > stops without writing when several legacy owners are ambiguous  812ms
-(node:539007) ExperimentalWarning: The supports Web Crypto API method is an experimental feature and might change at any time
+ ✓ test/integration/legacy-accounts.integration.test.ts (1 test) 4977ms
+ ✓ test/integration/recovery-sse.integration.test.ts (2 tests) 5294ms
+   ✓ operator recovery closes only the target SSE stream > drops a post-recovery event on the target stream and keeps other accounts live  392ms
+ ✓ test/integration/organizations.integration.test.ts (10 tests) 6548ms
+   ✓ organisation workspace, binding and private-data isolation > keeps another account’s private conversation, messages, attachment, search and task control out of reach  1288ms
+ ✓ test/integration/sse-replay-boundary.integration.test.ts (1 test) 2186ms
+   ✓ SSE replay across the 500-event page boundary on real PostgreSQL > replays 501 persisted events, persists 502 at the page boundary, and resumes from the database cursor  1225ms
+(node:572669) ExperimentalWarning: The supports Web Crypto API method is an experimental feature and might change at any time
 (Use `node --trace-warnings ...` to show where the warning was created)
-(node:539007) ExperimentalWarning: The ML-DSA-44 Web Crypto API algorithm is an experimental feature and might change at any time
- ✓ test/integration/sse-replay-boundary.integration.test.ts (1 test) 4088ms
-   ✓ SSE replay across the 500-event page boundary on real PostgreSQL > replays 501 persisted events, persists 502 at the page boundary, and resumes from the database cursor  2695ms
- ✓ test/integration/auth.integration.test.ts (23 tests) 3653ms
-   ✓ stage 1 fixed accounts, login policy and administrator unlock > rejects an exchange whose code expires while it waits for the lock  551ms
- ✓ test/integration/repositories.integration.test.ts (18 tests) 2516ms
- ✓ test/integration/attachments.integration.test.ts (25 tests) 1968ms
- ✓ test/integration/pagination.integration.test.ts (10 tests) 1861ms
- ✓ test/integration/conversation-merge.integration.test.ts (10 tests) 1742ms
- ✓ test/integration/loop.integration.test.ts (15 tests) 1650ms
- ✓ test/integration/publications.integration.test.ts (6 tests) 1546ms
- ✓ test/integration/preferences.integration.test.ts (11 tests) 1760ms
- ✓ test/integration/tasks.integration.test.ts (9 tests) 1807ms
- ✓ test/integration/publications-domain.integration.test.ts (6 tests) 1054ms
- ✓ test/integration/pending-conversations.integration.test.ts (3 tests) 2335ms
- ✓ test/integration/login-revocation-race.integration.test.ts (3 tests) 2311ms
-   ✓ passkey login racing credential revocation on real PostgreSQL > refuses login when revocation commits before the login transaction takes the lock  373ms
- ✓ test/integration/m6b.integration.test.ts (8 tests) 2746ms
-{"level":30,"time":"2026-12-05T04:12:11.091Z","service":"moyu-api","env":"test","reqId":"7d181756-9f90-4ca1-bb94-494e258c22c1","req":{"method":"GET","url":"/api/v1/tasks/4f7d4551-87dd-4367-bbbc-e8820175f866/new-task-preview","host":"localhost:80","remoteAddress":"127.0.0.1"},"msg":"incoming request"}
-{"level":30,"time":"2026-12-05T04:12:11.107Z","service":"moyu-api","env":"test","reqId":"7d181756-9f90-4ca1-bb94-494e258c22c1","res":{"statusCode":200},"responseTime":14.38536700000077,"msg":"request completed"}
-{"level":30,"time":"2026-12-05T04:12:11.111Z","service":"moyu-api","env":"test","reqId":"eab5d269-1260-4850-abec-a2a9e2e95fa5","req":{"method":"POST","url":"/api/v1/tasks/4f7d4551-87dd-4367-bbbc-e8820175f866/new-task","host":"localhost:80","remoteAddress":"127.0.0.1"},"msg":"incoming request"}
-{"level":30,"time":"2026-12-05T04:12:11.135Z","service":"moyu-api","env":"test","reqId":"eab5d269-1260-4850-abec-a2a9e2e95fa5","res":{"statusCode":201},"responseTime":24.34899200000018,"msg":"request completed"}
-{"level":30,"time":"2026-12-05T04:12:11.140Z","service":"moyu-api","env":"test","reqId":"67778615-c09f-4665-92ae-59257666ae80","req":{"method":"POST","url":"/api/v1/tasks/4f7d4551-87dd-4367-bbbc-e8820175f866/new-task","host":"localhost:80","remoteAddress":"127.0.0.1"},"msg":"incoming request"}
-{"level":30,"time":"2026-12-05T04:12:11.178Z","service":"moyu-api","env":"test","reqId":"67778615-c09f-4665-92ae-59257666ae80","res":{"statusCode":201},"responseTime":37.210283000000345,"msg":"request completed"}
-{"level":30,"time":"2026-12-05T04:12:11.178Z","service":"moyu-api","env":"test","reqId":"cee6ef68-7709-4120-900b-0d12a91ae257","req":{"method":"POST","url":"/api/v1/tasks/4f7d4551-87dd-4367-bbbc-e8820175f866/new-task","host":"localhost:80","remoteAddress":"127.0.0.1"},"msg":"incoming request"}
- ✓ test/integration/review.integration.test.ts (6 tests) 1362ms
-{"level":30,"time":"2026-12-05T04:12:11.194Z","service":"moyu-api","env":"test","reqId":"cee6ef68-7709-4120-900b-0d12a91ae257","res":{"statusCode":200},"responseTime":15.539127000000008,"msg":"request completed"}
-{"level":30,"time":"2026-12-05T04:12:11.199Z","service":"moyu-api","env":"test","reqId":"3b993b96-b4be-4637-ab34-c9a398747c40","req":{"method":"POST","url":"/api/v1/tasks/4f7d4551-87dd-4367-bbbc-e8820175f866/new-task","host":"localhost:80","remoteAddress":"127.0.0.1"},"msg":"incoming request"}
-{"level":30,"time":"2026-12-05T04:12:11.214Z","service":"moyu-api","env":"test","reqId":"3b993b96-b4be-4637-ab34-c9a398747c40","res":{"statusCode":201},"responseTime":14.650714000000335,"msg":"request completed"}
-{"level":30,"time":"2026-12-05T04:12:11.215Z","service":"moyu-api","env":"test","reqId":"d7d93649-a0db-4f2c-93df-1a6c3230a0d5","req":{"method":"POST","url":"/api/v1/tasks/4f7d4551-87dd-4367-bbbc-e8820175f866/new-task","host":"localhost:80","remoteAddress":"127.0.0.1"},"msg":"incoming request"}
-{"level":40,"time":"2026-12-05T04:12:11.222Z","service":"moyu-api","env":"test","reqId":"d7d93649-a0db-4f2c-93df-1a6c3230a0d5","err":{"type":"ApiProblem","message":"Repository not found","stack":"ApiProblem: Repository not found\n    at ApiProblem.notFound (/root/src/stage-three-publish-db142c02fc5a/apps/api/src/lib/errors.ts:34:12)\n    at Object.<anonymous> (/root/src/stage-three-publish-db142c02fc5a/apps/api/src/routes/conversations.ts:959:45)\n    at processTicksAndRejections (node:internal/process/task_queues:104:5)","statusCode":404,"code":"not_found","retryable":false,"name":"ApiProblem"},"event":"request.rejected","code":"not_found","msg":"request rejected"}
-{"level":30,"time":"2026-12-05T04:12:11.232Z","service":"moyu-api","env":"test","reqId":"d7d93649-a0db-4f2c-93df-1a6c3230a0d5","res":{"statusCode":404},"responseTime":16.720398000000387,"msg":"request completed"}
-{"level":30,"time":"2026-12-05T04:12:11.233Z","service":"moyu-api","env":"test","reqId":"24a9f587-2f5c-412d-bc53-a443d81ff44f","req":{"method":"GET","url":"/api/v1/tasks/cca87073-15e7-4474-a534-252a8c1c96da/new-task-preview","host":"localhost:80","remoteAddress":"127.0.0.1"},"msg":"incoming request"}
-{"level":30,"time":"2026-12-05T04:12:11.238Z","service":"moyu-api","env":"test","reqId":"24a9f587-2f5c-412d-bc53-a443d81ff44f","res":{"statusCode":200},"responseTime":5.427300000000287,"msg":"request completed"}
-{"level":30,"time":"2026-12-05T04:12:11.239Z","service":"moyu-api","env":"test","reqId":"2d8935a4-4a57-4156-9145-5e26f9d2cc35","req":{"method":"POST","url":"/api/v1/tasks/cca87073-15e7-4474-a534-252a8c1c96da/new-task","host":"localhost:80","remoteAddress":"127.0.0.1"},"msg":"incoming request"}
-{"level":30,"time":"2026-12-05T04:12:11.252Z","service":"moyu-api","env":"test","reqId":"2d8935a4-4a57-4156-9145-5e26f9d2cc35","res":{"statusCode":201},"responseTime":12.54627100000016,"msg":"request completed"}
-{"level":30,"time":"2026-12-05T04:12:11.259Z","service":"moyu-api","env":"test","reqId":"a6d59216-f3f8-486a-ab6b-582860df8c0e","req":{"method":"GET","url":"/api/v1/tasks/c0f4a281-df0b-4287-9ccd-c2edd13d65fa/new-task-preview","host":"localhost:80","remoteAddress":"127.0.0.1"},"msg":"incoming request"}
-{"level":30,"time":"2026-12-05T04:12:11.265Z","service":"moyu-api","env":"test","reqId":"a6d59216-f3f8-486a-ab6b-582860df8c0e","res":{"statusCode":200},"responseTime":6.768495999999686,"msg":"request completed"}
+(node:572669) ExperimentalWarning: The ML-DSA-44 Web Crypto API algorithm is an experimental feature and might change at any time
+ ✓ test/integration/accounts.integration.test.ts (5 tests) 3241ms
+   ✓ fixed account seed and legacy migration on real PostgreSQL > maps a single legacy owner onto sutrasky in place  736ms
+   ✓ fixed account seed and legacy migration on real PostgreSQL > maps an explicitly selected administrator and preserves other owners  629ms
+   ✓ fixed account seed and legacy migration on real PostgreSQL > refuses an explicit administrator id that is not an unmapped owner  637ms
+   ✓ fixed account seed and legacy migration on real PostgreSQL > stops without writing when several legacy owners are ambiguous  631ms
+ ✓ test/integration/auth.integration.test.ts (23 tests) 2080ms
+   ✓ stage 1 fixed accounts, login policy and administrator unlock > rejects an exchange whose code expires while it waits for the lock  519ms
+ ✓ test/integration/m6b.integration.test.ts (8 tests) 1203ms
+ ✓ test/integration/repositories.integration.test.ts (18 tests) 1907ms
+ ✓ test/integration/pending-conversations.integration.test.ts (3 tests) 1112ms
+ ✓ test/integration/login-revocation-race.integration.test.ts (3 tests) 1127ms
+ ✓ test/integration/pagination.integration.test.ts (10 tests) 1589ms
+ ✓ test/integration/attachments.integration.test.ts (25 tests) 1622ms
+ ✓ test/integration/tasks.integration.test.ts (9 tests) 1302ms
+ ✓ test/integration/preferences.integration.test.ts (11 tests) 1265ms
+ ✓ test/integration/conversation-merge.integration.test.ts (10 tests) 1344ms
+ ✓ test/integration/loop.integration.test.ts (15 tests) 1410ms
+ ✓ test/integration/sse.integration.test.ts (1 test) 1112ms
+ ✓ test/integration/publications.integration.test.ts (6 tests) 1411ms
+ ✓ test/integration/runtime-attachments.integration.test.ts (7 tests) 1005ms
+ ✓ test/integration/credentials.integration.test.ts (2 tests) 1028ms
 stdout | test/integration/dual-entrance-attachment.integration.test.ts > P1-B prime: an attachment-bearing first Web message merges into the imported Issue > moves the attachment into the target conversation in the same transaction
-merge response: 202 {"data":{"message":{"id":"5976001c-34b1-4c06-92b1-8fe0bc202b9e","conversationId":"52340fc7-c6dd-4e29-ae8a-2c2f56e782ed","direction":"inbound","kind":"user","clientMessageId":"p1bp-merge-053bdadf-49cc-4b0e-856c-29b91cef525d","body":"Same requirement: https://github.com/Bouyer12/p1bp-merge-test/issues/1","replyToMessageId":null,"source":"web","createdAt":"2026-12-05T04:12:11.238Z","delivery":{"state":"stored","attemptCount":0,"lastError":null,"deliveredAt":null,"handedToWorkerAt":null,"readAt":null},"attachments":[{"id":"61b4bd7d-90be-406e-ac3c-fb5d82c0ca9a","conversationId":"52340fc7-c6dd-4e29-ae8a-2c2f56e782ed","taskId":null,"messageId":"5976001c-34b1-4c06-92b1-8fe0bc202b9e","filename":"p1bp.txt","mimeType":"text/plain","sizeBytes":40,"sha256":"57eee9cd4a20f96210b7a7fe524698d34e52522515efa3f29ebe65ad4e907a16","kind":"text","revokedAt":null,"createdAt":"2026-12-05T04:12:11.209Z","downloadUrl":"/api/v1/attachments/61b4bd7d-90be-406e-ac3c-fb5d82c0ca9a"}]},"duplicate":false},"requestId":"01b3fe37-1613-470c-9ecf-7001db2aef1b"}
+merge response: 202 {"data":{"message":{"id":"66b4437d-a516-48d2-b024-48b071fe71f8","conversationId":"97291762-e2e9-4801-a0f3-150179a14f07","direction":"inbound","kind":"user","clientMessageId":"p1bp-merge-d880220a-a2e4-497f-9c6f-f8804e11424d","body":"Same requirement: https://github.com/Bouyer12/p1bp-merge-test/issues/1","replyToMessageId":null,"source":"web","createdAt":"2026-12-05T04:45:08.697Z","delivery":{"state":"stored","attemptCount":0,"lastError":null,"deliveredAt":null,"handedToWorkerAt":null,"readAt":null},"attachments":[{"id":"f89858ed-cdba-4114-82d4-3625aca92dd9","conversationId":"97291762-e2e9-4801-a0f3-150179a14f07","taskId":null,"messageId":"66b4437d-a516-48d2-b024-48b071fe71f8","filename":"p1bp.txt","mimeType":"text/plain","sizeBytes":40,"sha256":"57eee9cd4a20f96210b7a7fe524698d34e52522515efa3f29ebe65ad4e907a16","kind":"text","revokedAt":null,"createdAt":"2026-12-05T04:45:08.675Z","downloadUrl":"/api/v1/attachments/f89858ed-cdba-4114-82d4-3625aca92dd9"}]},"duplicate":false},"requestId":"21a6a885-dd3b-46d3-8027-3f9437ac2ad5"}
 
-{"level":30,"time":"2026-12-05T04:12:11.266Z","service":"moyu-api","env":"test","reqId":"a2d9e56d-b8d9-4f3a-9370-802d72915740","req":{"method":"POST","url":"/api/v1/tasks/c0f4a281-df0b-4287-9ccd-c2edd13d65fa/new-task","host":"localhost:80","remoteAddress":"127.0.0.1"},"msg":"incoming request"}
 stdout | test/integration/dual-entrance-attachment.integration.test.ts > P1-B prime: an attachment-bearing first Web message merges into the imported Issue > moves the attachment into the target conversation in the same transaction
 download: 200 sha256= 57eee9cd4a20f96210b7a7fe524698d34e52522515efa3f29ebe65ad4e907a16 expected= 57eee9cd4a20f96210b7a7fe524698d34e52522515efa3f29ebe65ad4e907a16
 
-{"level":30,"time":"2026-12-05T04:12:11.282Z","service":"moyu-api","env":"test","reqId":"a2d9e56d-b8d9-4f3a-9370-802d72915740","res":{"statusCode":201},"responseTime":15.176287999999658,"msg":"request completed"}
-{"level":30,"time":"2026-12-05T04:12:11.284Z","service":"moyu-api","env":"test","reqId":"0f8b6e4e-cd36-4cd0-8b2b-4862f34b4c62","req":{"method":"GET","url":"/api/v1/tasks/15be6858-fa48-4911-95ac-8afd46135af2/new-task-preview","host":"localhost:80","remoteAddress":"127.0.0.1"},"msg":"incoming request"}
-{"level":40,"time":"2026-12-05T04:12:11.291Z","service":"moyu-api","env":"test","reqId":"0f8b6e4e-cd36-4cd0-8b2b-4862f34b4c62","err":{"type":"ApiProblem","message":"只有已完成或已关闭的任务可以基于此任务新建","stack":"ApiProblem: 只有已完成或已关闭的任务可以基于此任务新建\n    at ApiProblem.conflict (/root/src/stage-three-publish-db142c02fc5a/apps/api/src/lib/errors.ts:38:12)\n    at taskInheritance (/root/src/stage-three-publish-db142c02fc5a/apps/api/src/routes/conversations.ts:862:24)\n    at Object.<anonymous> (/root/src/stage-three-publish-db142c02fc5a/apps/api/src/routes/conversations.ts:927:33)\n    at processTicksAndRejections (node:internal/process/task_queues:104:5)","statusCode":409,"code":"conflict","retryable":false,"name":"ApiProblem"},"event":"request.rejected","code":"conflict","msg":"request rejected"}
-{"level":30,"time":"2026-12-05T04:12:11.291Z","service":"moyu-api","env":"test","reqId":"0f8b6e4e-cd36-4cd0-8b2b-4862f34b4c62","res":{"statusCode":409},"responseTime":6.923635000000104,"msg":"request completed"}
-{"level":30,"time":"2026-12-05T04:12:11.292Z","service":"moyu-api","env":"test","reqId":"aa88fde5-a616-4563-a235-1f818259a260","req":{"method":"POST","url":"/api/v1/tasks/15be6858-fa48-4911-95ac-8afd46135af2/new-task","host":"localhost:80","remoteAddress":"127.0.0.1"},"msg":"incoming request"}
-{"level":40,"time":"2026-12-05T04:12:11.296Z","service":"moyu-api","env":"test","reqId":"aa88fde5-a616-4563-a235-1f818259a260","err":{"type":"ApiProblem","message":"只有已完成或已关闭的任务可以基于此任务新建","stack":"ApiProblem: 只有已完成或已关闭的任务可以基于此任务新建\n    at ApiProblem.conflict (/root/src/stage-three-publish-db142c02fc5a/apps/api/src/lib/errors.ts:38:12)\n    at taskInheritance (/root/src/stage-three-publish-db142c02fc5a/apps/api/src/routes/conversations.ts:862:24)\n    at Object.<anonymous> (/root/src/stage-three-publish-db142c02fc5a/apps/api/src/routes/conversations.ts:953:31)\n    at processTicksAndRejections (node:internal/process/task_queues:104:5)","statusCode":409,"code":"conflict","retryable":false,"name":"ApiProblem"},"event":"request.rejected","code":"conflict","msg":"request rejected"}
-{"level":30,"time":"2026-12-05T04:12:11.296Z","service":"moyu-api","env":"test","reqId":"aa88fde5-a616-4563-a235-1f818259a260","res":{"statusCode":409},"responseTime":4.112712000000101,"msg":"request completed"}
 stdout | test/integration/dual-entrance-attachment.integration.test.ts > P1-B prime: an attachment-bearing first Web message merges into the imported Issue > still refuses an attachment that belongs to another owner
-foreign response: 422 {"error":{"code":"invalid_request","message":"attachmentIds 必须是本会话尚未发送的附件","retryable":false},"requestId":"470b8b33-6e61-4d2d-804c-2bddd5175311"}
-
- ✓ test/integration/new-task-from-task.integration.test.ts (7 tests) 1324ms
-stdout | test/integration/dual-entrance-attachment.integration.test.ts > P1-B prime: an attachment-bearing first Web message merges into the imported Issue > rolls the whole merge back when one attachment cannot be sent
-rollback before: {"messages":2,"attachments":[{"id":"1d0b3fad-59b9-41d3-a4b7-ecc4740c606b","conversationId":"21cc83c0-c116-4bc6-9b92-6203968af9bf","messageId":"c69e70b9-3846-49f1-840c-04d0f60cc391","sha256":"57eee9cd4a20f96210b7a7fe524698d34e52522515efa3f29ebe65ad4e907a16"},{"id":"4e3e03a4-67b9-4c4b-b398-46b2b628658a","conversationId":"21cc83c0-c116-4bc6-9b92-6203968af9bf","messageId":null,"sha256":"57eee9cd4a20f96210b7a7fe524698d34e52522515efa3f29ebe65ad4e907a16"}]}
+foreign response: 422 {"error":{"code":"invalid_request","message":"attachmentIds 必须是本会话尚未发送的附件","retryable":false},"requestId":"a19bf78c-79c5-4184-8af9-dc5090506d77"}
 
 stdout | test/integration/dual-entrance-attachment.integration.test.ts > P1-B prime: an attachment-bearing first Web message merges into the imported Issue > rolls the whole merge back when one attachment cannot be sent
-rollback response: 422 {"error":{"code":"invalid_request","message":"attachmentIds 必须是本会话尚未发送的附件","retryable":false},"requestId":"2a031dc6-8ea3-43fb-837b-8c3f799c1326"}
+rollback before: {"messages":2,"attachments":[{"id":"d2f7222b-53c6-4515-9bd4-3a3b0735dafb","conversationId":"7cb51a97-507e-48bd-b420-7c001be3e617","messageId":"51ca992e-e171-4b8c-a59b-fb510f608f9e","sha256":"57eee9cd4a20f96210b7a7fe524698d34e52522515efa3f29ebe65ad4e907a16"},{"id":"a0a876c4-8f2a-486c-9fad-fb73f936a7b6","conversationId":"7cb51a97-507e-48bd-b420-7c001be3e617","messageId":null,"sha256":"57eee9cd4a20f96210b7a7fe524698d34e52522515efa3f29ebe65ad4e907a16"}]}
 
 stdout | test/integration/dual-entrance-attachment.integration.test.ts > P1-B prime: an attachment-bearing first Web message merges into the imported Issue > rolls the whole merge back when one attachment cannot be sent
-rollback after: {"messages":2,"attachments":[{"id":"1d0b3fad-59b9-41d3-a4b7-ecc4740c606b","conversationId":"21cc83c0-c116-4bc6-9b92-6203968af9bf","messageId":"c69e70b9-3846-49f1-840c-04d0f60cc391","sha256":"57eee9cd4a20f96210b7a7fe524698d34e52522515efa3f29ebe65ad4e907a16"},{"id":"4e3e03a4-67b9-4c4b-b398-46b2b628658a","conversationId":"21cc83c0-c116-4bc6-9b92-6203968af9bf","messageId":null,"sha256":"57eee9cd4a20f96210b7a7fe524698d34e52522515efa3f29ebe65ad4e907a16"}]}
+rollback response: 422 {"error":{"code":"invalid_request","message":"attachmentIds 必须是本会话尚未发送的附件","retryable":false},"requestId":"76d10dcd-3893-4dbd-98da-8b4f3aaccf8c"}
+
+stdout | test/integration/dual-entrance-attachment.integration.test.ts > P1-B prime: an attachment-bearing first Web message merges into the imported Issue > rolls the whole merge back when one attachment cannot be sent
+rollback after: {"messages":2,"attachments":[{"id":"d2f7222b-53c6-4515-9bd4-3a3b0735dafb","conversationId":"7cb51a97-507e-48bd-b420-7c001be3e617","messageId":"51ca992e-e171-4b8c-a59b-fb510f608f9e","sha256":"57eee9cd4a20f96210b7a7fe524698d34e52522515efa3f29ebe65ad4e907a16"},{"id":"a0a876c4-8f2a-486c-9fad-fb73f936a7b6","conversationId":"7cb51a97-507e-48bd-b420-7c001be3e617","messageId":null,"sha256":"57eee9cd4a20f96210b7a7fe524698d34e52522515efa3f29ebe65ad4e907a16"}]}
 
 stdout | test/integration/dual-entrance-attachment.integration.test.ts > P1-B prime: an attachment-bearing first Web message merges into the imported Issue > replays the same clientMessageId without moving the attachment twice
-merge response: 202 {"data":{"message":{"id":"f97b32ab-0f0c-4b42-aefe-e719b2b1b840","conversationId":"52340fc7-c6dd-4e29-ae8a-2c2f56e782ed","direction":"inbound","kind":"user","clientMessageId":"p1bp-retry-a50f1368-17d4-42f7-ac3d-7361bae35d2c","body":"Same requirement: https://github.com/Bouyer12/p1bp-merge-test/issues/1","replyToMessageId":null,"source":"web","createdAt":"2026-12-05T04:12:11.448Z","delivery":{"state":"stored","attemptCount":0,"lastError":null,"deliveredAt":null,"handedToWorkerAt":null,"readAt":null},"attachments":[{"id":"5f0ffba8-a2cb-4ca7-8426-daf5b3892caa","conversationId":"52340fc7-c6dd-4e29-ae8a-2c2f56e782ed","taskId":null,"messageId":"f97b32ab-0f0c-4b42-aefe-e719b2b1b840","filename":"retry.txt","mimeType":"text/plain","sizeBytes":40,"sha256":"57eee9cd4a20f96210b7a7fe524698d34e52522515efa3f29ebe65ad4e907a16","kind":"text","revokedAt":null,"createdAt":"2026-12-05T04:12:11.436Z","downloadUrl":"/api/v1/attachments/5f0ffba8-a2cb-4ca7-8426-daf5b3892caa"}]},"duplicate":false},"requestId":"c72d69c7-6184-4d8e-a14b-01471aa3230c"}
+merge response: 202 {"data":{"message":{"id":"eb0ee83c-3df8-48ec-837a-32199ac2c8b0","conversationId":"97291762-e2e9-4801-a0f3-150179a14f07","direction":"inbound","kind":"user","clientMessageId":"p1bp-retry-57bf1efc-ab83-407e-8a2b-d2ceb946da7f","body":"Same requirement: https://github.com/Bouyer12/p1bp-merge-test/issues/1","replyToMessageId":null,"source":"web","createdAt":"2026-12-05T04:45:08.863Z","delivery":{"state":"stored","attemptCount":0,"lastError":null,"deliveredAt":null,"handedToWorkerAt":null,"readAt":null},"attachments":[{"id":"b9262592-f5b0-465e-aef7-6f4199757121","conversationId":"97291762-e2e9-4801-a0f3-150179a14f07","taskId":null,"messageId":"eb0ee83c-3df8-48ec-837a-32199ac2c8b0","filename":"retry.txt","mimeType":"text/plain","sizeBytes":40,"sha256":"57eee9cd4a20f96210b7a7fe524698d34e52522515efa3f29ebe65ad4e907a16","kind":"text","revokedAt":null,"createdAt":"2026-12-05T04:45:08.854Z","downloadUrl":"/api/v1/attachments/b9262592-f5b0-465e-aef7-6f4199757121"}]},"duplicate":false},"requestId":"618ce453-6919-4dc6-93f9-721c6a464f4d"}
 
 stdout | test/integration/dual-entrance-attachment.integration.test.ts > P1-B prime: an attachment-bearing first Web message merges into the imported Issue > replays the same clientMessageId without moving the attachment twice
-retry response: 200 {"data":{"message":{"id":"f97b32ab-0f0c-4b42-aefe-e719b2b1b840","conversationId":"52340fc7-c6dd-4e29-ae8a-2c2f56e782ed","direction":"inbound","kind":"user","clientMessageId":"p1bp-retry-a50f1368-17d4-42f7-ac3d-7361bae35d2c","body":"Same requirement: https://github.com/Bouyer12/p1bp-merge-test/issues/1","replyToMessageId":null,"source":"web","createdAt":"2026-12-05T04:12:11.448Z","delivery":{"state":"stored","attemptCount":0,"lastError":null,"deliveredAt":null,"handedToWorkerAt":null,"readAt":null},"attachments":[{"id":"5f0ffba8-a2cb-4ca7-8426-daf5b3892caa","conversationId":"52340fc7-c6dd-4e29-ae8a-2c2f56e782ed","taskId":null,"messageId":"f97b32ab-0f0c-4b42-aefe-e719b2b1b840","filename":"retry.txt","mimeType":"text/plain","sizeBytes":40,"sha256":"57eee9cd4a20f96210b7a7fe524698d34e52522515efa3f29ebe65ad4e907a16","kind":"text","revokedAt":null,"createdAt":"2026-12-05T04:12:11.436Z","downloadUrl":"/api/v1/attachments/5f0ffba8-a2cb-4ca7-8426-daf5b3892caa"}]},"duplicate":true},"requestId":"e4c07711-9069-4220-846a-ea395b067fbf"}
+retry response: 200 {"data":{"message":{"id":"eb0ee83c-3df8-48ec-837a-32199ac2c8b0","conversationId":"97291762-e2e9-4801-a0f3-150179a14f07","direction":"inbound","kind":"user","clientMessageId":"p1bp-retry-57bf1efc-ab83-407e-8a2b-d2ceb946da7f","body":"Same requirement: https://github.com/Bouyer12/p1bp-merge-test/issues/1","replyToMessageId":null,"source":"web","createdAt":"2026-12-05T04:45:08.863Z","delivery":{"state":"stored","attemptCount":0,"lastError":null,"deliveredAt":null,"handedToWorkerAt":null,"readAt":null},"attachments":[{"id":"b9262592-f5b0-465e-aef7-6f4199757121","conversationId":"97291762-e2e9-4801-a0f3-150179a14f07","taskId":null,"messageId":"eb0ee83c-3df8-48ec-837a-32199ac2c8b0","filename":"retry.txt","mimeType":"text/plain","sizeBytes":40,"sha256":"57eee9cd4a20f96210b7a7fe524698d34e52522515efa3f29ebe65ad4e907a16","kind":"text","revokedAt":null,"createdAt":"2026-12-05T04:45:08.854Z","downloadUrl":"/api/v1/attachments/b9262592-f5b0-465e-aef7-6f4199757121"}]},"duplicate":true},"requestId":"af5b32a9-6d70-4d65-8b22-5b24024e0916"}
 
- ✓ test/integration/dual-entrance-attachment.integration.test.ts (4 tests) 1403ms
- ✓ test/integration/sse.integration.test.ts (1 test) 1500ms
- ✓ test/integration/credentials.integration.test.ts (2 tests) 1415ms
- ✓ test/integration/runtime-attachments.integration.test.ts (7 tests) 1463ms
+ ✓ test/integration/dual-entrance-attachment.integration.test.ts (4 tests) 1096ms
+ ✓ test/integration/review.integration.test.ts (6 tests) 995ms
+{"level":30,"time":"2026-12-05T04:45:10.846Z","service":"moyu-api","env":"test","reqId":"35677003-f758-41ee-9fc4-4a211868baf3","req":{"method":"GET","url":"/api/v1/tasks/92f53ddb-6bf8-483f-a0a4-a6f19da7958f/new-task-preview","host":"localhost:80","remoteAddress":"127.0.0.1"},"msg":"incoming request"}
+{"level":30,"time":"2026-12-05T04:45:10.860Z","service":"moyu-api","env":"test","reqId":"35677003-f758-41ee-9fc4-4a211868baf3","res":{"statusCode":200},"responseTime":13.345921999999973,"msg":"request completed"}
+{"level":30,"time":"2026-12-05T04:45:10.864Z","service":"moyu-api","env":"test","reqId":"ba94d67a-b9da-4752-a18e-b342bb456de6","req":{"method":"POST","url":"/api/v1/tasks/92f53ddb-6bf8-483f-a0a4-a6f19da7958f/new-task","host":"localhost:80","remoteAddress":"127.0.0.1"},"msg":"incoming request"}
+{"level":30,"time":"2026-12-05T04:45:10.883Z","service":"moyu-api","env":"test","reqId":"ba94d67a-b9da-4752-a18e-b342bb456de6","res":{"statusCode":201},"responseTime":19.114378000000215,"msg":"request completed"}
+{"level":30,"time":"2026-12-05T04:45:10.886Z","service":"moyu-api","env":"test","reqId":"aa691486-26f3-45b2-a9bd-4b282f790672","req":{"method":"POST","url":"/api/v1/tasks/92f53ddb-6bf8-483f-a0a4-a6f19da7958f/new-task","host":"localhost:80","remoteAddress":"127.0.0.1"},"msg":"incoming request"}
+{"level":30,"time":"2026-12-05T04:45:10.902Z","service":"moyu-api","env":"test","reqId":"aa691486-26f3-45b2-a9bd-4b282f790672","res":{"statusCode":201},"responseTime":15.774160000000393,"msg":"request completed"}
+{"level":30,"time":"2026-12-05T04:45:10.903Z","service":"moyu-api","env":"test","reqId":"253ed093-310f-4f54-a178-469a430786a8","req":{"method":"POST","url":"/api/v1/tasks/92f53ddb-6bf8-483f-a0a4-a6f19da7958f/new-task","host":"localhost:80","remoteAddress":"127.0.0.1"},"msg":"incoming request"}
+{"level":30,"time":"2026-12-05T04:45:10.911Z","service":"moyu-api","env":"test","reqId":"253ed093-310f-4f54-a178-469a430786a8","res":{"statusCode":200},"responseTime":7.839711000000079,"msg":"request completed"}
+{"level":30,"time":"2026-12-05T04:45:10.914Z","service":"moyu-api","env":"test","reqId":"31238170-1c0e-4bfc-bc93-937582e95174","req":{"method":"POST","url":"/api/v1/tasks/92f53ddb-6bf8-483f-a0a4-a6f19da7958f/new-task","host":"localhost:80","remoteAddress":"127.0.0.1"},"msg":"incoming request"}
+{"level":30,"time":"2026-12-05T04:45:10.924Z","service":"moyu-api","env":"test","reqId":"31238170-1c0e-4bfc-bc93-937582e95174","res":{"statusCode":201},"responseTime":9.826194000000214,"msg":"request completed"}
+{"level":30,"time":"2026-12-05T04:45:10.926Z","service":"moyu-api","env":"test","reqId":"20be042d-6e9c-453c-9ac9-b9659c817961","req":{"method":"POST","url":"/api/v1/tasks/92f53ddb-6bf8-483f-a0a4-a6f19da7958f/new-task","host":"localhost:80","remoteAddress":"127.0.0.1"},"msg":"incoming request"}
+{"level":40,"time":"2026-12-05T04:45:10.931Z","service":"moyu-api","env":"test","reqId":"20be042d-6e9c-453c-9ac9-b9659c817961","err":{"type":"ApiProblem","message":"Repository not found","stack":"ApiProblem: Repository not found\n    at ApiProblem.notFound (/root/src/stage-three-publish-db142c02fc5a/apps/api/src/lib/errors.ts:34:12)\n    at Object.<anonymous> (/root/src/stage-three-publish-db142c02fc5a/apps/api/src/routes/conversations.ts:959:45)\n    at processTicksAndRejections (node:internal/process/task_queues:104:5)","statusCode":404,"code":"not_found","retryable":false,"name":"ApiProblem"},"event":"request.rejected","code":"not_found","msg":"request rejected"}
+{"level":30,"time":"2026-12-05T04:45:10.938Z","service":"moyu-api","env":"test","reqId":"20be042d-6e9c-453c-9ac9-b9659c817961","res":{"statusCode":404},"responseTime":12.40050199999996,"msg":"request completed"}
+{"level":30,"time":"2026-12-05T04:45:10.939Z","service":"moyu-api","env":"test","reqId":"cf527aff-31ea-4218-a037-2991ec203539","req":{"method":"GET","url":"/api/v1/tasks/39cfe834-eeae-4118-b778-64ea62476207/new-task-preview","host":"localhost:80","remoteAddress":"127.0.0.1"},"msg":"incoming request"}
+{"level":30,"time":"2026-12-05T04:45:10.943Z","service":"moyu-api","env":"test","reqId":"cf527aff-31ea-4218-a037-2991ec203539","res":{"statusCode":200},"responseTime":3.896041000000423,"msg":"request completed"}
+{"level":30,"time":"2026-12-05T04:45:10.944Z","service":"moyu-api","env":"test","reqId":"db501d81-ea7a-4516-892a-6383c7c77aa9","req":{"method":"POST","url":"/api/v1/tasks/39cfe834-eeae-4118-b778-64ea62476207/new-task","host":"localhost:80","remoteAddress":"127.0.0.1"},"msg":"incoming request"}
+ ✓ test/integration/publications-domain.integration.test.ts (6 tests) 840ms
+{"level":30,"time":"2026-12-05T04:45:10.952Z","service":"moyu-api","env":"test","reqId":"db501d81-ea7a-4516-892a-6383c7c77aa9","res":{"statusCode":201},"responseTime":8.720472999999856,"msg":"request completed"}
+{"level":30,"time":"2026-12-05T04:45:10.954Z","service":"moyu-api","env":"test","reqId":"eaec44aa-972c-4aac-aa45-d2930dd5b9f6","req":{"method":"GET","url":"/api/v1/tasks/47d70234-f4e6-4a4c-b5e8-0e79eac8f643/new-task-preview","host":"localhost:80","remoteAddress":"127.0.0.1"},"msg":"incoming request"}
+{"level":30,"time":"2026-12-05T04:45:10.958Z","service":"moyu-api","env":"test","reqId":"eaec44aa-972c-4aac-aa45-d2930dd5b9f6","res":{"statusCode":200},"responseTime":3.649728999999752,"msg":"request completed"}
+{"level":30,"time":"2026-12-05T04:45:10.958Z","service":"moyu-api","env":"test","reqId":"583dda38-b0f9-4a79-93f7-f9bca2bfce78","req":{"method":"POST","url":"/api/v1/tasks/47d70234-f4e6-4a4c-b5e8-0e79eac8f643/new-task","host":"localhost:80","remoteAddress":"127.0.0.1"},"msg":"incoming request"}
+{"level":30,"time":"2026-12-05T04:45:10.967Z","service":"moyu-api","env":"test","reqId":"583dda38-b0f9-4a79-93f7-f9bca2bfce78","res":{"statusCode":201},"responseTime":8.272352999999839,"msg":"request completed"}
+{"level":30,"time":"2026-12-05T04:45:10.967Z","service":"moyu-api","env":"test","reqId":"8a4dc036-1dd3-4b69-8272-17f34780099f","req":{"method":"GET","url":"/api/v1/tasks/e4290a12-4c4d-4f15-8808-47c5ba1287b2/new-task-preview","host":"localhost:80","remoteAddress":"127.0.0.1"},"msg":"incoming request"}
+{"level":40,"time":"2026-12-05T04:45:10.970Z","service":"moyu-api","env":"test","reqId":"8a4dc036-1dd3-4b69-8272-17f34780099f","err":{"type":"ApiProblem","message":"只有已完成或已关闭的任务可以基于此任务新建","stack":"ApiProblem: 只有已完成或已关闭的任务可以基于此任务新建\n    at ApiProblem.conflict (/root/src/stage-three-publish-db142c02fc5a/apps/api/src/lib/errors.ts:38:12)\n    at taskInheritance (/root/src/stage-three-publish-db142c02fc5a/apps/api/src/routes/conversations.ts:862:24)\n    at Object.<anonymous> (/root/src/stage-three-publish-db142c02fc5a/apps/api/src/routes/conversations.ts:927:33)\n    at processTicksAndRejections (node:internal/process/task_queues:104:5)","statusCode":409,"code":"conflict","retryable":false,"name":"ApiProblem"},"event":"request.rejected","code":"conflict","msg":"request rejected"}
+{"level":30,"time":"2026-12-05T04:45:10.971Z","service":"moyu-api","env":"test","reqId":"8a4dc036-1dd3-4b69-8272-17f34780099f","res":{"statusCode":409},"responseTime":3.168485000000146,"msg":"request completed"}
+{"level":30,"time":"2026-12-05T04:45:10.971Z","service":"moyu-api","env":"test","reqId":"cd225e3e-7527-46dd-84a6-70379be219d4","req":{"method":"POST","url":"/api/v1/tasks/e4290a12-4c4d-4f15-8808-47c5ba1287b2/new-task","host":"localhost:80","remoteAddress":"127.0.0.1"},"msg":"incoming request"}
+{"level":40,"time":"2026-12-05T04:45:10.974Z","service":"moyu-api","env":"test","reqId":"cd225e3e-7527-46dd-84a6-70379be219d4","err":{"type":"ApiProblem","message":"只有已完成或已关闭的任务可以基于此任务新建","stack":"ApiProblem: 只有已完成或已关闭的任务可以基于此任务新建\n    at ApiProblem.conflict (/root/src/stage-three-publish-db142c02fc5a/apps/api/src/lib/errors.ts:38:12)\n    at taskInheritance (/root/src/stage-three-publish-db142c02fc5a/apps/api/src/routes/conversations.ts:862:24)\n    at Object.<anonymous> (/root/src/stage-three-publish-db142c02fc5a/apps/api/src/routes/conversations.ts:953:31)\n    at processTicksAndRejections (node:internal/process/task_queues:104:5)","statusCode":409,"code":"conflict","retryable":false,"name":"ApiProblem"},"event":"request.rejected","code":"conflict","msg":"request rejected"}
+{"level":30,"time":"2026-12-05T04:45:10.974Z","service":"moyu-api","env":"test","reqId":"cd225e3e-7527-46dd-84a6-70379be219d4","res":{"statusCode":409},"responseTime":3.341142000000218,"msg":"request completed"}
+ ✓ test/integration/new-task-from-task.integration.test.ts (7 tests) 874ms
 
  Test Files  24 passed (24)
       Tests  193 passed (193)
-   Start at  12:11:33
-   Duration  41.54s (transform 1.85s, setup 0ms, collect 52.30s, tests 61.44s, environment 7ms, prepare 3.10s)
+   Start at  12:44:42
+   Duration  28.29s (transform 1.27s, setup 0ms, collect 30.84s, tests 46.57s, environment 5ms, prepare 1.85s)
 
 $ vitest run test/integration
 
  RUN  v3.2.7 /root/src/stage-three-publish-db142c02fc5a/apps/dispatcher
 
- ✓ test/integration/event-repository-dedupe.integration.test.ts (3 tests) 2559ms
-   ✓ repository-scoped Bridge event dedupe on real PostgreSQL > projects one shared provider event id once in each repository and not twice in one  926ms
-   ✓ repository-scoped Bridge event dedupe on real PostgreSQL > rolls back the projection and cursor together when the cursor write fails, then retries once  816ms
-   ✓ repository-scoped Bridge event dedupe on real PostgreSQL > treats an unrelated unique violation as an error instead of a duplicate  816ms
+ ✓ test/integration/event-repository-dedupe.integration.test.ts (3 tests) 2425ms
+   ✓ repository-scoped Bridge event dedupe on real PostgreSQL > projects one shared provider event id once in each repository and not twice in one  877ms
+   ✓ repository-scoped Bridge event dedupe on real PostgreSQL > rolls back the projection and cursor together when the cursor write fails, then retries once  764ms
+   ✓ repository-scoped Bridge event dedupe on real PostgreSQL > treats an unrelated unique violation as an error instead of a duplicate  783ms
 stdout | test/integration/multi-repo.integration.test.ts > multi-repository dispatcher isolation on real PostgreSQL > delivers each message only to its own repository Bridge with its own token
-{"level":"info","time":"2026-12-05T04:12:23.858Z","service":"moyu-dispatcher","event":"dispatcher.ready","nodeEnv":"test","msg":"dispatcher connected to PostgreSQL"}
+{"level":"info","time":"2026-12-05T04:45:18.105Z","service":"moyu-dispatcher","event":"dispatcher.ready","nodeEnv":"test","msg":"dispatcher connected to PostgreSQL"}
 
 stdout | test/integration/multi-repo.integration.test.ts > multi-repository dispatcher isolation on real PostgreSQL > delivers each message only to its own repository Bridge with its own token
-{"level":"info","time":"2026-12-05T04:12:23.892Z","service":"moyu-dispatcher","event":"dispatcher.repository","repository":"Bouyer12/m5a-alpha","admissionSupported":true,"attachmentsSupported":true,"pauseRecheckSupported":false,"msg":"dispatching for repository runtime"}
+{"level":"info","time":"2026-12-05T04:45:18.138Z","service":"moyu-dispatcher","event":"dispatcher.repository","repository":"Bouyer12/m5a-alpha","admissionSupported":true,"attachmentsSupported":true,"pauseRecheckSupported":false,"msg":"dispatching for repository runtime"}
 
 stdout | test/integration/multi-repo.integration.test.ts > multi-repository dispatcher isolation on real PostgreSQL > delivers each message only to its own repository Bridge with its own token
-{"level":"info","time":"2026-12-05T04:12:23.903Z","service":"moyu-dispatcher","event":"dispatcher.repository","repository":"Bouyer12/m5a-beta","admissionSupported":true,"attachmentsSupported":true,"pauseRecheckSupported":false,"msg":"dispatching for repository runtime"}
+{"level":"info","time":"2026-12-05T04:45:18.149Z","service":"moyu-dispatcher","event":"dispatcher.repository","repository":"Bouyer12/m5a-beta","admissionSupported":true,"attachmentsSupported":true,"pauseRecheckSupported":false,"msg":"dispatching for repository runtime"}
 
 stdout | test/integration/multi-repo.integration.test.ts > multi-repository dispatcher isolation on real PostgreSQL > delivers each message only to its own repository Bridge with its own token
-{"level":"info","time":"2026-12-05T04:12:23.964Z","service":"moyu-dispatcher","event":"delivery.delivered","messageId":"e2a60ba7-ed1c-4ce8-a34b-96b53a5c6a7f","conversationId":"4a45c333-2aed-4f1c-81dd-62c095149d2a","result":"stored","attempt":1,"msg":"runtime accepted the trigger"}
+{"level":"info","time":"2026-12-05T04:45:18.196Z","service":"moyu-dispatcher","event":"delivery.delivered","messageId":"e2b94f53-a064-4ebb-9915-4f92201a2d50","conversationId":"342c4d0b-6387-47fc-98af-96589fa28bfb","result":"stored","attempt":1,"msg":"runtime accepted the trigger"}
 
 stdout | test/integration/multi-repo.integration.test.ts > multi-repository dispatcher isolation on real PostgreSQL > delivers each message only to its own repository Bridge with its own token
-{"level":"info","time":"2026-12-05T04:12:23.967Z","service":"moyu-dispatcher","event":"delivery.delivered","messageId":"5c2884b0-c707-4f89-9ee0-96805e2b5be1","conversationId":"4ef77fac-e152-4ec8-aa62-0d0af88d8359","result":"stored","attempt":1,"msg":"runtime accepted the trigger"}
+{"level":"info","time":"2026-12-05T04:45:18.199Z","service":"moyu-dispatcher","event":"delivery.delivered","messageId":"794591b7-464c-4a96-8764-5eb1e5f06a44","conversationId":"9f9d7bc0-1dc0-49e4-ac13-f9bd3ff97c1d","result":"stored","attempt":1,"msg":"runtime accepted the trigger"}
 
 stdout | test/integration/multi-repo.integration.test.ts > multi-repository dispatcher isolation on real PostgreSQL > delivers each message only to its own repository Bridge with its own token
-{"level":"info","time":"2026-12-05T04:12:23.967Z","service":"moyu-dispatcher","event":"dispatcher.stopped","msg":"dispatcher stopped"}
+{"level":"info","time":"2026-12-05T04:45:18.204Z","service":"moyu-dispatcher","event":"dispatcher.stopped","msg":"dispatcher stopped"}
 
 stdout | test/integration/multi-repo.integration.test.ts > multi-repository dispatcher isolation on real PostgreSQL > stops a repository loop once the supervisor marks it sleeping
-{"level":"info","time":"2026-12-05T04:12:23.989Z","service":"moyu-dispatcher","event":"dispatcher.ready","nodeEnv":"test","msg":"dispatcher connected to PostgreSQL"}
+{"level":"info","time":"2026-12-05T04:45:18.229Z","service":"moyu-dispatcher","event":"dispatcher.ready","nodeEnv":"test","msg":"dispatcher connected to PostgreSQL"}
 
 stdout | test/integration/multi-repo.integration.test.ts > multi-repository dispatcher isolation on real PostgreSQL > stops a repository loop once the supervisor marks it sleeping
-{"level":"info","time":"2026-12-05T04:12:23.996Z","service":"moyu-dispatcher","event":"dispatcher.repository","repository":"Bouyer12/m5a-beta","admissionSupported":true,"attachmentsSupported":true,"pauseRecheckSupported":false,"msg":"dispatching for repository runtime"}
+{"level":"info","time":"2026-12-05T04:45:18.236Z","service":"moyu-dispatcher","event":"dispatcher.repository","repository":"Bouyer12/m5a-beta","admissionSupported":true,"attachmentsSupported":true,"pauseRecheckSupported":false,"msg":"dispatching for repository runtime"}
 
 stdout | test/integration/multi-repo.integration.test.ts > multi-repository dispatcher isolation on real PostgreSQL > stops a repository loop once the supervisor marks it sleeping
-{"level":"info","time":"2026-12-05T04:12:25.187Z","service":"moyu-dispatcher","event":"dispatcher.stopped","msg":"dispatcher stopped"}
+{"level":"info","time":"2026-12-05T04:45:19.425Z","service":"moyu-dispatcher","event":"dispatcher.stopped","msg":"dispatcher stopped"}
 
- ✓ test/integration/multi-repo.integration.test.ts (2 tests) 2299ms
-   ✓ multi-repository dispatcher isolation on real PostgreSQL > stops a repository loop once the supervisor marks it sleeping  1215ms
+ ✓ test/integration/multi-repo.integration.test.ts (2 tests) 2242ms
+   ✓ multi-repository dispatcher isolation on real PostgreSQL > stops a repository loop once the supervisor marks it sleeping  1217ms
 stdout | test/integration/operations.integration.test.ts > M4 task operations, reconciliation and GitHub import on real PostgreSQL > sends a pause, then shows stopped only after the runtime supplies stop evidence
-{"level":"info","time":"2026-12-05T04:12:27.414Z","service":"test","event":"operation.sent","operationId":"d347a356-c5e5-4ecf-8115-092d87872e6a","taskId":"f05a1d47-f672-4795-9207-7f76cab56dd9","kind":"pause","runtimeState":"queued","leaseId":null,"fencingToken":null,"msg":"runtime accepted the task operation"}
+{"level":"info","time":"2026-12-05T04:45:21.453Z","service":"test","event":"operation.sent","operationId":"f5ac38da-2006-43a2-a741-5296857f3f23","taskId":"bbb4eb5f-0ba8-42f3-8147-6c8861504c77","kind":"pause","runtimeState":"queued","leaseId":null,"fencingToken":null,"msg":"runtime accepted the task operation"}
 
 stdout | test/integration/operations.integration.test.ts > M4 task operations, reconciliation and GitHub import on real PostgreSQL > sends a pause, then shows stopped only after the runtime supplies stop evidence
-{"level":"info","time":"2026-12-05T04:12:27.476Z","service":"test","event":"operation.settled","operationId":"d347a356-c5e5-4ecf-8115-092d87872e6a","taskId":"f05a1d47-f672-4795-9207-7f76cab56dd9","kind":"pause","state":"succeeded","taskState":"stopped","msg":"task operation settled"}
+{"level":"info","time":"2026-12-05T04:45:21.478Z","service":"test","event":"operation.settled","operationId":"f5ac38da-2006-43a2-a741-5296857f3f23","taskId":"bbb4eb5f-0ba8-42f3-8147-6c8861504c77","kind":"pause","state":"succeeded","taskState":"stopped","msg":"task operation settled"}
 
 stdout | test/integration/operations.integration.test.ts > M4 task operations, reconciliation and GitHub import on real PostgreSQL > does not report stopped when the runtime refuses or fails the pause
-{"level":"info","time":"2026-12-05T04:12:27.494Z","service":"test","event":"operation.sent","operationId":"613c6052-01cf-4772-ae7b-eff97c9c6ee9","taskId":"b2a85605-1342-450c-84a9-789cb3ff7631","kind":"pause","runtimeState":"queued","leaseId":null,"fencingToken":null,"msg":"runtime accepted the task operation"}
+{"level":"info","time":"2026-12-05T04:45:21.494Z","service":"test","event":"operation.sent","operationId":"58702720-7eb4-4eeb-9075-965cacfaa826","taskId":"403aa874-1847-4c03-be73-0da81e421744","kind":"pause","runtimeState":"queued","leaseId":null,"fencingToken":null,"msg":"runtime accepted the task operation"}
 
 stdout | test/integration/operations.integration.test.ts > M4 task operations, reconciliation and GitHub import on real PostgreSQL > does not report stopped when the runtime refuses or fails the pause
-{"level":"info","time":"2026-12-05T04:12:27.503Z","service":"test","event":"operation.settled","operationId":"613c6052-01cf-4772-ae7b-eff97c9c6ee9","taskId":"b2a85605-1342-450c-84a9-789cb3ff7631","kind":"pause","state":"failed","taskState":"blocked","msg":"task operation settled"}
+{"level":"info","time":"2026-12-05T04:45:21.502Z","service":"test","event":"operation.settled","operationId":"58702720-7eb4-4eeb-9075-965cacfaa826","taskId":"403aa874-1847-4c03-be73-0da81e421744","kind":"pause","state":"failed","taskState":"blocked","msg":"task operation settled"}
 
 stdout | test/integration/operations.integration.test.ts > M4 task operations, reconciliation and GitHub import on real PostgreSQL > keeps the execution slot when a pause has no proven stop and blocks a second executor
-{"level":"info","time":"2026-12-05T04:12:27.525Z","service":"test","event":"operation.sent","operationId":"d45fa74b-4153-4758-b2df-382c78808191","taskId":"655563b6-403a-40a7-8544-a6e8614b406e","kind":"pause","runtimeState":"queued","leaseId":null,"fencingToken":null,"msg":"runtime accepted the task operation"}
+{"level":"info","time":"2026-12-05T04:45:21.522Z","service":"test","event":"operation.sent","operationId":"db6ea370-4f89-4fe9-b6f3-b7de935b685a","taskId":"414376f2-2d58-4ff5-a2fb-5c25b4329402","kind":"pause","runtimeState":"queued","leaseId":null,"fencingToken":null,"msg":"runtime accepted the task operation"}
 
 stdout | test/integration/operations.integration.test.ts > M4 task operations, reconciliation and GitHub import on real PostgreSQL > keeps the execution slot when a pause has no proven stop and blocks a second executor
-{"level":"info","time":"2026-12-05T04:12:27.541Z","service":"test","event":"operation.settled","operationId":"d45fa74b-4153-4758-b2df-382c78808191","taskId":"655563b6-403a-40a7-8544-a6e8614b406e","kind":"pause","state":"succeeded","taskState":"blocked","msg":"task operation settled"}
+{"level":"info","time":"2026-12-05T04:45:21.537Z","service":"test","event":"operation.settled","operationId":"db6ea370-4f89-4fe9-b6f3-b7de935b685a","taskId":"414376f2-2d58-4ff5-a2fb-5c25b4329402","kind":"pause","state":"succeeded","taskState":"blocked","msg":"task operation settled"}
 
 stdout | test/integration/operations.integration.test.ts > M4 task operations, reconciliation and GitHub import on real PostgreSQL > does not show stopped when a succeeded pause has no stop evidence
-{"level":"info","time":"2026-12-05T04:12:27.656Z","service":"test","event":"operation.sent","operationId":"937afdb5-69c7-4884-99f5-0c393dda4a45","taskId":"1bc09629-1a26-4c82-bca8-f76e97fc9027","kind":"pause","runtimeState":"queued","leaseId":null,"fencingToken":null,"msg":"runtime accepted the task operation"}
+{"level":"info","time":"2026-12-05T04:45:21.661Z","service":"test","event":"operation.sent","operationId":"260955d7-b3ee-49d0-917a-2efc57c6122d","taskId":"4f6e72a6-193b-4fd3-9646-d9dcdbbed5c7","kind":"pause","runtimeState":"queued","leaseId":null,"fencingToken":null,"msg":"runtime accepted the task operation"}
 
 stdout | test/integration/operations.integration.test.ts > M4 task operations, reconciliation and GitHub import on real PostgreSQL > does not show stopped when a succeeded pause has no stop evidence
-{"level":"info","time":"2026-12-05T04:12:27.663Z","service":"test","event":"operation.settled","operationId":"937afdb5-69c7-4884-99f5-0c393dda4a45","taskId":"1bc09629-1a26-4c82-bca8-f76e97fc9027","kind":"pause","state":"succeeded","taskState":"blocked","msg":"task operation settled"}
+{"level":"info","time":"2026-12-05T04:45:21.669Z","service":"test","event":"operation.settled","operationId":"260955d7-b3ee-49d0-917a-2efc57c6122d","taskId":"4f6e72a6-193b-4fd3-9646-d9dcdbbed5c7","kind":"pause","state":"succeeded","taskState":"blocked","msg":"task operation settled"}
 
 stdout | test/integration/operations.integration.test.ts > M4 task operations, reconciliation and GitHub import on real PostgreSQL > starts a discussion into execution without creating a new task
-{"level":"info","time":"2026-12-05T04:12:27.684Z","service":"test","event":"operation.sent","operationId":"790e2e17-e59c-4a08-84a8-4ad23423b80d","taskId":"99c0cefb-1efb-4e4d-9ad8-5b3e8cfd7d56","kind":"start","runtimeState":"queued","leaseId":"888cca28-b85d-4104-be22-4c66afda19bd","fencingToken":"2","msg":"runtime accepted the task operation"}
+{"level":"info","time":"2026-12-05T04:45:21.688Z","service":"test","event":"operation.sent","operationId":"5fd3cb10-c668-47d3-9b6e-013a18479e5b","taskId":"028373bf-8f34-4138-ad62-b92e7fffc9f4","kind":"start","runtimeState":"queued","leaseId":"fffe0549-4b13-4c2e-bda0-73eaff505128","fencingToken":"2","msg":"runtime accepted the task operation"}
 
 stdout | test/integration/operations.integration.test.ts > M4 task operations, reconciliation and GitHub import on real PostgreSQL > starts a discussion into execution without creating a new task
-{"level":"info","time":"2026-12-05T04:12:27.693Z","service":"test","event":"operation.settled","operationId":"790e2e17-e59c-4a08-84a8-4ad23423b80d","taskId":"99c0cefb-1efb-4e4d-9ad8-5b3e8cfd7d56","kind":"start","state":"succeeded","taskState":"queued","msg":"task operation settled"}
+{"level":"info","time":"2026-12-05T04:45:21.695Z","service":"test","event":"operation.settled","operationId":"5fd3cb10-c668-47d3-9b6e-013a18479e5b","taskId":"028373bf-8f34-4138-ad62-b92e7fffc9f4","kind":"start","state":"succeeded","taskState":"queued","msg":"task operation settled"}
 
 stderr | test/integration/operations.integration.test.ts > M4 task operations, reconciliation and GitHub import on real PostgreSQL > blocks a resume the runtime refuses because the worktree is missing
-{"level":"error","time":"2026-12-05T04:12:27.725Z","service":"test","event":"operation.failed","operationId":"d7548d53-1655-452b-b8cf-616f1925da32","error":"The preserved worktree is missing","msg":"task operation was refused permanently"}
+{"level":"error","time":"2026-12-05T04:45:21.729Z","service":"test","event":"operation.failed","operationId":"91d5f956-b5d8-43db-aeab-88ebe32c1c69","error":"The preserved worktree is missing","msg":"task operation was refused permanently"}
 
 stderr | test/integration/operations.integration.test.ts > M4 task operations, reconciliation and GitHub import on real PostgreSQL > does not accept a snapshot stopped state when its pause evidence is incomplete
-{"level":"error","time":"2026-12-05T04:12:27.752Z","service":"test","event":"operation.failed","operationId":"f99a2f22-eab2-4865-9087-69d2054e2675","error":"refused","msg":"task operation was refused permanently"}
+{"level":"error","time":"2026-12-05T04:45:21.754Z","service":"test","event":"operation.failed","operationId":"863b1ba9-b521-48e0-b0b7-825557bb62e9","error":"refused","msg":"task operation was refused permanently"}
 
 stderr | test/integration/operations.integration.test.ts > M4 task operations, reconciliation and GitHub import on real PostgreSQL > marks a task closed_unmerged when the runtime refuses to resume a closed PR
-{"level":"error","time":"2026-12-05T04:12:27.778Z","service":"test","event":"operation.failed","operationId":"2f48e339-6cec-48ab-9df5-273c9f1cd1fc","error":"The pull request was closed unmerged","msg":"task operation was refused permanently"}
+{"level":"error","time":"2026-12-05T04:45:21.778Z","service":"test","event":"operation.failed","operationId":"fa7e7c1d-cc05-4c2f-8c06-0d25feb95b36","error":"The pull request was closed unmerged","msg":"task operation was refused permanently"}
 
 stdout | test/integration/operations.integration.test.ts > M4 task operations, reconciliation and GitHub import on real PostgreSQL > re-acquires a runtime lease and verifies the preserved worktree before resume
-{"level":"info","time":"2026-12-05T04:12:27.799Z","service":"test","event":"operation.sent","operationId":"f2720251-c296-485c-a110-1b1b8ebf9ff6","taskId":"eef31e34-fc4b-4fd9-acb6-cd66ec4e5318","kind":"resume","runtimeState":"queued","leaseId":"31a0f81f-86ca-49fd-a55a-664bd2a91fa5","fencingToken":"6","msg":"runtime accepted the task operation"}
+{"level":"info","time":"2026-12-05T04:45:21.795Z","service":"test","event":"operation.sent","operationId":"03f20993-2009-40de-91b0-604cd1364414","taskId":"35a69b31-9870-49e3-85a5-5aeb8a3219fc","kind":"resume","runtimeState":"queued","leaseId":"052d52c2-3f07-4a57-a4d2-a085aea55c1d","fencingToken":"6","msg":"runtime accepted the task operation"}
 
 stdout | test/integration/operations.integration.test.ts > M4 task operations, reconciliation and GitHub import on real PostgreSQL > re-acquires a runtime lease and verifies the preserved worktree before resume
-{"level":"info","time":"2026-12-05T04:12:27.806Z","service":"test","event":"operation.settled","operationId":"f2720251-c296-485c-a110-1b1b8ebf9ff6","taskId":"eef31e34-fc4b-4fd9-acb6-cd66ec4e5318","kind":"resume","state":"succeeded","taskState":"queued","msg":"task operation settled"}
+{"level":"info","time":"2026-12-05T04:45:21.803Z","service":"test","event":"operation.settled","operationId":"03f20993-2009-40de-91b0-604cd1364414","taskId":"35a69b31-9870-49e3-85a5-5aeb8a3219fc","kind":"resume","state":"succeeded","taskState":"queued","msg":"task operation settled"}
 
 stdout | test/integration/operations.integration.test.ts > M4 task operations, reconciliation and GitHub import on real PostgreSQL > keeps a resume queued when a different task holds the repository lease
-{"level":"info","time":"2026-12-05T04:12:27.851Z","service":"test","event":"operation.sent","operationId":"155b23fa-fd6d-496d-aa8b-06e8c33874ff","taskId":"052099f7-029c-4a5e-881c-7aa726b6db49","kind":"pause","runtimeState":"queued","leaseId":null,"fencingToken":null,"msg":"runtime accepted the task operation"}
+{"level":"info","time":"2026-12-05T04:45:21.843Z","service":"test","event":"operation.sent","operationId":"3ced2c4f-08fe-40e2-8cf1-7b6672042b9d","taskId":"04fc38be-1570-4314-beab-4506a1a0812f","kind":"pause","runtimeState":"queued","leaseId":null,"fencingToken":null,"msg":"runtime accepted the task operation"}
 
 stdout | test/integration/operations.integration.test.ts > M4 task operations, reconciliation and GitHub import on real PostgreSQL > imports a GitHub ticket into one Work conversation and does not duplicate a replay
-{"level":"info","time":"2026-12-05T04:12:27.869Z","service":"test","event":"bridge.ticket_imported","bridgeEvent":"ticket-imported:github-ticket-42","ticketId":"github-ticket-42","externalId":"github:42","isPr":true,"number":42,"msg":"imported a GitHub-origin ticket into Work"}
+{"level":"info","time":"2026-12-05T04:45:21.864Z","service":"test","event":"bridge.ticket_imported","bridgeEvent":"ticket-imported:github-ticket-42","ticketId":"github-ticket-42","externalId":"github:42","isPr":true,"number":42,"msg":"imported a GitHub-origin ticket into Work"}
 
 stdout | test/integration/operations.integration.test.ts > M4 task operations, reconciliation and GitHub import on real PostgreSQL > closes only the pending admission tied to an ignored decision
-{"level":"info","time":"2026-12-05T04:12:27.952Z","service":"test","event":"bridge.decision_ignored","decisionId":"decision-ticket-543887-19-1796443947926","taskId":"02928253-d937-4836-9867-1ac14a18e7cb","conversationId":"0cd47bdd-7cd2-4578-bd5c-8bd7f9dc1d53","messageId":"c2269508-f337-4233-aa66-e97dec8e2a5d","routedTo":null,"leaseId":null,"leaseSettled":null,"leaseDetail":null,"msg":"closed the ignored admission; its execution generation stays occupied unless released"}
+{"level":"info","time":"2026-12-05T04:45:21.924Z","service":"test","event":"bridge.decision_ignored","decisionId":"decision-ticket-573684-19-1796445921893","taskId":"bc64450e-50e9-4d48-a88c-41945d5db05a","conversationId":"fe23d184-62ea-43f6-ae18-69564fdd642d","messageId":"52c3d009-3a16-473f-8efb-831cbf85a493","routedTo":null,"leaseId":null,"leaseSettled":null,"leaseDetail":null,"msg":"closed the ignored admission; its execution generation stays occupied unless released"}
 
 stdout | test/integration/operations.integration.test.ts > M4 task operations, reconciliation and GitHub import on real PostgreSQL > resolves a merged conversation alias before closing the ignored admission
-{"level":"info","time":"2026-12-05T04:12:27.978Z","service":"test","event":"bridge.decision_ignored","decisionId":"decision-ticket-543887-21-1796443947960","taskId":"52a93a3f-d267-4767-bb1a-fe945f221202","conversationId":"377bdbb2-82a2-4e18-bdd2-469a4d2e7703","messageId":"72b814b2-3d7b-4cdd-a796-5472cc39bf55","routedTo":null,"leaseId":null,"leaseSettled":null,"leaseDetail":null,"msg":"closed the ignored admission; its execution generation stays occupied unless released"}
+{"level":"info","time":"2026-12-05T04:45:21.947Z","service":"test","event":"bridge.decision_ignored","decisionId":"decision-ticket-573684-21-1796445921930","taskId":"f0569f9b-27a0-4586-990e-c43d47906d67","conversationId":"0a072f41-9943-4279-ae34-c29bab659061","messageId":"1efcace9-0a2b-4868-a28c-d7895c9347fc","routedTo":null,"leaseId":null,"leaseSettled":null,"leaseDetail":null,"msg":"closed the ignored admission; its execution generation stays occupied unless released"}
 
 stdout | test/integration/operations.integration.test.ts > M4 task operations, reconciliation and GitHub import on real PostgreSQL > does not let an import notice block the ignored admission
-{"level":"warn","time":"2026-12-05T04:12:27.999Z","service":"test","event":"bridge.import_duplicate","bridgeEvent":"ticket-imported:ticket-543887-22-1796443947983:duplicate","ticketId":"second-ticket-ticket-543887-22-1796443947983","existingTicketId":"ticket-543887-22-1796443947983","taskId":"4461a7b6-a3ae-4783-9eeb-f2eaa51bfbea","msg":"ignored a duplicate GitHub ticket for an active Work task"}
+{"level":"warn","time":"2026-12-05T04:45:21.966Z","service":"test","event":"bridge.import_duplicate","bridgeEvent":"ticket-imported:ticket-573684-22-1796445921950:duplicate","ticketId":"second-ticket-ticket-573684-22-1796445921950","existingTicketId":"ticket-573684-22-1796445921950","taskId":"d1bd7cbf-842a-4c60-a2ab-280ee0cf241a","msg":"ignored a duplicate GitHub ticket for an active Work task"}
 
 stdout | test/integration/operations.integration.test.ts > M4 task operations, reconciliation and GitHub import on real PostgreSQL > does not let an import notice block the ignored admission
-{"level":"info","time":"2026-12-05T04:12:28.000Z","service":"test","event":"bridge.import_duplicate_queued","bridgeEvent":"ticket-imported:ticket-543887-22-1796443947983:duplicate","ticketId":"second-ticket-ticket-543887-22-1796443947983","msg":"queued a duplicate runtime ticket for a durable pause"}
+{"level":"info","time":"2026-12-05T04:45:21.967Z","service":"test","event":"bridge.import_duplicate_queued","bridgeEvent":"ticket-imported:ticket-573684-22-1796445921950:duplicate","ticketId":"second-ticket-ticket-573684-22-1796445921950","msg":"queued a duplicate runtime ticket for a durable pause"}
 
 stdout | test/integration/operations.integration.test.ts > M4 task operations, reconciliation and GitHub import on real PostgreSQL > does not let an import notice block the ignored admission
-{"level":"info","time":"2026-12-05T04:12:28.006Z","service":"test","event":"bridge.decision_ignored","decisionId":"decision-ticket-543887-22-1796443947983","taskId":"4461a7b6-a3ae-4783-9eeb-f2eaa51bfbea","conversationId":"ed563c8e-b39d-4cae-85c7-4436e79d5681","messageId":"a7a50f84-fa4b-4ea7-81dd-df680957d11a","routedTo":null,"leaseId":null,"leaseSettled":null,"leaseDetail":null,"msg":"closed the ignored admission; its execution generation stays occupied unless released"}
+{"level":"info","time":"2026-12-05T04:45:21.972Z","service":"test","event":"bridge.decision_ignored","decisionId":"decision-ticket-573684-22-1796445921950","taskId":"d1bd7cbf-842a-4c60-a2ab-280ee0cf241a","conversationId":"9d6f1751-dd94-43af-bbc8-06f1bd707b8c","messageId":"1e5ddf50-91fa-4d3c-8751-ff9487b7630a","routedTo":null,"leaseId":null,"leaseSettled":null,"leaseDetail":null,"msg":"closed the ignored admission; its execution generation stays occupied unless released"}
 
 stdout | test/integration/operations.integration.test.ts > M4 task operations, reconciliation and GitHub import on real PostgreSQL > closes a batched ignore decision covering every pending message
-{"level":"info","time":"2026-12-05T04:12:28.027Z","service":"test","event":"bridge.decision_ignored","decisionId":"decision-ticket-543887-23-1796443948009","taskId":"45c00fd8-5957-427a-8c11-d9b42cfb4613","conversationId":"a264fbf4-6961-40a7-8326-b0055acf26e2","messageId":"73098bef-254c-4e00-8f7a-ccbe10a0884a","routedTo":null,"leaseId":null,"leaseSettled":null,"leaseDetail":null,"msg":"closed the ignored admission; its execution generation stays occupied unless released"}
+{"level":"info","time":"2026-12-05T04:45:21.990Z","service":"test","event":"bridge.decision_ignored","decisionId":"decision-ticket-573684-23-1796445921974","taskId":"10b365e1-147b-4655-b336-d33f99c5d93b","conversationId":"d0d5e517-3044-4ac7-bdd0-f7fa03df4eaf","messageId":"a7fa4eac-4f86-466c-8894-dd85aafdd1a5","routedTo":null,"leaseId":null,"leaseSettled":null,"leaseDetail":null,"msg":"closed the ignored admission; its execution generation stays occupied unless released"}
 
 stdout | test/integration/operations.integration.test.ts > M4 task operations, reconciliation and GitHub import on real PostgreSQL > keeps a batch pending when an uncovered newer input exists
-{"level":"info","time":"2026-12-05T04:12:28.055Z","service":"test","event":"bridge.decision_ignored","decisionId":"decision-ticket-543887-24-1796443948029","taskId":"8e44aa05-ead2-400e-a884-57abb9bb9847","conversationId":"a1907640-345b-46be-8651-b482b9561e57","messageId":"515868ab-915f-41fd-99ce-64b42da7a17b","routedTo":null,"leaseId":null,"leaseSettled":null,"leaseDetail":null,"msg":"closed the ignored admission; its execution generation stays occupied unless released"}
+{"level":"info","time":"2026-12-05T04:45:22.034Z","service":"test","event":"bridge.decision_ignored","decisionId":"decision-ticket-573684-24-1796445921992","taskId":"a1397f1f-b888-4075-80e2-1e3ca89390ca","conversationId":"780a0622-4d45-4ae8-92af-68ef0a171154","messageId":"524557ed-0e6d-4241-924d-2546a2bbfc45","routedTo":null,"leaseId":null,"leaseSettled":null,"leaseDetail":null,"msg":"closed the ignored admission; its execution generation stays occupied unless released"}
 
 stdout | test/integration/operations.integration.test.ts > M4 task operations, reconciliation and GitHub import on real PostgreSQL > closes its own admission while that message delivery is still delivering
-{"level":"info","time":"2026-12-05T04:12:28.072Z","service":"test","event":"bridge.decision_ignored","decisionId":"decision-ticket-543887-25-1796443948057","taskId":"5bbaa995-ab1a-4035-b752-2ce03a83239a","conversationId":"8b44b1b6-2e7e-46ea-8993-9fe0c989f442","messageId":"35ff7ee4-55f7-43db-bef8-5554269bc88b","routedTo":null,"leaseId":null,"leaseSettled":null,"leaseDetail":null,"msg":"closed the ignored admission; its execution generation stays occupied unless released"}
+{"level":"info","time":"2026-12-05T04:45:22.050Z","service":"test","event":"bridge.decision_ignored","decisionId":"decision-ticket-573684-25-1796445922036","taskId":"72d28105-a66b-4449-b8f4-0f25f485cbed","conversationId":"e7d37d1f-389d-4df8-8bc5-bddd33daa74e","messageId":"477a7e4c-3f79-4231-9c1f-d261b3479fbf","routedTo":null,"leaseId":null,"leaseSettled":null,"leaseDetail":null,"msg":"closed the ignored admission; its execution generation stays occupied unless released"}
 
 stdout | test/integration/operations.integration.test.ts > M4 task operations, reconciliation and GitHub import on real PostgreSQL > rejects a later API acceptance after an ignored decision commits first
-{"level":"info","time":"2026-12-05T04:12:28.217Z","service":"test","event":"bridge.decision_ignored","decisionId":"decision-ticket-543887-27-1796443948201","taskId":"ebee1817-faa8-4530-8f71-49b3c280dccc","conversationId":"ef68d09e-7f5b-432d-8883-d92b088db0bf","messageId":"9eb15176-2474-42fa-8e09-e72bf9bd421c","routedTo":null,"leaseId":null,"leaseSettled":null,"leaseDetail":null,"msg":"closed the ignored admission; its execution generation stays occupied unless released"}
+{"level":"info","time":"2026-12-05T04:45:22.190Z","service":"test","event":"bridge.decision_ignored","decisionId":"decision-ticket-573684-27-1796445922179","taskId":"28ce8903-7dcd-4a7c-996f-24b154efb44d","conversationId":"bef0c2d1-1aa0-4f23-8fc9-dc5a37830229","messageId":"b9a6b709-042a-403d-bedc-c2b570624efa","routedTo":null,"leaseId":null,"leaseSettled":null,"leaseDetail":null,"msg":"closed the ignored admission; its execution generation stays occupied unless released"}
 
 stdout | test/integration/operations.integration.test.ts > M4 task operations, reconciliation and GitHub import on real PostgreSQL > keeps one task when the same requirement arrives with a different GitHub ticket
-{"level":"warn","time":"2026-12-05T04:12:28.352Z","service":"test","event":"bridge.import_duplicate","bridgeEvent":"ticket-imported:github-ticket-99","ticketId":"github-ticket-99","existingTicketId":"ticket-543887-29-1796443948340","taskId":"a12ccb19-9e14-446e-880f-c99ba3c69084","msg":"ignored a duplicate GitHub ticket for an active Work task"}
+{"level":"warn","time":"2026-12-05T04:45:22.332Z","service":"test","event":"bridge.import_duplicate","bridgeEvent":"ticket-imported:github-ticket-99","ticketId":"github-ticket-99","existingTicketId":"ticket-573684-29-1796445922323","taskId":"4821a110-7790-4e20-ab12-ba31fadaf9b0","msg":"ignored a duplicate GitHub ticket for an active Work task"}
 
 stdout | test/integration/operations.integration.test.ts > M4 task operations, reconciliation and GitHub import on real PostgreSQL > keeps one task when the same requirement arrives with a different GitHub ticket
-{"level":"info","time":"2026-12-05T04:12:28.353Z","service":"test","event":"bridge.import_duplicate_queued","bridgeEvent":"ticket-imported:github-ticket-99","ticketId":"github-ticket-99","msg":"queued a duplicate runtime ticket for a durable pause"}
+{"level":"info","time":"2026-12-05T04:45:22.333Z","service":"test","event":"bridge.import_duplicate_queued","bridgeEvent":"ticket-imported:github-ticket-99","ticketId":"github-ticket-99","msg":"queued a duplicate runtime ticket for a durable pause"}
 
 stdout | test/integration/operations.integration.test.ts > M4 task operations, reconciliation and GitHub import on real PostgreSQL > does not claim a Web conversation for a different issue number
-{"level":"info","time":"2026-12-05T04:12:28.405Z","service":"test","event":"bridge.ticket_imported","bridgeEvent":"ticket-imported:github-ticket-issue-1","ticketId":"github-ticket-issue-1","externalId":"github:1","isPr":false,"number":1,"msg":"imported a GitHub-origin ticket into Work"}
+{"level":"info","time":"2026-12-05T04:45:22.364Z","service":"test","event":"bridge.ticket_imported","bridgeEvent":"ticket-imported:github-ticket-issue-1","ticketId":"github-ticket-issue-1","externalId":"github:1","isPr":false,"number":1,"msg":"imported a GitHub-origin ticket into Work"}
 
 stdout | test/integration/operations.integration.test.ts > M4 task operations, reconciliation and GitHub import on real PostgreSQL > claims a Web conversation that already contains the GitHub requirement URL
-{"level":"warn","time":"2026-12-05T04:12:28.421Z","service":"test","event":"bridge.import_duplicate","bridgeEvent":"ticket-imported:github-ticket-web-42","ticketId":"github-ticket-web-42","existingTicketId":"ticket-543887-31-1796443948409","taskId":"60428236-5f3f-438a-8868-4f88273480d2","msg":"ignored a duplicate GitHub ticket for an active Work task"}
+{"level":"warn","time":"2026-12-05T04:45:22.378Z","service":"test","event":"bridge.import_duplicate","bridgeEvent":"ticket-imported:github-ticket-web-42","ticketId":"github-ticket-web-42","existingTicketId":"ticket-573684-31-1796445922367","taskId":"0b813fa2-ad87-4e6c-9d1a-c0443441fe61","msg":"ignored a duplicate GitHub ticket for an active Work task"}
 
 stdout | test/integration/operations.integration.test.ts > M4 task operations, reconciliation and GitHub import on real PostgreSQL > claims a Web conversation that already contains the GitHub requirement URL
-{"level":"info","time":"2026-12-05T04:12:28.422Z","service":"test","event":"bridge.import_duplicate_queued","bridgeEvent":"ticket-imported:github-ticket-web-42","ticketId":"github-ticket-web-42","msg":"queued a duplicate runtime ticket for a durable pause"}
+{"level":"info","time":"2026-12-05T04:45:22.378Z","service":"test","event":"bridge.import_duplicate_queued","bridgeEvent":"ticket-imported:github-ticket-web-42","ticketId":"github-ticket-web-42","msg":"queued a duplicate runtime ticket for a durable pause"}
 
 stdout | test/integration/operations.integration.test.ts > M4 task operations, reconciliation and GitHub import on real PostgreSQL > leaves both members’ private imports untouched when a shared import has no trusted mapping
-{"level":"info","time":"2026-12-05T04:12:28.441Z","service":"test","event":"bridge.import_unmapped_shared","bridgeEvent":"ticket-imported:shared-unattributed","ticketId":"shared-unattributed-ticket","repositoryId":"a320367f-ada8-40c0-8d62-1f69e4c91f9f","msg":"skipped a shared-repository import without a trusted owner mapping"}
+{"level":"info","time":"2026-12-05T04:45:22.394Z","service":"test","event":"bridge.import_unmapped_shared","bridgeEvent":"ticket-imported:shared-unattributed","ticketId":"shared-unattributed-ticket","repositoryId":"c38ef40a-56ff-4fb8-8dd6-896c02b8355f","msg":"skipped a shared-repository import without a trusted owner mapping"}
 
 stdout | test/integration/operations.integration.test.ts > M4 task operations, reconciliation and GitHub import on real PostgreSQL > leaves both members’ private imports untouched when a shared import has no trusted mapping
-{"level":"info","time":"2026-12-05T04:12:28.449Z","service":"test","event":"bridge.import_unmapped_shared","bridgeEvent":"ticket-imported:shared-self-claimed-member","ticketId":"shared-self-claimed-ticket","repositoryId":"a320367f-ada8-40c0-8d62-1f69e4c91f9f","msg":"skipped a shared-repository import without a trusted owner mapping"}
+{"level":"info","time":"2026-12-05T04:45:22.402Z","service":"test","event":"bridge.import_unmapped_shared","bridgeEvent":"ticket-imported:shared-self-claimed-member","ticketId":"shared-self-claimed-ticket","repositoryId":"c38ef40a-56ff-4fb8-8dd6-896c02b8355f","msg":"skipped a shared-repository import without a trusted owner mapping"}
 
 stdout | test/integration/operations.integration.test.ts > M4 task operations, reconciliation and GitHub import on real PostgreSQL > leaves both members’ private imports untouched when a shared import has no trusted mapping
-{"level":"info","time":"2026-12-05T04:12:28.451Z","service":"test","event":"bridge.import_unmapped_shared","bridgeEvent":"ticket-imported:shared-disabled-owner","ticketId":"shared-disabled-ticket","repositoryId":"a320367f-ada8-40c0-8d62-1f69e4c91f9f","msg":"skipped a shared-repository import without a trusted owner mapping"}
+{"level":"info","time":"2026-12-05T04:45:22.403Z","service":"test","event":"bridge.import_unmapped_shared","bridgeEvent":"ticket-imported:shared-disabled-owner","ticketId":"shared-disabled-ticket","repositoryId":"c38ef40a-56ff-4fb8-8dd6-896c02b8355f","msg":"skipped a shared-repository import without a trusted owner mapping"}
 
 stdout | test/integration/operations.integration.test.ts > M4 task operations, reconciliation and GitHub import on real PostgreSQL > leaves both members’ private imports untouched when a shared import has no trusted mapping
-{"level":"info","time":"2026-12-05T04:12:28.452Z","service":"test","event":"bridge.import_unmapped_shared","bridgeEvent":"ticket-imported:shared-unknown-owner","ticketId":"shared-unknown-ticket","repositoryId":"a320367f-ada8-40c0-8d62-1f69e4c91f9f","msg":"skipped a shared-repository import without a trusted owner mapping"}
+{"level":"info","time":"2026-12-05T04:45:22.404Z","service":"test","event":"bridge.import_unmapped_shared","bridgeEvent":"ticket-imported:shared-unknown-owner","ticketId":"shared-unknown-ticket","repositoryId":"c38ef40a-56ff-4fb8-8dd6-896c02b8355f","msg":"skipped a shared-repository import without a trusted owner mapping"}
 
 stdout | test/integration/operations.integration.test.ts > M4 task operations, reconciliation and GitHub import on real PostgreSQL > returns the duplicate ticket id and persists a pause even when the first pause fails
-{"level":"warn","time":"2026-12-05T04:12:28.477Z","service":"test","event":"bridge.import_duplicate","bridgeEvent":"ticket-imported:github-ticket-dup","ticketId":"github-ticket-dup","existingTicketId":"ticket-543887-32-1796443948469","taskId":"9cd944fe-df5b-48cb-9ffc-b8a0332ee199","msg":"ignored a duplicate GitHub ticket for an active Work task"}
+{"level":"warn","time":"2026-12-05T04:45:22.420Z","service":"test","event":"bridge.import_duplicate","bridgeEvent":"ticket-imported:github-ticket-dup","ticketId":"github-ticket-dup","existingTicketId":"ticket-573684-32-1796445922414","taskId":"ff213d28-4d06-49ed-9b72-125767b037d3","msg":"ignored a duplicate GitHub ticket for an active Work task"}
 
 stdout | test/integration/operations.integration.test.ts > M4 task operations, reconciliation and GitHub import on real PostgreSQL > returns the duplicate ticket id and persists a pause even when the first pause fails
-{"level":"warn","time":"2026-12-05T04:12:28.485Z","service":"test","event":"bridge.import_duplicate","bridgeEvent":"ticket-imported:github-ticket-dup","ticketId":"github-ticket-dup","existingTicketId":"ticket-543887-32-1796443948469","taskId":"9cd944fe-df5b-48cb-9ffc-b8a0332ee199","msg":"ignored a duplicate GitHub ticket for an active Work task"}
+{"level":"warn","time":"2026-12-05T04:45:22.427Z","service":"test","event":"bridge.import_duplicate","bridgeEvent":"ticket-imported:github-ticket-dup","ticketId":"github-ticket-dup","existingTicketId":"ticket-573684-32-1796445922414","taskId":"ff213d28-4d06-49ed-9b72-125767b037d3","msg":"ignored a duplicate GitHub ticket for an active Work task"}
 
 stdout | test/integration/operations.integration.test.ts > M4 task operations, reconciliation and GitHub import on real PostgreSQL > returns the duplicate ticket id and persists a pause even when the first pause fails
-{"level":"info","time":"2026-12-05T04:12:28.485Z","service":"test","event":"bridge.import_duplicate_queued","bridgeEvent":"ticket-imported:github-ticket-dup","ticketId":"github-ticket-dup","msg":"queued a duplicate runtime ticket for a durable pause"}
+{"level":"info","time":"2026-12-05T04:45:22.427Z","service":"test","event":"bridge.import_duplicate_queued","bridgeEvent":"ticket-imported:github-ticket-dup","ticketId":"github-ticket-dup","msg":"queued a duplicate runtime ticket for a durable pause"}
 
 stdout | test/integration/operations.integration.test.ts > M4 task operations, reconciliation and GitHub import on real PostgreSQL > returns the duplicate ticket id and persists a pause even when the first pause fails
-{"level":"info","time":"2026-12-05T04:12:28.499Z","service":"test","event":"duplicate.paused","ticketId":"github-ticket-dup","msg":"duplicate runtime ticket paused"}
+{"level":"info","time":"2026-12-05T04:45:22.440Z","service":"test","event":"duplicate.paused","ticketId":"github-ticket-dup","msg":"duplicate runtime ticket paused"}
 
 stdout | test/integration/operations.integration.test.ts > M4 task operations, reconciliation and GitHub import on real PostgreSQL > recovers a duplicate pause left in flight by a restart
-{"level":"info","time":"2026-12-05T04:12:28.512Z","service":"test","event":"duplicate.paused","ticketId":"github-ticket-restart","msg":"duplicate runtime ticket paused"}
+{"level":"info","time":"2026-12-05T04:45:22.453Z","service":"test","event":"duplicate.paused","ticketId":"github-ticket-restart","msg":"duplicate runtime ticket paused"}
 
 stdout | test/integration/operations.integration.test.ts > M4 task operations, reconciliation and GitHub import on real PostgreSQL > reconciles a running task from a paused snapshot and blocks one the runtime cannot confirm
-{"level":"info","time":"2026-12-05T04:12:28.579Z","service":"test","event":"reconcile.task","taskId":"641b27b1-9ba0-44f1-83f1-ddb99c534690","previous":"running","state":"stopped","contradictory":false,"msg":"reconciled a task with its runtime ticket"}
+{"level":"info","time":"2026-12-05T04:45:22.527Z","service":"test","event":"reconcile.task","taskId":"4bfa9e14-eb06-4e26-8d12-5bd6491df42c","previous":"running","state":"stopped","contradictory":false,"msg":"reconciled a task with its runtime ticket"}
 
 stdout | test/integration/operations.integration.test.ts > M4 task operations, reconciliation and GitHub import on real PostgreSQL > reconciles a running task from a paused snapshot and blocks one the runtime cannot confirm
-{"level":"info","time":"2026-12-05T04:12:28.589Z","service":"test","event":"reconcile.task","taskId":"36dee320-10bd-4561-a45e-edec8f3454c6","previous":"running","state":"blocked","contradictory":false,"msg":"reconciled a task with its runtime ticket"}
+{"level":"info","time":"2026-12-05T04:45:22.536Z","service":"test","event":"reconcile.task","taskId":"42e05aed-f1c1-45ff-9382-535111e3fb14","previous":"running","state":"blocked","contradictory":false,"msg":"reconciled a task with its runtime ticket"}
 
 stdout | test/integration/operations.integration.test.ts > M4 task operations, reconciliation and GitHub import on real PostgreSQL > reconciles a running task from a paused snapshot and blocks one the runtime cannot confirm
-{"level":"warn","time":"2026-12-05T04:12:28.595Z","service":"test","event":"reconcile.unconfirmed","taskId":"d6973460-2ef2-480c-b20e-a65a083610a6","error":"ticket not found","msg":"the runtime could not confirm this task; it is blocked instead of guessed"}
+{"level":"warn","time":"2026-12-05T04:45:22.540Z","service":"test","event":"reconcile.unconfirmed","taskId":"d3423784-e7a1-47b0-8936-f2aa29712055","error":"ticket not found","msg":"the runtime could not confirm this task; it is blocked instead of guessed"}
 
 stdout | test/integration/operations.integration.test.ts > M4 task operations, reconciliation and GitHub import on real PostgreSQL > checks a failed stop again for the original operation and settles it atomically
-{"level":"info","time":"2026-12-05T04:12:28.615Z","service":"test","event":"operation.sent","operationId":"8941d9c4-6e0a-4c1b-8aeb-2154eb2275c0","taskId":"d9dc30e0-e5d5-4276-97be-06788c673f01","kind":"pause","runtimeState":"queued","leaseId":null,"fencingToken":null,"msg":"runtime accepted the task operation"}
+{"level":"info","time":"2026-12-05T04:45:22.560Z","service":"test","event":"operation.sent","operationId":"f15e54f8-920f-4614-a211-99d42bb98165","taskId":"b8a36a2e-73fe-4469-be06-ac78c2646492","kind":"pause","runtimeState":"queued","leaseId":null,"fencingToken":null,"msg":"runtime accepted the task operation"}
 
 stdout | test/integration/operations.integration.test.ts > M4 task operations, reconciliation and GitHub import on real PostgreSQL > checks a failed stop again for the original operation and settles it atomically
-{"level":"info","time":"2026-12-05T04:12:28.625Z","service":"test","event":"operation.settled","operationId":"8941d9c4-6e0a-4c1b-8aeb-2154eb2275c0","taskId":"d9dc30e0-e5d5-4276-97be-06788c673f01","kind":"pause","state":"succeeded","taskState":"stopped","msg":"task operation settled"}
+{"level":"info","time":"2026-12-05T04:45:22.570Z","service":"test","event":"operation.settled","operationId":"f15e54f8-920f-4614-a211-99d42bb98165","taskId":"b8a36a2e-73fe-4469-be06-ac78c2646492","kind":"pause","state":"succeeded","taskState":"stopped","msg":"task operation settled"}
 
 stdout | test/integration/operations.integration.test.ts > M4 task operations, reconciliation and GitHub import on real PostgreSQL > keeps a stop check whose evidence names another generation blocked and holds the lease
-{"level":"info","time":"2026-12-05T04:12:28.648Z","service":"test","event":"operation.sent","operationId":"eaeb1329-a64f-4d5e-8a98-dc10a0655b3b","taskId":"22fb9690-0ff6-43ef-967f-9285ce89b3b1","kind":"pause","runtimeState":"queued","leaseId":null,"fencingToken":null,"msg":"runtime accepted the task operation"}
+{"level":"info","time":"2026-12-05T04:45:22.590Z","service":"test","event":"operation.sent","operationId":"5ec3bb76-fb54-46de-975e-d0e228c5fc54","taskId":"2d9d80e2-3bfe-4d5f-a89f-2be718ccab89","kind":"pause","runtimeState":"queued","leaseId":null,"fencingToken":null,"msg":"runtime accepted the task operation"}
 
 stdout | test/integration/operations.integration.test.ts > M4 task operations, reconciliation and GitHub import on real PostgreSQL > keeps a stop check whose evidence names another generation blocked and holds the lease
-{"level":"info","time":"2026-12-05T04:12:28.660Z","service":"test","event":"operation.settled","operationId":"eaeb1329-a64f-4d5e-8a98-dc10a0655b3b","taskId":"22fb9690-0ff6-43ef-967f-9285ce89b3b1","kind":"pause","state":"succeeded","taskState":"blocked","msg":"task operation settled"}
+{"level":"info","time":"2026-12-05T04:45:22.599Z","service":"test","event":"operation.settled","operationId":"5ec3bb76-fb54-46de-975e-d0e228c5fc54","taskId":"2d9d80e2-3bfe-4d5f-a89f-2be718ccab89","kind":"pause","state":"succeeded","taskState":"blocked","msg":"task operation settled"}
 
 stdout | test/integration/operations.integration.test.ts > M4 task operations, reconciliation and GitHub import on real PostgreSQL > does not send a stop check the runtime does not support
-{"level":"warn","time":"2026-12-05T04:12:28.682Z","service":"test","event":"operation.pause_recheck_problem","operationId":"201db2dc-93f2-4a6c-b271-481c1496ce55","taskId":"b9a904a2-7f92-4697-88f7-667eaabbcd85","message":"The runtime does not support checking a failed stop again; upgrade it before this task can recover","nextStep":"runtime-upgrade","msg":"a failed stop check could not be sent; the blocked placeholder is kept"}
+{"level":"warn","time":"2026-12-05T04:45:22.621Z","service":"test","event":"operation.pause_recheck_problem","operationId":"7e4fd9e4-c53c-49e3-ae26-15dc9d03d6d1","taskId":"318fb5c4-17c5-4a40-b598-5e709ffe4911","message":"The runtime does not support checking a failed stop again; upgrade it before this task can recover","nextStep":"runtime-upgrade","msg":"a failed stop check could not be sent; the blocked placeholder is kept"}
 
- ✓ test/integration/operations.integration.test.ts (40 tests) 2138ms
+ ✓ test/integration/operations.integration.test.ts (40 tests) 2034ms
 stdout | test/integration/dispatcher.integration.test.ts > dispatcher delivery and Bridge event catch-up on real PostgreSQL > retries a transient delivery with the same trigger id
-{"level":"warn","time":"2026-12-05T04:12:30.641Z","service":"test","event":"delivery.retry","messageId":"d0f8e027-e7f3-451a-a67b-6ee10b3fd69c","attempt":1,"delayMs":1000,"error":"retry","msg":"delivery failed; the same trigger will be retried"}
+{"level":"warn","time":"2026-12-05T04:45:24.705Z","service":"test","event":"delivery.retry","messageId":"83a7b53e-29d3-4116-a6b7-80e2425af5e4","attempt":1,"delayMs":1000,"error":"retry","msg":"delivery failed; the same trigger will be retried"}
 
 stdout | test/integration/dispatcher.integration.test.ts > dispatcher delivery and Bridge event catch-up on real PostgreSQL > retries a transient delivery with the same trigger id
-{"level":"info","time":"2026-12-05T04:12:30.672Z","service":"test","event":"delivery.delivered","messageId":"d0f8e027-e7f3-451a-a67b-6ee10b3fd69c","conversationId":"f739c8c5-bba5-4a4b-9467-eedd39b78298","result":"duplicate","attempt":2,"msg":"runtime accepted the trigger"}
+{"level":"info","time":"2026-12-05T04:45:24.732Z","service":"test","event":"delivery.delivered","messageId":"83a7b53e-29d3-4116-a6b7-80e2425af5e4","conversationId":"8a61ae98-7938-4170-86a6-244f6896e929","result":"duplicate","attempt":2,"msg":"runtime accepted the trigger"}
 
 stdout | test/integration/dispatcher.integration.test.ts > dispatcher delivery and Bridge event catch-up on real PostgreSQL > marks a filtered Trigger failed instead of delivered or read and creates no ticket
-{"level":"warn","time":"2026-12-05T04:12:30.793Z","service":"test","event":"delivery.filtered","messageId":"9a102346-a30b-42d0-9f37-bebf0a083dc3","conversationId":"7c427b3c-d536-473b-a3de-1afc1ce7c6ea","msg":"runtime filtered the trigger"}
+{"level":"warn","time":"2026-12-05T04:45:24.874Z","service":"test","event":"delivery.filtered","messageId":"77ed0560-3550-475d-9d3d-367f32495bfb","conversationId":"8697f5f6-9321-44c8-84e9-3eb819077b66","msg":"runtime filtered the trigger"}
 
 stderr | test/integration/dispatcher.integration.test.ts > dispatcher delivery and Bridge event catch-up on real PostgreSQL > refuses to deliver an execution trigger when the runtime lacks admission capability
-{"level":"error","time":"2026-12-05T04:12:30.814Z","service":"test","event":"delivery.failed","messageId":"5a57651e-af6f-4d8e-a431-f2e73b1011ab","error":"runtime_admission_unsupported: refusing to execute on a runtime without admission support","msg":"delivery was rejected permanently"}
+{"level":"error","time":"2026-12-05T04:45:24.896Z","service":"test","event":"delivery.failed","messageId":"2c1004c2-e778-4094-8ff4-203776c287e7","error":"runtime_admission_unsupported: refusing to execute on a runtime without admission support","msg":"delivery was rejected permanently"}
 
 stdout | test/integration/dispatcher.integration.test.ts > dispatcher delivery and Bridge event catch-up on real PostgreSQL > reuses the persisted assignment identity when admission is replayed
-{"level":"info","time":"2026-12-05T04:12:30.839Z","service":"test","event":"admission.started","taskId":"23540ef5-a381-407e-9bec-b29e7d26a22c","leaseId":"999efadb-fbb2-4a14-a684-80f4e0be2c07","fencingToken":"4","msg":"admitted a pending GitHub ticket under the repository execution lease"}
+{"level":"info","time":"2026-12-05T04:45:24.922Z","service":"test","event":"admission.started","taskId":"b32ef8c6-2139-4e17-8d59-263ef07ae32b","leaseId":"740a1960-3c6e-455a-a630-df3af7d4e6f4","fencingToken":"4","msg":"admitted a pending GitHub ticket under the repository execution lease"}
 
 stdout | test/integration/dispatcher.integration.test.ts > dispatcher delivery and Bridge event catch-up on real PostgreSQL > reuses the persisted assignment identity when admission is replayed
-{"level":"info","time":"2026-12-05T04:12:30.858Z","service":"test","event":"admission.started","taskId":"23540ef5-a381-407e-9bec-b29e7d26a22c","leaseId":"999efadb-fbb2-4a14-a684-80f4e0be2c07","fencingToken":"4","msg":"admitted a pending GitHub ticket under the repository execution lease"}
+{"level":"info","time":"2026-12-05T04:45:24.939Z","service":"test","event":"admission.started","taskId":"b32ef8c6-2139-4e17-8d59-263ef07ae32b","leaseId":"740a1960-3c6e-455a-a630-df3af7d4e6f4","fencingToken":"4","msg":"admitted a pending GitHub ticket under the repository execution lease"}
 
 stdout | test/integration/dispatcher.integration.test.ts > dispatcher delivery and Bridge event catch-up on real PostgreSQL > binds the complete execution identity before a cold GitHub admission starts
 [cold-admission-red] ownership= {}
 
 stdout | test/integration/dispatcher.integration.test.ts > dispatcher delivery and Bridge event catch-up on real PostgreSQL > sends the lease admission with an admitted runtime and starts a pending GitHub ticket once
-{"level":"info","time":"2026-12-05T04:12:30.930Z","service":"test","event":"delivery.delivered","messageId":"66947dd3-a024-449e-9e5a-3c8e0cebca99","conversationId":"a57f6a48-dd71-4f99-9d8c-c8fe014c00b0","result":"stored","attempt":1,"msg":"runtime accepted the trigger"}
+{"level":"info","time":"2026-12-05T04:45:25.005Z","service":"test","event":"delivery.delivered","messageId":"f970ba67-aabb-4871-af34-a896ee6c0407","conversationId":"d8e04e77-c619-48bb-9cd9-2d9c5dd96420","result":"stored","attempt":1,"msg":"runtime accepted the trigger"}
 
 stdout | test/integration/dispatcher.integration.test.ts > dispatcher delivery and Bridge event catch-up on real PostgreSQL > sends the lease admission with an admitted runtime and starts a pending GitHub ticket once
-{"level":"info","time":"2026-12-05T04:12:30.949Z","service":"test","event":"admission.started","taskId":"08addfb9-bfac-4e28-8274-4f1e7f21b80e","leaseId":"f22c2be9-fb49-4ee4-a1be-41eae674fb6e","fencingToken":"5","msg":"admitted a pending GitHub ticket under the repository execution lease"}
+{"level":"info","time":"2026-12-05T04:45:25.027Z","service":"test","event":"admission.started","taskId":"b0785a03-54e8-457a-885b-7dd825c843b1","leaseId":"b3076af4-16a4-424c-b272-c213eaf52527","fencingToken":"5","msg":"admitted a pending GitHub ticket under the repository execution lease"}
 
 stdout | test/integration/dispatcher.integration.test.ts > dispatcher delivery and Bridge event catch-up on real PostgreSQL > keeps a launch pending while another execution owns the repository lease
-{"level":"warn","time":"2026-12-05T04:12:30.987Z","service":"test","event":"delivery.lease_wait","messageId":"19da87de-a926-4d7d-8348-f001ccdf08f5","refused":"held","waitingFor":"execution_slot","msg":"delivery waits for the repository execution lease"}
+{"level":"warn","time":"2026-12-05T04:45:25.055Z","service":"test","event":"delivery.lease_wait","messageId":"8a77a838-b64a-4635-aa9d-af9c86fa4ca3","refused":"held","waitingFor":"execution_slot","msg":"delivery waits for the repository execution lease"}
 
 stdout | test/integration/dispatcher.integration.test.ts > dispatcher delivery and Bridge event catch-up on real PostgreSQL > delivers text-only and records the undelivered attachments when the runtime has no capability
-{"level":"info","time":"2026-12-05T04:12:31.021Z","service":"test","event":"delivery.delivered","messageId":"2e209203-6d3d-49f8-a753-e083c908f93c","conversationId":"929bc575-a921-41bb-b7f7-1f9e4cde64f4","result":"stored","attempt":1,"msg":"runtime accepted the trigger"}
+{"level":"info","time":"2026-12-05T04:45:25.091Z","service":"test","event":"delivery.delivered","messageId":"b3e55d7a-8d6d-44a7-8c1e-c86a8e09a091","conversationId":"ea135a52-f107-4cb3-b73f-3f334ec95148","result":"stored","attempt":1,"msg":"runtime accepted the trigger"}
 
 stdout | test/integration/dispatcher.integration.test.ts > dispatcher delivery and Bridge event catch-up on real PostgreSQL > sends attachment metadata only, for image and text, when the runtime declares the capability
-{"level":"info","time":"2026-12-05T04:12:31.062Z","service":"test","event":"delivery.delivered","messageId":"89ec7820-797f-441e-83f7-5af1afe4d9df","conversationId":"006f81cb-d5fb-4ced-be89-e72b775cc02c","result":"stored","attempt":1,"msg":"runtime accepted the trigger"}
+{"level":"info","time":"2026-12-05T04:45:25.130Z","service":"test","event":"delivery.delivered","messageId":"657e8f91-05ee-4fab-8ef9-24f21f9f03d8","conversationId":"ec5172e1-ccb9-425c-ac28-6b2bb07f3a6c","result":"stored","attempt":1,"msg":"runtime accepted the trigger"}
 
- ✓ test/integration/decision-lease.integration.test.ts (15 tests) 11929ms
-   ✓ ignored admission settles its execution generation on real PostgreSQL > settles the unstarted generation and frees the repository slot for the next task  915ms
-   ✓ ignored admission settles its execution generation on real PostgreSQL > keeps the task, reservation and lease when one named message has no delivery  819ms
-   ✓ ignored admission settles its execution generation on real PostgreSQL > keeps the task, reservation and lease when a named delivery has no fencing token  809ms
-   ✓ ignored admission settles its execution generation on real PostgreSQL > keeps the admission when deliveries on the same lease disagree about the fence  823ms
-   ✓ ignored admission settles its execution generation on real PostgreSQL > reaches the same refusal when the same conflicting evidence arrives in another order  837ms
-   ✓ ignored admission settles its execution generation on real PostgreSQL > applies the same settlement to a routed decision and keeps its handoff target  764ms
-   ✓ ignored admission settles its execution generation on real PostgreSQL > leaves the new generation alone when a late ignored receipt names the old one  711ms
-   ✓ ignored admission settles its execution generation on real PostgreSQL > keeps the generation and records why when a runtime ticket may have executed  692ms
-   ✓ ignored admission settles its execution generation on real PostgreSQL > keeps the generation when a worker already claimed the reservation  849ms
-   ✓ ignored admission settles its execution generation on real PostgreSQL > keeps the generation while a command is still queued on it  891ms
-   ✓ ignored admission settles its execution generation on real PostgreSQL > leaves the admission and generation open while another delivery is in flight  784ms
+ ✓ test/integration/decision-lease.integration.test.ts (15 tests) 11417ms
+   ✓ ignored admission settles its execution generation on real PostgreSQL > settles the unstarted generation and frees the repository slot for the next task  884ms
+   ✓ ignored admission settles its execution generation on real PostgreSQL > keeps the task, reservation and lease when one named message has no delivery  757ms
+   ✓ ignored admission settles its execution generation on real PostgreSQL > keeps the task, reservation and lease when a named delivery has no fencing token  782ms
+   ✓ ignored admission settles its execution generation on real PostgreSQL > keeps the admission when deliveries on the same lease disagree about the fence  715ms
+   ✓ ignored admission settles its execution generation on real PostgreSQL > reaches the same refusal when the same conflicting evidence arrives in another order  779ms
+   ✓ ignored admission settles its execution generation on real PostgreSQL > applies the same settlement to a routed decision and keeps its handoff target  779ms
+   ✓ ignored admission settles its execution generation on real PostgreSQL > leaves the new generation alone when a late ignored receipt names the old one  620ms
+   ✓ ignored admission settles its execution generation on real PostgreSQL > keeps the generation and records why when a runtime ticket may have executed  647ms
+   ✓ ignored admission settles its execution generation on real PostgreSQL > keeps the generation when a worker already claimed the reservation  741ms
+   ✓ ignored admission settles its execution generation on real PostgreSQL > keeps the generation while a command is still queued on it  811ms
+   ✓ ignored admission settles its execution generation on real PostgreSQL > leaves the admission and generation open while another delivery is in flight  757ms
    ✓ ignored admission settles its execution generation on real PostgreSQL > keeps the admission when the delivery fence disagrees with the locked lease row  722ms
-   ✓ ignored admission settles its execution generation on real PostgreSQL > settles once when two dispatchers apply the same ignored receipt together  736ms
-   ✓ ignored admission settles its execution generation on real PostgreSQL > settles a historical not_accepted admission that never created a runtime ticket  796ms
-   ✓ ignored admission settles its execution generation on real PostgreSQL > keeps a historical admission whose runtime ticket may have executed  780ms
- ✓ test/integration/dispatcher.integration.test.ts (13 tests) 1277ms
- ✓ test/integration/routing.integration.test.ts (15 tests) 12106ms
-   ✓ routed admission handoff on real PostgreSQL > never exposes or hands off a target task owned by another account  927ms
-   ✓ routed admission handoff on real PostgreSQL > resolves a late target and refuses it without exposing its id when the owner differs  824ms
-   ✓ routed admission handoff on real PostgreSQL > persists a routed decision, releases the source slot and admits the target  807ms
-   ✓ routed admission handoff on real PostgreSQL > sends the routed source conversation one Chinese completion notice from the target report  842ms
-   ✓ routed admission handoff on real PostgreSQL > does not let a historical PR artifact replace the current PR pointer  829ms
-   ✓ routed admission handoff on real PostgreSQL > reserves a later legitimate admission generation independently after the first lease ends  804ms
-   ✓ routed admission handoff on real PostgreSQL > sends the completion notice when the worker delivered and reported before handoff was recorded  667ms
-   ✓ routed admission handoff on real PostgreSQL > routes each report to its own assignment when an earlier report tick was skipped  828ms
-   ✓ routed admission handoff on real PostgreSQL > keeps delivery-proven assignment A when a late handoff sees assignment B  976ms
-   ✓ routed admission handoff on real PostgreSQL > does not send a completion notice for an old report before this rework was handed off and delivered  869ms
-   ✓ routed admission handoff on real PostgreSQL > keeps the empty PR check in the UPDATE so a report cannot overwrite a newer event  742ms
-   ✓ routed admission handoff on real PostgreSQL > keeps the concrete reason for an ordinary refusal and never wakes a target  747ms
-   ✓ routed admission handoff on real PostgreSQL > keeps a manually paused target paused and hands off after it resumes  732ms
-   ✓ routed admission handoff on real PostgreSQL > admits a waiting_input target whose old assignment has no live worker  808ms
-   ✓ routed admission handoff on real PostgreSQL > keeps the source not_accepted and records a failed handoff when the runtime refuses  701ms
- ✓ test/integration/reservations.integration.test.ts (6 tests) 1063ms
+   ✓ ignored admission settles its execution generation on real PostgreSQL > settles once when two dispatchers apply the same ignored receipt together  800ms
+   ✓ ignored admission settles its execution generation on real PostgreSQL > settles a historical not_accepted admission that never created a runtime ticket  839ms
+   ✓ ignored admission settles its execution generation on real PostgreSQL > keeps a historical admission whose runtime ticket may have executed  781ms
+ ✓ test/integration/dispatcher.integration.test.ts (13 tests) 1329ms
+ ✓ test/integration/routing.integration.test.ts (15 tests) 11625ms
+   ✓ routed admission handoff on real PostgreSQL > never exposes or hands off a target task owned by another account  891ms
+   ✓ routed admission handoff on real PostgreSQL > resolves a late target and refuses it without exposing its id when the owner differs  762ms
+   ✓ routed admission handoff on real PostgreSQL > persists a routed decision, releases the source slot and admits the target  777ms
+   ✓ routed admission handoff on real PostgreSQL > sends the routed source conversation one Chinese completion notice from the target report  730ms
+   ✓ routed admission handoff on real PostgreSQL > does not let a historical PR artifact replace the current PR pointer  792ms
+   ✓ routed admission handoff on real PostgreSQL > reserves a later legitimate admission generation independently after the first lease ends  765ms
+   ✓ routed admission handoff on real PostgreSQL > sends the completion notice when the worker delivered and reported before handoff was recorded  621ms
+   ✓ routed admission handoff on real PostgreSQL > routes each report to its own assignment when an earlier report tick was skipped  794ms
+   ✓ routed admission handoff on real PostgreSQL > keeps delivery-proven assignment A when a late handoff sees assignment B  792ms
+   ✓ routed admission handoff on real PostgreSQL > does not send a completion notice for an old report before this rework was handed off and delivered  849ms
+   ✓ routed admission handoff on real PostgreSQL > keeps the empty PR check in the UPDATE so a report cannot overwrite a newer event  715ms
+   ✓ routed admission handoff on real PostgreSQL > keeps the concrete reason for an ordinary refusal and never wakes a target  754ms
+   ✓ routed admission handoff on real PostgreSQL > keeps a manually paused target paused and hands off after it resumes  760ms
+   ✓ routed admission handoff on real PostgreSQL > admits a waiting_input target whose old assignment has no live worker  871ms
+   ✓ routed admission handoff on real PostgreSQL > keeps the source not_accepted and records a failed handoff when the runtime refuses  748ms
+ ✓ test/integration/reservations.integration.test.ts (6 tests) 1015ms
+ ✓ test/integration/restart-interrupted-reconcile.integration.test.ts (5 tests) 1082ms
 stdout | test/integration/recovery-review-ordered-fairness.integration.test.ts > execution reservation on real PostgreSQL > review recovery eventually reaches row 33 after earlier snapshot failures
 REVIEW_STARVATION {"calls":33,"targetState":"claimed"}
 
- ✓ test/integration/recovery-review-ordered-fairness.integration.test.ts (1 test) 1016ms
- ✓ test/integration/restart-interrupted-reconcile.integration.test.ts (5 tests) 1148ms
-stdout | test/integration/leases.integration.test.ts > repository execution lease on real PostgreSQL > adopts an expired lease only when the runtime confirms the same generation running
-{"level":"info","time":"2026-12-05T04:12:35.271Z","service":"test","event":"lease.adopted","repositoryId":"1b115c69-e793-4730-9415-5bd1e9f0c455","leaseId":"ba3c3373-1748-4dcf-beb9-6903f9e48ec6","runtimeState":"running","msg":"adopted the still-running execution under its existing fencing generation"}
+ ✓ test/integration/recovery-review-ordered-fairness.integration.test.ts (1 test) 923ms
+stdout | test/integration/delivery-exactly-once.integration.test.ts > delivery exactly-once on real PostgreSQL > keeps one delivery row and one effective delivery across 5 concurrent rounds
+DELIVERY_ROUNDS [{"round":1,"messageId":"53538617-4645-418e-ad6f-b1a7e20457e5","rows":1,"delivered":1,"attempts":0,"triggerIds":["workspace:53538617-4645-418e-ad6f-b1a7e20457e5"]},{"round":2,"messageId":"4491d4ff-1223-4d20-a665-56c0860d49ed","rows":1,"delivered":1,"attempts":0,"triggerIds":["workspace:4491d4ff-1223-4d20-a665-56c0860d49ed"]},{"round":3,"messageId":"f86ae116-d1b3-4194-8010-68d55cba503a","rows":1,"delivered":1,"attempts":0,"triggerIds":["workspace:f86ae116-d1b3-4194-8010-68d55cba503a"]},{"round":4,"messageId":"b45dd44e-b8bd-4fe2-b324-e93cf19490ac","rows":1,"delivered":1,"attempts":0,"triggerIds":["workspace:b45dd44e-b8bd-4fe2-b324-e93cf19490ac"]},{"round":5,"messageId":"25054750-8e4d-4ca8-91a1-e025e1a63a8a","rows":1,"delivered":1,"attempts":0,"triggerIds":["workspace:25054750-8e4d-4ca8-91a1-e025e1a63a8a"]}]
 
+stdout | test/integration/leases.integration.test.ts > repository execution lease on real PostgreSQL > adopts an expired lease only when the runtime confirms the same generation running
+{"level":"info","time":"2026-12-05T04:45:29.491Z","service":"test","event":"lease.adopted","repositoryId":"8a43fcbc-5cd4-4ed9-a70b-451f37588422","leaseId":"b0ef0447-b833-4ee0-84d0-30e0bc3b12e0","runtimeState":"running","msg":"adopted the still-running execution under its existing fencing generation"}
+
+ ✓ test/integration/delivery-exactly-once.integration.test.ts (1 test) 982ms
 stdout | test/integration/leases.integration.test.ts > repository execution lease on real PostgreSQL > refuses a replacement until the old execution is proven stopped, then fences a new generation
-{"level":"info","time":"2026-12-05T04:12:35.345Z","service":"test","event":"lease.adopted","repositoryId":"1b115c69-e793-4730-9415-5bd1e9f0c455","leaseId":"9a879984-74b7-4c2e-b8ec-3a68a44abffb","runtimeState":"running","msg":"adopted the still-running execution under its existing fencing generation"}
+{"level":"info","time":"2026-12-05T04:45:29.569Z","service":"test","event":"lease.adopted","repositoryId":"8a43fcbc-5cd4-4ed9-a70b-451f37588422","leaseId":"3aedea94-a794-47e9-92db-67437ffb3e32","runtimeState":"running","msg":"adopted the still-running execution under its existing fencing generation"}
 
 stdout | test/integration/recovery-review-multi-repository.integration.test.ts > execution reservation on real PostgreSQL > review recovery does not let another repository reset the scan
 REVIEW_SHARED_CURSOR {"calls":34,"otherSeen":true,"targetSeen":true,"state":"claimed"}
 
- ✓ test/integration/expired-reservation-projection.integration.test.ts (3 tests) 814ms
- ✓ test/integration/recovery-review-multi-repository.integration.test.ts (1 test) 945ms
- ✓ test/integration/leases.integration.test.ts (8 tests) 882ms
-stdout | test/integration/delivery-exactly-once.integration.test.ts > delivery exactly-once on real PostgreSQL > keeps one delivery row and one effective delivery across 5 concurrent rounds
-DELIVERY_ROUNDS [{"round":1,"messageId":"1f7f8a35-4e4f-4be1-96f5-7aa389333cf7","rows":1,"delivered":1,"attempts":0,"triggerIds":["workspace:1f7f8a35-4e4f-4be1-96f5-7aa389333cf7"]},{"round":2,"messageId":"0aa722e5-4625-4da6-a61c-31c641b47fd1","rows":1,"delivered":1,"attempts":0,"triggerIds":["workspace:0aa722e5-4625-4da6-a61c-31c641b47fd1"]},{"round":3,"messageId":"a290c9bb-f682-4aa3-a8b4-f2c530f0c9e7","rows":1,"delivered":1,"attempts":0,"triggerIds":["workspace:a290c9bb-f682-4aa3-a8b4-f2c530f0c9e7"]},{"round":4,"messageId":"a2a31d99-d1ee-42c7-a957-d900ca7fb2a2","rows":1,"delivered":1,"attempts":0,"triggerIds":["workspace:a2a31d99-d1ee-42c7-a957-d900ca7fb2a2"]},{"round":5,"messageId":"1beb3fc1-331f-4228-9b32-be3ffc4b4b7d","rows":1,"delivered":1,"attempts":0,"triggerIds":["workspace:1beb3fc1-331f-4228-9b32-be3ffc4b4b7d"]}]
-
-stdout | test/integration/recovery-review-idempotent.integration.test.ts > execution reservation on real PostgreSQL > review recovery repeated identical supersession is idempotent
-REVIEW_REPEATED_SUPERSESSION {"before":{"version":1,"stop_evidence":{}},"after":{"version":1,"stop_evidence":{}}}
-
+ ✓ test/integration/recovery-review-multi-repository.integration.test.ts (1 test) 956ms
+ ✓ test/integration/leases.integration.test.ts (8 tests) 907ms
 stdout | test/integration/recovery-positive.integration.test.ts > execution reservation on real PostgreSQL > review recovery accepts a null-base GitHub snapshot on real PostgreSQL
 REVIEW_NULL_BASE_CLAIM claimed
-
- ✓ test/integration/delivery-exactly-once.integration.test.ts (1 test) 923ms
- ✓ test/integration/recovery-review-idempotent.integration.test.ts (1 test) 763ms
- ✓ test/integration/recovery-positive.integration.test.ts (4 tests) 826ms
-stdout | test/integration/recovery-review-repeat-catch.integration.test.ts > execution reservation on real PostgreSQL > review recovery does not rewrite identical claim failure
-REVIEW_REPEAT_CLAIM_FAILURE {"before":{"version":1,"stop_evidence":{"admissionRecovery":"generation_mismatch","admissionRecoveryError":"execution claim requires the current active lease generation for this repository"}},"after":{"version":1,"stop_evidence":{"admissionRecovery":"generation_mismatch","admissionRecoveryError":"execution claim requires the current active lease generation for this repository"}}}
 
 stdout | test/integration/recovery-race.integration.test.ts > execution reservation on real PostgreSQL > review recovery overwrites pause evidence after the snapshot wait
 REVIEW_PAUSE_EVIDENCE_AFTER_RECOVERY {"state":"stopped","stop_evidence":{"marker":"pause-evidence-written-during-snapshot","status":"proven"}}
 
- ✓ test/integration/recovery-review-repeat-catch.integration.test.ts (1 test) 770ms
- ✓ test/integration/recovery-projection-branches.integration.test.ts (3 tests) 751ms
- ✓ test/integration/recovery-race.integration.test.ts (4 tests) 786ms
+ ✓ test/integration/recovery-positive.integration.test.ts (4 tests) 864ms
+ ✓ test/integration/expired-reservation-projection.integration.test.ts (3 tests) 814ms
+ ✓ test/integration/recovery-race.integration.test.ts (4 tests) 783ms
+stdout | test/integration/recovery-review-repeat-catch.integration.test.ts > execution reservation on real PostgreSQL > review recovery does not rewrite identical claim failure
+REVIEW_REPEAT_CLAIM_FAILURE {"before":{"version":1,"stop_evidence":{"admissionRecovery":"generation_mismatch","admissionRecoveryError":"execution claim requires the current active lease generation for this repository"}},"after":{"version":1,"stop_evidence":{"admissionRecovery":"generation_mismatch","admissionRecoveryError":"execution claim requires the current active lease generation for this repository"}}}
+
+stdout | test/integration/recovery-review-idempotent.integration.test.ts > execution reservation on real PostgreSQL > review recovery repeated identical supersession is idempotent
+REVIEW_REPEATED_SUPERSESSION {"before":{"version":1,"stop_evidence":{}},"after":{"version":1,"stop_evidence":{}}}
+
+ ✓ test/integration/recovery-review-repeat-catch.integration.test.ts (1 test) 839ms
+ ✓ test/integration/recovery-review-idempotent.integration.test.ts (1 test) 827ms
+ ✓ test/integration/recovery-projection-branches.integration.test.ts (3 tests) 752ms
 stdout | test/integration/recovery-review-catch.integration.test.ts > execution reservation on real PostgreSQL > review recovery preserves pause evidence when claim fails after the snapshot wait
 REVIEW_PAUSE_EVIDENCE_AFTER_RECOVERY {"state":"stopped","stop_evidence":{"marker":"pause-evidence-written-during-snapshot","status":"proven"}}
 
 stdout | test/integration/recovery-review-clear.integration.test.ts > execution reservation on real PostgreSQL > review recovery clears its stale error after a successful claim
 REVIEW_SUCCESS_EVIDENCE {"stop_evidence":{"marker":"keep-proof","status":"proven"}}
 
- ✓ test/integration/recovery-review-catch.integration.test.ts (1 test) 747ms
- ✓ test/integration/recovery-review-clear.integration.test.ts (1 test) 723ms
- ✓ test/integration/publication-mapping.integration.test.ts (3 tests) 718ms
+ ✓ test/integration/recovery-review-catch.integration.test.ts (1 test) 776ms
+ ✓ test/integration/publication-mapping.integration.test.ts (3 tests) 775ms
+ ✓ test/integration/recovery-review-clear.integration.test.ts (1 test) 776ms
  ↓ test/integration/bridge-pause-resume.real.integration.test.ts (1 test | 1 skipped)
 
  Test Files  21 passed | 1 skipped (22)
       Tests  131 passed | 1 skipped (132)
-   Start at  12:12:16
-   Duration  25.10s (transform 1.71s, setup 0ms, collect 23.36s, tests 45.18s, environment 4ms, prepare 2.01s)
+   Start at  12:45:12
+   Duration  23.53s (transform 1.01s, setup 0ms, collect 20.23s, tests 44.14s, environment 6ms, prepare 1.80s)
 
 $ vitest run test/integration
 
  RUN  v3.2.7 /root/src/stage-three-publish-db142c02fc5a/apps/supervisor
 
- ✓ test/integration/settings-boundary.integration.test.ts (4 tests) 125ms
+ ✓ test/integration/settings-boundary.integration.test.ts (4 tests) 149ms
 
  Test Files  1 passed (1)
       Tests  4 passed (4)
-   Start at  12:12:42
-   Duration  1.01s (transform 381ms, setup 0ms, collect 625ms, tests 125ms, environment 0ms, prepare 77ms)
+   Start at  12:45:36
+   Duration  1.00s (transform 372ms, setup 0ms, collect 609ms, tests 149ms, environment 0ms, prepare 77ms)
 

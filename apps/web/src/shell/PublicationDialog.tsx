@@ -104,6 +104,7 @@ export function PublicationDialog({
   const submittedRef = useRef(false);
   const createdAtRef = useRef(usablePersisted?.createdAt ?? new Date().toISOString());
   const clientRequestId = useRef(usablePersisted?.clientRequestId ?? newRequestId());
+  const settleRef = useRef<(next: PublicationSummary) => void>(() => undefined);
 
   const settlePublication = (next: PublicationSummary) => {
     setPublication(next);
@@ -125,7 +126,16 @@ export function PublicationDialog({
       createdAt: createdAtRef.current,
       updatedAt: new Date().toISOString(),
     };
-    savePublicationRequest(ownerId, repository.id, record);
+    const previous = loadPublicationRequest(ownerId, repository.id, sourceId);
+    const unchanged =
+      previous &&
+      previous.state === record.state &&
+      previous.title === record.title &&
+      previous.body === record.body &&
+      previous.baseBranch === record.baseBranch &&
+      previous.model === record.model &&
+      previous.publicationId === record.publicationId;
+    if (!unchanged) savePublicationRequest(ownerId, repository.id, record);
     if (next.state === 'published' && sourceId === null) {
       // A direct snapshot is finished; the next requirement must get its own
       // request id and an empty draft instead of reopening the old success.
@@ -133,6 +143,7 @@ export function PublicationDialog({
       removeTaskDraft(ownerId, repository.id);
     }
   };
+  settleRef.current = settlePublication;
 
   // The private discussion may contain several confirmed rounds. The server
   // compiles all of them plus the Superagent conclusion; manual edits already in
@@ -188,21 +199,22 @@ export function PublicationDialog({
   // A refresh or a lost response: look for the exact request id before letting
   // the member submit anything. Not finding the row means the server never
   // accepted it, so the same id and snapshot may be sent safely.
+  const reconcileRequestId = usablePersisted?.clientRequestId ?? null;
   useEffect(() => {
-    if (!usablePersisted) return;
+    if (!reconcileRequestId) return;
     let cancelled = false;
     void (async () => {
       try {
         const result = await api.publications({
           repositoryId: repository.id,
-          clientRequestId: usablePersisted.clientRequestId,
+          clientRequestId: reconcileRequestId,
         });
         if (cancelled) return;
         const found = result.publications[0] ?? null;
         if (found) {
           // Same terminal handling as a live publish response: a recovered
           // direct success must also clear its request id and draft.
-          settlePublication(found);
+          settleRef.current(found);
           setPhase(found.state === 'publishing' ? 'confirming' : 'editing');
         }
       } catch (caught) {
@@ -215,7 +227,9 @@ export function PublicationDialog({
     return () => {
       cancelled = true;
     };
-  }, [usablePersisted, repository.id, onStatus, onSessionLost]);
+    // Depend on the stable request id, not the freshly parsed cache object;
+    // otherwise a pending/failed row would be queried again after every render.
+  }, [reconcileRequestId, repository.id, onSessionLost]);
 
   const updateTitle = (value: string) => {
     if (loadingDraft) return;

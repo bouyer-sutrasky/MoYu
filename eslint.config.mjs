@@ -120,6 +120,7 @@ export default tseslint.config(
         setTimeout: 'readonly',
         clearTimeout: 'readonly',
         document: 'readonly',
+        localStorage: 'readonly',
       },
     },
   },

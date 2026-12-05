@@ -106,6 +106,7 @@ function harness(remote: string, options: { timeoutMs?: number } = {}) {
   const repository: RepositoryRow = {
     id: repositoryId,
     ownerId: '22222222-2222-4222-8222-222222222222',
+    organizationId: null,
     fullName: 'acme/widgets',
     defaultBranch: 'main',
     bridgeUrl: null,

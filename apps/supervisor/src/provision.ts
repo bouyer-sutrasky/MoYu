@@ -40,6 +40,8 @@ export interface PreparedInstance {
   runtimeGid?: number;
   runtimeHome?: string;
   stateDir?: string;
+  /** Effective GitHub CLI for this instance (broker wrapper for shared repos). */
+  githubCli: string;
   checkUid?: number;
   checkGid?: number;
   checkHome?: string;
@@ -170,6 +172,7 @@ function prepareRuntimeIdentity(
   profile: string,
   profileDir: string,
   pinned: { runtimeUid?: number; runtimeGid?: number; runtimeHome?: string } | undefined,
+  shared: boolean,
 ): { runtimeUid?: number; runtimeGid?: number; runtimeHome: string; stateDir: string } {
   const uid = pinned?.runtimeUid;
   const gid = pinned?.runtimeGid;
@@ -194,26 +197,30 @@ function prepareRuntimeIdentity(
     if (privileged) chownSync(target, uid, gid);
   }
 
-  // `gh-agent` resolves its credentials from `$HOME/.config/gh-agent` (or an
-  // explicit GH_CONFIG_DIR). Every runtime home carries its own copy so the
-  // managed GitHub account check works there. Missing source configuration is
-  // reported at prepare time instead of surfacing later as a stopped instance.
-  const ghSource = config.githubConfigDir ?? join(dirname(config.dshHome), '.config', 'gh-agent');
-  if (!pathExists(ghSource)) {
-    throw new Error(
-      `The GitHub CLI configuration is missing at ${ghSource}; the runtime home cannot be prepared. Configure GITHUB_CONFIG_DIR or install the agent account credentials.`,
-    );
-  }
   const configDir = join(home, '.config');
   mkdirSync(configDir, { recursive: true, mode: 0o700 });
   chmodSync(configDir, 0o700);
   if (privileged) chownSync(configDir, uid, gid);
   const ghTarget = join(configDir, 'gh-agent');
-  rmSync(ghTarget, { recursive: true, force: true });
-  cpSync(ghSource, ghTarget, { recursive: true });
-  if (privileged) chownTree(configDir, uid, gid);
-  chmodSync(configDir, 0o700);
-  chmodSync(ghTarget, 0o700);
+  if (shared) {
+    // A shared repository must never inherit the personal gh-agent store, even
+    // when it still exists in the supervisor home or a previous runtime home.
+    rmSync(ghTarget, { recursive: true, force: true });
+  } else {
+    // `gh-agent` resolves its credentials from `$HOME/.config/gh-agent` (or an
+    // explicit GH_CONFIG_DIR). Personal repositories keep their own copy so the
+    // managed GitHub account check works there.
+    const ghSource = config.githubConfigDir ?? join(dirname(config.dshHome), '.config', 'gh-agent');
+    if (!pathExists(ghSource)) {
+      throw new Error(
+        `The GitHub CLI configuration is missing at ${ghSource}; the runtime home cannot be prepared. Configure GITHUB_CONFIG_DIR or install the agent account credentials.`,
+      );
+    }
+    rmSync(ghTarget, { recursive: true, force: true });
+    cpSync(ghSource, ghTarget, { recursive: true });
+    if (privileged) chownTree(configDir, uid, gid);
+    chmodSync(ghTarget, 0o700);
+  }
 
   // `dsh --profile <name>` resolves the profile under `$DSH_HOME/profiles`.
   // The isolated home is a sibling of the shared profile root, so point the
@@ -227,7 +234,11 @@ function prepareRuntimeIdentity(
   // absolute IdentityFile path; rewrite it to the isolated copy so the runtime
   // can authenticate without read access to the supervisor home.
   const sshSource = join(dirname(config.dshHome), '.ssh');
-  if (pathExists(sshSource)) {
+  if (shared) {
+    // Do not carry personal SSH keys into a shared repository: git must use
+    // the broker-issued HTTPS credential, not an ambient SSH identity.
+    rmSync(join(home, '.ssh'), { recursive: true, force: true });
+  } else if (pathExists(sshSource)) {
     const sshTarget = join(home, '.ssh');
     rmSync(sshTarget, { recursive: true, force: true });
     cpSync(sshSource, sshTarget, { recursive: true });
@@ -310,6 +321,7 @@ export function instanceEnvironment(input: {
   platformToken: string;
   bridgeToken: string;
   bridgePort: number;
+  extraEnv?: Record<string, string>;
 }): string {
   return [
     `MOYU_PLATFORM_URL=${input.platformUrl}`,
@@ -320,6 +332,11 @@ export function instanceEnvironment(input: {
     // Managed instances always enforce execution admission; the capability
     // is advertised only when this flag is on.
     'MOYU_REQUIRE_ADMISSION=1',
+    ...(input.extraEnv
+      ? Object.entries(input.extraEnv)
+          .sort(([left], [right]) => left.localeCompare(right))
+          .map(([key, value]) => `${key}=${value}`)
+      : []),
     // Test-only: an isolated acceptance stack may shorten the runtime's launch-stop bound to reach the
     // `timed-out` branch deterministically. The supervisor never sets this itself and production leaves it unset.
     ...(process.env.MOYU_TEST_HOOKS === '1'
@@ -502,7 +519,18 @@ export async function prepareInstance(
   const { profile, dshPort, bridgePort } = await allocate(config, store, repository);
   const { profileDir, created: profileCreated } = installProfile(config, profile, dshPort);
   const pinned = config.pinned?.get(repository.fullName);
-  const identity = prepareRuntimeIdentity(config, profile, profileDir, pinned);
+  const shared = repository.organizationId !== null;
+  const identity = prepareRuntimeIdentity(config, profile, profileDir, pinned, shared);
+  const sharedGithub = shared
+    ? prepareSharedGithubAccess(
+        config,
+        repository,
+        identity.runtimeHome,
+        identity.runtimeUid !== undefined && identity.runtimeGid !== undefined,
+        identity.runtimeUid,
+        identity.runtimeGid,
+      )
+    : null;
   if (!pathExists(join(profileDir, 'node_modules', 'dsh-superagent'))) {
     throw new Error(`Profile ${profile} has no dsh-superagent installation`);
   }
@@ -535,6 +563,7 @@ export async function prepareInstance(
       platformToken: credentials.callbackToken,
       bridgeToken: credentials.bridgeToken,
       bridgePort,
+      ...(sharedGithub ? { extraEnv: sharedGithub.env } : {}),
     }),
   );
 
@@ -567,9 +596,101 @@ export async function prepareInstance(
     ...credentials,
     profileCreated,
     ...identity,
+    githubCli: sharedGithub?.githubCli ?? config.githubCli,
     ...(pinned?.checkUid !== undefined && pinned.checkGid !== undefined && pinned.checkHome
       ? { checkUid: pinned.checkUid, checkGid: pinned.checkGid, checkHome: pinned.checkHome }
       : {}),
+  };
+}
+
+interface SharedGithubAccess {
+  githubCli: string;
+  env: Record<string, string>;
+}
+
+/**
+ * Selects the GitHub App broker for a shared repository. The signing key stays
+ * with the broker; this function only provisions a per-instance client token,
+ * the gh/git helper links, and the environment that makes git and gh use them.
+ * Throwing here aborts preparation, so a shared repository cannot start with
+ * personal credentials or without a reachable broker.
+ */
+function prepareSharedGithubAccess(
+  config: SupervisorConfig,
+  repository: RepositoryRow,
+  home: string,
+  privileged: boolean,
+  uid?: number,
+  gid?: number,
+): SharedGithubAccess {
+  const socket = config.githubAppBrokerSocket;
+  const tokensFile = config.githubAppBrokerTokensFile;
+  const helper = config.githubAppRuntimeHelper;
+  if (!socket || !tokensFile || !helper) {
+    throw new Error(
+      'Shared repositories require GITHUB_APP_BROKER_SOCKET, GITHUB_APP_BROKER_TOKENS_FILE and GITHUB_APP_RUNTIME_HELPER; refusing to start with personal GitHub credentials.',
+    );
+  }
+  if (!existsSync(socket)) {
+    throw new Error(
+      `The GitHub App broker socket is missing at ${socket}; shared repository publishing is blocked until the broker is running.`,
+    );
+  }
+  if (!existsSync(helper) || (lstatSync(helper).mode & 0o111) === 0) {
+    throw new Error(`The GitHub App runtime helper is missing or not executable at ${helper}`);
+  }
+
+  const binDir = join(home, 'bin');
+  mkdirSync(binDir, { recursive: true, mode: 0o700 });
+  chmodSync(binDir, 0o700);
+  if (privileged) chownSync(binDir, uid!, gid!);
+  for (const name of ['gh', 'git-credential-moyu-app']) {
+    const target = join(binDir, name);
+    rmSync(target, { force: true });
+    symlinkSync(resolve(helper), target, 'file');
+  }
+  if (privileged) chownTree(binDir, uid!, gid!);
+  chmodSync(binDir, 0o700);
+
+  // Keep any direct `gh` invocation from reading a copied personal store; the
+  // wrapper itself also creates an empty per-process config.
+  const emptyConfig = join(home, '.config', 'gh-empty');
+  mkdirSync(emptyConfig, { recursive: true, mode: 0o700 });
+  chmodSync(emptyConfig, 0o700);
+  if (privileged) chownTree(emptyConfig, uid!, gid!);
+
+  const token = randomBytes(32).toString('hex');
+  let tokens: Record<string, string> = {};
+  if (existsSync(tokensFile)) {
+    const parsed = JSON.parse(readFileSync(tokensFile, 'utf8')) as unknown;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw new Error(`The GitHub App broker token file is malformed: ${tokensFile}`);
+    }
+    tokens = parsed as Record<string, string>;
+  }
+  for (const [existing, repo] of Object.entries(tokens)) {
+    if (repo === repository.fullName) delete tokens[existing];
+  }
+  tokens[token] = repository.fullName;
+  mkdirSync(dirname(tokensFile), { recursive: true, mode: 0o750 });
+  const temporary = `${tokensFile}.${process.pid}.tmp`;
+  writeFileSync(temporary, `${JSON.stringify(tokens, null, 2)}\n`, { mode: 0o640 });
+  renameSync(temporary, tokensFile);
+  chmodSync(tokensFile, 0o640);
+
+  return {
+    githubCli: join(binDir, 'gh'),
+    env: {
+      MOYU_GITHUB_BROKER_SOCKET: socket,
+      MOYU_GITHUB_BROKER_TOKEN: token,
+      MOYU_GITHUB_REPOSITORY: repository.fullName,
+      GH_CONFIG_DIR: emptyConfig,
+      GIT_CONFIG_COUNT: '2',
+      GIT_CONFIG_KEY_0: 'credential.https://github.com.helper',
+      GIT_CONFIG_VALUE_0: '',
+      GIT_CONFIG_KEY_1: 'credential.https://github.com.helper',
+      GIT_CONFIG_VALUE_1: join(binDir, 'git-credential-moyu-app'),
+    },
   };
 }
 

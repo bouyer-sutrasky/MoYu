@@ -19,6 +19,7 @@ import { instanceProcessEnvironment, prepareInstance } from '../src/provision';
 const dynamicRepositoryId = '00000000-0000-4000-8000-000000000001';
 const secondDynamicRepositoryId = '00000000-0000-4000-8000-000000000002';
 const pinnedRepositoryId = '00000000-0000-4000-8000-000000000003';
+const sharedRepositoryId = '00000000-0000-4000-8000-000000000004';
 
 interface StoredInstance {
   repositoryId: string;
@@ -75,6 +76,22 @@ describe('runtime home provisioning', () => {
     return path;
   }
 
+  let configBroker: { socket: string; tokens: string; helper: string };
+
+  function writeBrokerFixture(): void {
+    const helper = join(root, 'github-app-credential.mjs');
+    writeFileSync(helper, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+    writeFileSync(join(root, 'broker.sock'), '');
+    writeFileSync(join(root, 'broker-tokens.json'), JSON.stringify({ legacy: 'other/repo' }), {
+      mode: 0o600,
+    });
+    configBroker = {
+      socket: join(root, 'broker.sock'),
+      tokens: join(root, 'broker-tokens.json'),
+      helper,
+    };
+  }
+
   beforeAll(() => {
     root = mkdtempSync(join(tmpdir(), 'moyu-provision-'));
     dshHome = join(root, 'dsh');
@@ -93,6 +110,7 @@ describe('runtime home provisioning', () => {
       ['github.com:', '    user: Bouyer12', '    oauth_token: test-token', ''].join('\n'),
       { mode: 0o600 },
     );
+    writeBrokerFixture();
     mkdirSync(join(root, '.ssh'), { recursive: true, mode: 0o700 });
     writeFileSync(
       join(root, '.ssh', 'config'),
@@ -124,6 +142,15 @@ describe('runtime home provisioning', () => {
       id: pinnedRepositoryId,
       fullName: 'Bouyer12/pinned-one',
     });
+    repositories.set(sharedRepositoryId, {
+      ...(repositories.get(dynamicRepositoryId) as Record<string, unknown>),
+      id: sharedRepositoryId,
+      fullName: 'bouyer-sutrasky/shared-one',
+      organizationId: 'org-1',
+    });
+    for (const id of [dynamicRepositoryId, secondDynamicRepositoryId, pinnedRepositoryId]) {
+      (repositories.get(id) as Record<string, unknown>).organizationId = null;
+    }
 
     store = {
       getRepository: async (id) => repositories.get(id) ?? null,
@@ -221,6 +248,48 @@ describe('runtime home provisioning', () => {
     expect(existsSync(join(pinnedHome, '.config', 'gh-agent', 'hosts.yml'))).toBe(true);
     expect(existsSync(join(pinnedHome, 'profiles'))).toBe(true);
     expect(lstatSync(join(pinnedHome, 'profiles')).isSymbolicLink()).toBe(true);
+  });
+
+  it('wires shared repositories to the broker and never copies personal gh config', async () => {
+    const sharedConfig = {
+      ...config,
+      githubAppBrokerSocket: configBroker.socket,
+      githubAppBrokerTokensFile: configBroker.tokens,
+      githubAppRuntimeHelper: configBroker.helper,
+    } as SupervisorConfig;
+    const prepared = await prepareInstance(sharedConfig, store as never, sharedRepositoryId);
+    const home = prepared.runtimeHome!;
+    expect(prepared.githubCli).toBe(join(home, 'bin', 'gh'));
+    expect(existsSync(join(home, '.config', 'gh-agent', 'hosts.yml'))).toBe(false);
+    expect(existsSync(join(home, '.ssh'))).toBe(false);
+    expect(lstatSync(join(home, 'bin', 'gh')).isSymbolicLink()).toBe(true);
+    const env = readFileSync(prepared.envFile, 'utf8');
+    expect(env).toContain(`MOYU_GITHUB_BROKER_SOCKET=${configBroker.socket}`);
+    expect(env).toContain('MOYU_GITHUB_REPOSITORY=bouyer-sutrasky/shared-one');
+    expect(env).toContain('GIT_CONFIG_COUNT=2');
+    expect(env).toContain('GIT_CONFIG_VALUE_0=\n');
+    const tokens = JSON.parse(readFileSync(configBroker.tokens, 'utf8')) as Record<string, string>;
+    expect(
+      Object.values(tokens).filter((value) => value === 'bouyer-sutrasky/shared-one'),
+    ).toHaveLength(1);
+    expect(tokens.legacy).toBe('other/repo');
+    const token = Object.entries(tokens).find(
+      ([, value]) => value === 'bouyer-sutrasky/shared-one',
+    )![0];
+    expect(env).toContain(`MOYU_GITHUB_BROKER_TOKEN=${token}`);
+    expect(env).toContain(`GIT_CONFIG_VALUE_1=${join(home, 'bin', 'git-credential-moyu-app')}`);
+  });
+
+  it('blocks a shared repository when the broker socket is unavailable', async () => {
+    const broken = {
+      ...config,
+      githubAppBrokerSocket: join(root, 'missing-broker.sock'),
+      githubAppBrokerTokensFile: configBroker.tokens,
+      githubAppRuntimeHelper: configBroker.helper,
+    } as SupervisorConfig;
+    await expect(prepareInstance(broken, store as never, sharedRepositoryId)).rejects.toThrow(
+      /broker socket is missing/,
+    );
   });
 
   it('fails preparation with an actionable error when the supervisor has no GitHub config', async () => {

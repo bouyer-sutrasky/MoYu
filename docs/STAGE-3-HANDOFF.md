@@ -101,6 +101,12 @@ psql "$DATABASE_URL" -v ON_ERROR_STOP=1 \
   任务用户请求，用 `POST /app/installations/<id>/access_tokens` 的 `repositories` 与
   `permissions` 参数只签发**绑定仓库**的短期 token（Metadata 读、Issues/Contents/Pull
   requests 写）。broker 读取 0600 的 client-token→仓库映射文件。
+- Supervisor 常规启动已接线：组织共享仓库在 `prepareInstance` 阶段要求
+  `GITHUB_APP_BROKER_SOCKET`、`GITHUB_APP_BROKER_TOKENS_FILE`、`GITHUB_APP_RUNTIME_HELPER`，
+  socket 缺失直接拒绝启动（不降级到个人账号）；实例 profile 的 `githubCli` 指向实例
+  `bin/gh`（broker wrapper），不再复制 supervisor 的 `gh-agent` 配置或 `.ssh`。实例 env 写入
+  broker socket/token、`GIT_CONFIG_*`（先清空 helper 列表再指向 broker helper）与空
+  `GH_CONFIG_DIR`。个人仓库保持原行为。
 - 任务用户只拿 broker socket 与自己的 client token，不拿私钥：把
   `scripts/stage3/github-app-credential.mjs` 链接为 `gh` 与 `git-credential-moyu-app` 放到
   实例 `PATH` 最前，实例 `.env` 设置 `MOYU_GITHUB_BROKER_SOCKET`、
@@ -115,6 +121,9 @@ psql "$DATABASE_URL" -v ON_ERROR_STOP=1 \
   broker 拒绝未绑定 client token；helper 只经 broker 取 token，即使能看到私钥路径也无法本地
   签名；gh wrapper 使用隔离配置。仍待补验：真实 broker uid/私钥权限、任务 uid 读私钥失败、
   两名成员的 Issue/分支/PR 同一 `<app>[bot]` 作者闭环。
+- Supervisor 已验证（provision 测试）：共享仓库得到 broker CLI、旧 `gh-agent` 配置与 `.ssh`
+  不进入实例 home、env 含 broker client token/`GIT_CONFIG_*`；broker socket 缺失时 prepare 拒绝。
+  仍需真实 App 安装和在线 runtime 验证两名成员的 Issue/分支/PR 作者闭环。
 - 验证：同一测试仓库由两名成员分别发布，核对两个 Issue、两个独立任务/分支、两个 PR 的作者
   均为 `<app>[bot]`，PR 正文含各自「发起人」，团队动态两行独立。
 

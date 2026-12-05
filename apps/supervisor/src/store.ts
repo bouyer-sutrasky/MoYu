@@ -3,6 +3,8 @@ import type pg from 'pg';
 export interface RepositoryRow {
   id: string;
   ownerId: string;
+  /** Set for organization-shared repositories; those require the App broker. */
+  organizationId: string | null;
   fullName: string;
   defaultBranch: string;
   bridgeUrl: string | null;
@@ -110,6 +112,7 @@ export class SupervisorStore {
     const result = await this.pool.query<{
       id: string;
       owner_id: string;
+      organization_id: string | null;
       full_name: string;
       default_branch: string;
       bridge_url: string | null;
@@ -118,8 +121,8 @@ export class SupervisorStore {
       status: RepositoryRow['status'];
       deletion_state: string;
     }>(
-      `select id, owner_id, full_name, default_branch, bridge_url, bridge_credential_ref,
-              check_commands, status, deletion_state
+      `select id, owner_id, organization_id, full_name, default_branch, bridge_url,
+              bridge_credential_ref, check_commands, status, deletion_state
          from repositories where id = $1 limit 1`,
       [repositoryId],
     );
@@ -128,6 +131,7 @@ export class SupervisorStore {
       ? {
           id: row.id,
           ownerId: row.owner_id,
+          organizationId: row.organization_id,
           fullName: row.full_name,
           defaultBranch: row.default_branch,
           bridgeUrl: row.bridge_url,

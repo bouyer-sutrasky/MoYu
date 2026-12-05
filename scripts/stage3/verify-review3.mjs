@@ -7,6 +7,7 @@ const base = process.argv[2];
 const outDir = process.argv[3];
 const repositoryId = process.argv[4];
 const conversationId = process.argv[5];
+const ownerId = process.argv[6];
 mkdirSync(outDir, { recursive: true });
 
 const stateFile = '/tmp/moyu-app-demo/state.json';
@@ -47,12 +48,15 @@ async function openPreview(page, title, body) {
   await page.waitForTimeout(700);
 }
 
-async function publish(page) {
+async function publishAndWait(page, expectedIssues) {
   await page.getByRole('button', { name: '发布到 GitHub 并开始', exact: true }).click();
-  await page
-    .locator('[data-testid=publication-dialog]')
-    .getByText(/已创建/)
-    .waitFor({ state: 'visible', timeout: 20000 });
+  // A successful live publish navigates to the new task; assert the remote row
+  // instead of relying on the transient success panel.
+  for (let attempt = 0; attempt < 40; attempt += 1) {
+    if (issues().length >= expectedIssues) break;
+    await page.waitForTimeout(250);
+  }
+  assert.ok(issues().length >= expectedIssues, 'the second Issue was created');
 }
 
 const browser = await chromium.launch({ headless: true });
@@ -106,7 +110,7 @@ await page.waitForTimeout(500);
 await page.getByRole('button', { name: '取消', exact: true }).last().click();
 await page.waitForTimeout(500);
 await openPreview(page, '第三轮-B 正常第二条', '第二项：从工作台正常打开应得到新请求和新 Issue。');
-await publish(page);
+await publishAndWait(page, baseline + 2);
 const dates = issues();
 assert.equal(dates.length, baseline + 2, 'two requirements must yield exactly two Issues');
 for (const title of ['第三轮-A 丢回包需求', '第三轮-B 正常第二条']) {
@@ -117,6 +121,41 @@ assert.notEqual(
   dates.find((issue) => issue.title === '第三轮-B 正常第二条').number,
 );
 await page.screenshot({ path: path.join(outDir, 'review3-second-publish-light.png') });
+
+// A failed recovery must not re-query on every render: only the initial lookup
+// is expected for this request id.
+let reconcileQueries = 0;
+await page.route('**/api/v1/publications*', async (route) => {
+  if (new URL(route.request().url()).searchParams.has('clientRequestId')) {
+    reconcileQueries += 1;
+  }
+  await route.continue();
+});
+const failedRequestId = 'review3-failed-request';
+const failedKey = `moyu:publication-request:v1:${ownerId}:${repositoryId}:direct`;
+await page.evaluate(({ key, record }) => localStorage.setItem(key, JSON.stringify(record)), {
+  key: failedKey,
+  record: {
+    clientRequestId: failedRequestId,
+    title: '第三轮-C 失败记录',
+    body: '失败记录用于断言查回频率。',
+    baseBranch: 'main',
+    model: null,
+    sourceConversationId: null,
+    publicationId: '00000000-0000-4000-8000-000000000010',
+    state: 'failed',
+    createdAt: new Date().toISOString(),
+    updatedAt: new Date().toISOString(),
+  },
+});
+await page.reload({ waitUntil: 'domcontentloaded' });
+await page.waitForTimeout(1000);
+await enterWork(page);
+await openPreview(page, '第三轮-C 失败记录', '失败记录用于断言查回频率。');
+await page.waitForTimeout(3000);
+assert.ok(reconcileQueries >= 1, 'the failed request is looked up once');
+assert.ok(reconcileQueries <= 2, `reconcile ran ${reconcileQueries} times, expected at most 2`);
+await page.screenshot({ path: path.join(outDir, 'review3-failed-reconcile-light.png') });
 
 // 2. Slow discussion draft: controls stay disabled, the full agreed body loads,
 // and a manual edit survives close/reopen.
