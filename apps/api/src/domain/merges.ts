@@ -1311,6 +1311,13 @@ async function verifyAndMerge(
     );
     return;
   }
+  if (
+    repository.organizationId !== publication.organizationId ||
+    repository.deletionState !== 'none'
+  ) {
+    await failOperation(database, operation.id, '共享仓库已移除或不再绑定到该组织；未执行合并。');
+    return;
+  }
 
   let facts: MergeFacts;
   try {
