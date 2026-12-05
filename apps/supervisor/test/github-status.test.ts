@@ -4,11 +4,12 @@ import { chownSync, chmodSync, mkdtempSync, mkdirSync, rmSync, writeFileSync } f
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 
 import type { SupervisorConfig } from '../src/config';
 import type { InstanceRow } from '../src/store';
-import { InstanceManager } from '../src/manager';
+import { InstanceManager, parseRuntimeGroups } from '../src/manager';
+import { buildSupervisorServer } from '../src/server';
 
 const repositoryId = '00000000-0000-4000-8000-000000000001';
 let root: string;
@@ -44,6 +45,11 @@ afterAll(() => {
   rmSync(root, { recursive: true, force: true });
 });
 
+beforeEach(() => {
+  validTokens.clear();
+  validTokens.add('client-token');
+});
+
 function runtimeProcess(token: string): ChildProcess {
   // Only the supplementary broker group grants socket access; the probe must
   // carry the Runtime's real supplementary groups, not --clear-groups.
@@ -74,7 +80,11 @@ function runtimeProcess(token: string): ChildProcess {
 }
 
 describe('github credential generation status', () => {
-  function setup(token: string, pid: number) {
+  function setup(
+    token: string,
+    pid: number,
+    options: { setpriv?: string; runtimeUid?: number; runtimeGid?: number } = {},
+  ) {
     const instanceEnvDir = join(root, 'instances');
     mkdirSync(instanceEnvDir, { recursive: true });
     const dshHome = join(root, 'dsh');
@@ -117,6 +127,7 @@ describe('github credential generation status', () => {
       listInstances: async () => [row],
     };
     const config = {
+      token: 'machine-token',
       dshHome,
       instanceEnvDir,
       pinned: new Map([
@@ -126,19 +137,21 @@ describe('github credential generation status', () => {
             profile: 'profile',
             dshPort: 1,
             bridgePort: 2,
-            runtimeUid: taskUid,
-            runtimeGid: taskGid,
+            runtimeUid: options.runtimeUid ?? taskUid,
+            runtimeGid: options.runtimeGid ?? taskGid,
           },
         ],
       ]),
-      reviewCheckSetpriv: '/usr/bin/setpriv',
+      reviewCheckSetpriv: options.setpriv ?? '/usr/bin/setpriv',
     } as unknown as SupervisorConfig;
-    const manager = new InstanceManager(
-      config,
-      store as never,
-      { info: () => undefined, warn: () => undefined, error: () => undefined } as never,
-    );
-    return { manager, row };
+    const logger = {
+      debug: () => undefined,
+      info: () => undefined,
+      warn: () => undefined,
+      error: () => undefined,
+    };
+    const manager = new InstanceManager(config, store as never, logger as never);
+    return { manager, row, store, config, logger };
   }
 
   it('requires the running process credential, not only the prepared env', async () => {
@@ -177,5 +190,81 @@ describe('github credential generation status', () => {
     } finally {
       cleanup();
     }
+  });
+
+  it('reports not ready and keeps serving when the probe cannot start', async () => {
+    const runtime = runtimeProcess('client-token');
+    try {
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      const probeUid = isRoot ? taskUid : taskUid + 1;
+      const probeGid = isRoot ? taskGid : taskGid + 1;
+      const { manager, row, store, config, logger } = setup('client-token', runtime.pid!, {
+        setpriv: join(root, 'missing-setpriv'),
+        runtimeUid: probeUid,
+        runtimeGid: probeGid,
+      });
+      manager.adoptRuntimeHandle(row);
+      const app = buildSupervisorServer({ config, manager, store: store as never, logger });
+      const headers = { authorization: 'Bearer machine-token' };
+      const status = await app.inject({
+        method: 'GET',
+        url: `/control/v1/instances/${repositoryId}/github/status`,
+        headers,
+      });
+      expect(status.statusCode).toBe(200);
+      expect(status.json().data).toMatchObject({
+        prepared: true,
+        current: false,
+        brokerReady: false,
+      });
+      expect(status.json().data.error).toMatch(/ENOENT|spawn/i);
+
+      // The status route still answers after the failed probe, and unrelated
+      // Supervisor requests are not taken down with it.
+      const repeated = await app.inject({
+        method: 'GET',
+        url: `/control/v1/instances/${repositoryId}/github/status`,
+        headers,
+      });
+      expect(repeated.statusCode).toBe(200);
+      expect(repeated.json().data.current).toBe(false);
+      const health = await app.inject({
+        method: 'GET',
+        url: '/control/v1/health',
+        headers,
+      });
+      expect(health.statusCode).toBe(200);
+      expect(health.json()).toEqual({ status: 'ok', service: 'moyu-supervisor' });
+      await app.close();
+    } finally {
+      runtime.kill('SIGTERM');
+    }
+  });
+});
+
+describe('runtime group parsing', () => {
+  it('does not read numeric status fields after an empty Groups line', () => {
+    const status = [
+      'Name:\tnode',
+      'Uid:\t65533\t65533\t65533\t65533',
+      'Gid:\t65533\t65533\t65533\t65533',
+      'Groups:',
+      'NStgid:\t1234',
+      'VmRSS:\t12345\tkB',
+      'Threads:\t7',
+      '',
+    ].join('\n');
+    expect(parseRuntimeGroups(status)).toEqual([]);
+  });
+
+  it('reads every supplementary group from the Groups line', () => {
+    const status = [
+      'Name:\tnode',
+      'Gid:\t65533\t65534\t65533\t65533',
+      'Groups:\t65534 65 65533',
+      'NStgid:\t1234',
+      '',
+    ].join('\n');
+    expect(parseRuntimeGroups(status)).toEqual([65534, 65, 65533]);
   });
 });

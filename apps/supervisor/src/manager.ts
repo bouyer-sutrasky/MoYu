@@ -216,6 +216,20 @@ export function mergeQueuedWake(
   };
 }
 
+/**
+ * Parses the supplementary groups of the `Groups:` line in
+ * `/proc/<pid>/status`. The value must come from that single line: an empty
+ * `Groups:` is followed by other status fields whose numbers are not GIDs.
+ */
+export function parseRuntimeGroups(status: string): number[] {
+  const match = /^Groups:[ \t]*(.*)$/m.exec(status);
+  if (!match) return [];
+  return match[1]!
+    .split(/[ \t]+/)
+    .filter((value) => /^\d+$/.test(value))
+    .map(Number);
+}
+
 interface RuntimeHandle {
   pid: number;
   generation: number;
@@ -852,17 +866,9 @@ req.end(body);
     let runtimeGroups: number[] = [];
     try {
       const status = readFileSync(`/proc/${instance.pid}/status`, 'utf8');
-      const gidLine = /^Gid:\s+(\d+)\s+(\d+)/m.exec(status);
+      const gidLine = /^Gid:[ \t]+(\d+)[ \t]+(\d+)/m.exec(status);
       if (gidLine) runtimeGid = Number(gidLine[2]);
-      const groupsLine = /^Groups:\s+(.+)$/m.exec(status);
-      if (groupsLine) {
-        runtimeGroups = groupsLine[1]!
-          .trim()
-          .split(/\s+/)
-          .filter(Boolean)
-          .map(Number)
-          .filter((group) => Number.isInteger(group));
-      }
+      runtimeGroups = parseRuntimeGroups(status);
     } catch {
       // Fall back to the pinned identity; the probe still fails closed.
     }
@@ -885,10 +891,28 @@ req.end(body);
     );
     let stderr = '';
     child.stderr.on('data', (chunk) => (stderr += chunk));
-    const code = await new Promise<number | null>((resolve) => child.on('exit', resolve));
-    return code === 0
+    // A failed spawn (missing/non-executable setpriv, resource exhaustion) emits
+    // 'error' and 'close' but never 'exit'. Settle on whichever arrives first so
+    // one bad probe reports "not ready" instead of hanging or crashing the
+    // Supervisor and every other repository it manages.
+    const outcome = await new Promise<{ code: number | null; error?: Error }>((resolve) => {
+      let settled = false;
+      const settle = (value: { code: number | null; error?: Error }) => {
+        if (settled) return;
+        settled = true;
+        resolve(value);
+      };
+      child.once('error', (error) => settle({ code: null, error }));
+      // 'close' follows both a normal exit (after stderr is drained) and a
+      // failed spawn, so it settles the probe exactly once in either case.
+      child.once('close', (code) => settle({ code }));
+    });
+    if (outcome.error) {
+      return { current: false, error: outcome.error.message.slice(0, 300) };
+    }
+    return outcome.code === 0
       ? { current: true }
-      : { current: false, error: stderr.trim().slice(0, 300) || `probe exited ${code}` };
+      : { current: false, error: stderr.trim().slice(0, 300) || `probe exited ${outcome.code}` };
   }
 
   /** Reads the instance env and performs a real broker handshake. */
