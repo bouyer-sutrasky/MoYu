@@ -295,14 +295,17 @@ export async function createPublication(
     throw ApiProblem.conflict('共享仓库正在移除或已移除，不能发布');
   }
   const supervisor = createSupervisorClient(dependencies.config);
-  if (supervisor) {
-    const credentials = await supervisor.githubCredentialStatus(repository.id);
-    const usable = credentials.prepared && (!credentials.online || credentials.current);
-    if (!usable) {
-      throw ApiProblem.conflict(
-        'Runtime 尚未确认 GitHub App broker 凭据；发布保持关闭，等待实例完成受控切换',
-      );
-    }
+  if (!supervisor) {
+    throw ApiProblem.conflict(
+      '未配置 Supervisor，无法确认共享 Runtime 的 GitHub App broker 凭据；发布保持关闭',
+    );
+  }
+  const credentials = await supervisor.githubCredentialStatus(repository.id);
+  const usable = credentials.prepared && (!credentials.online || credentials.current);
+  if (!usable) {
+    throw ApiProblem.conflict(
+      'Runtime 尚未确认 GitHub App broker 凭据；发布保持关闭，等待实例完成受控切换',
+    );
   }
   await assertSourceConversation(
     database,

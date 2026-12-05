@@ -101,6 +101,9 @@ psql "$DATABASE_URL" -v ON_ERROR_STOP=1 \
   任务用户请求，用 `POST /app/installations/<id>/access_tokens` 的 `repositories` 与
   `permissions` 参数只签发**绑定仓库**的短期 token（Metadata 读、Issues/Contents/Pull
   requests 写）。broker 读取 0600 的 client-token→仓库映射文件。
+- 缓存凭据入口：共享仓库缓存优先使用实例 `home/bin/git-credential-moyu-app`；实例尚未生成时
+  回退为 `github-app-credential.mjs --git-credential` 显式模式，不再把原始脚本名当 helper。
+  真实 `git credential fill` + broker 测试验证凭据路径，另用同一 helper 环境跑通缓存 clone/fetch。
 - 共享工作树与缓存远端：Supervisor 对 `organization_id` 非空的仓库使用
   `https://github.com/<owner>/<repo>.git` 作为任务工作树 origin，并在缓存准备环境注入 broker
   socket/client token 与清空旧 helper 的 Git 配置；个人仓库仍用原 SSH 路径。缓存由 Supervisor
@@ -206,7 +209,7 @@ psql "$DATABASE_URL" -v ON_ERROR_STOP=1 \
 | --- | --- |
 | `pnpm check` | 通过（lint、Prettier、全仓 typecheck、单元与脚本测试） |
 | `pnpm build` | 通过（Web、API、dispatcher、supervisor） |
-| `pnpm test:integration`（真实 PostgreSQL） | 通过：db 20 文件/72 测试、API 24 文件/194 测试、dispatcher 21 文件/131 通过 + 1 跳过、supervisor 4 测试；原始输出见 `docs/evidence/org-collab/stage-3/run-20261204T214945/integration.txt` |
+| `pnpm test:integration`（真实 PostgreSQL） | 通过：db 20 文件/72 测试、API 24 文件/195 测试、dispatcher 21 文件/131 通过 + 1 跳过、supervisor 4 测试；原始输出见 `docs/evidence/org-collab/stage-3/run-20261204T214945/integration.txt` |
 | `pnpm test:e2e` | 通过：阶段 1/2 回归 21 项检查全部 true（首次绑定、五账号、Passkey、管理员解锁、SSE 撤销、附件、换号与恢复），证据在 `docs/evidence/org-collab/stage-3/e2e/` |
 | 发布 API 集成测试 | 通过：重复点击一个 Issue、同键不同 payload 409、两名成员相似需求各自 Issue/任务、私人发布状态 404/列表隔离、活动投影 |
 | 发布恢复域测试 | 通过：远端已创建但本地丢失应答时按标记恢复、不确定结果保持 publishing、明确失败才可重试、PR head/作者回填 |

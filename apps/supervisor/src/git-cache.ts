@@ -556,11 +556,24 @@ export class RepositoryGitCache {
           if (prepared[key]) brokerEnv[key] = prepared[key];
         }
         if (brokerEnv.MOYU_GITHUB_BROKER_SOCKET) {
+          const profile = (await this.store.getInstance(repository.id))?.profile;
+          const pinnedHome = this.config.pinned.get(repository.fullName)?.runtimeHome;
+          const instanceHelper = profile
+            ? join(
+                pinnedHome ?? join(this.config.dshHome, 'homes', profile),
+                'bin',
+                'git-credential-moyu-app',
+              )
+            : null;
+          const helper =
+            instanceHelper && pathExists(instanceHelper)
+              ? instanceHelper
+              : `${this.config.githubAppRuntimeHelper} --git-credential`;
           brokerEnv.GIT_CONFIG_COUNT = '2';
           brokerEnv.GIT_CONFIG_KEY_0 = 'credential.https://github.com.helper';
           brokerEnv.GIT_CONFIG_VALUE_0 = '';
           brokerEnv.GIT_CONFIG_KEY_1 = 'credential.https://github.com.helper';
-          brokerEnv.GIT_CONFIG_VALUE_1 = this.config.githubAppRuntimeHelper;
+          brokerEnv.GIT_CONFIG_VALUE_1 = helper;
         }
       }
     }

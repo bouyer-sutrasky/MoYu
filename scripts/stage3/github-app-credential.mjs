@@ -147,7 +147,7 @@ async function main() {
     );
     return;
   }
-  if (mode === 'git-credential-moyu-app') {
+  if (process.argv.includes('--git-credential') || mode === 'git-credential-moyu-app') {
     const operation = process.argv[2];
     if (operation === 'store' || operation === 'erase') return;
     credentialMode();

@@ -582,4 +582,36 @@ describe('publishing a private requirement', () => {
     expect(response.json().error.message).toMatch(/broker|凭据/);
     brokerReady = true;
   });
+  it('fails closed when no supervisor can confirm shared credentials', async () => {
+    const config = loadConfig({
+      NODE_ENV: 'test',
+      DATABASE_URL: testDatabase.url,
+      GITHUB_CLI: '/bin/false',
+      AUTH_ACCOUNTS_ENABLED: 'true',
+      AUTH_COOKIE_SECURE: 'false',
+      WEBAUTHN_ORIGIN: 'http://localhost:3100',
+      WEBAUTHN_RP_ID: 'localhost',
+      LOG_LEVEL: 'error',
+    });
+    const app = buildApp({ config, database: harness.database, publisher: harness.publisher });
+    await app.ready();
+    try {
+      const response = await app.inject({
+        method: 'POST',
+        url: `/api/v1/organizations/${harness.organizationId}/publications`,
+        headers: { cookie: harness.cookiesByLogin.get('Xero-Blip')! },
+        payload: {
+          repositoryId: harness.repositoryId,
+          clientRequestId: `no-supervisor-${randomUUID()}`,
+          title: '未配置 Supervisor',
+          body: '发布必须 fail closed',
+          baseBranch: 'main',
+        },
+      });
+      expect(response.statusCode).toBe(409);
+      expect(response.json().error.message).toMatch(/Supervisor/);
+    } finally {
+      await app.close();
+    }
+  });
 });

@@ -530,6 +530,12 @@ export class InstanceManager {
    * process group and the saved boundary object are checked, and a stop that
    * cannot prove an empty boundary stays `stopping`.
    */
+  /** Reconstructs the in-memory handle for a runtime that survived a restart. */
+  private adoptRuntimeHandle(row: InstanceRow): void {
+    if (!row.pid || !pidAlive(row.pid)) return;
+    this.handles.set(row.repositoryId, { pid: row.pid, generation: ++this.generation });
+  }
+
   private async reconcileRestart(row: InstanceRow): Promise<void> {
     let stored = storedOwnership(row);
     let snapshot = collectOwnership(row.pid ?? 0, stored);
@@ -576,6 +582,7 @@ export class InstanceManager {
               : 'This runtime was adopted while running; descendants created before the adoption cannot be proven, and a stop proves the boundary from this generation on'
             : 'The runtime process survived the supervisor restart but its Bridge did not answer the first health check',
         });
+        this.adoptRuntimeHandle(row);
         if (promote) await this.store.syncRepositoryStatus(row.repositoryId, 'online');
         return;
       }
@@ -595,6 +602,7 @@ export class InstanceManager {
 
     if (row.state === 'online') {
       if (rootAlive) {
+        this.adoptRuntimeHandle(row);
         const bridgeUp = row.bridgePort ? await portOpen(row.bridgePort) : false;
         await this.store.updateInstance(row.repositoryId, {
           lastHealthAt: bridgeUp ? new Date() : row.lastHealthAt,
@@ -629,6 +637,7 @@ export class InstanceManager {
     if (row.state === 'starting') {
       const bridgeUp = row.bridgePort ? await portOpen(row.bridgePort) : false;
       if (rootAlive && bridgeUp && row.desiredState === 'online') {
+        this.adoptRuntimeHandle(row);
         await this.store.updateInstance(row.repositoryId, {
           state: 'online',
           lastHealthAt: new Date(),
