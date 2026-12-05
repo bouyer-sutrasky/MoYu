@@ -1,0 +1,217 @@
+import { describe, expect, it } from 'vitest';
+
+import type {
+  GitHubBranchProtection,
+  GitHubCommitChecks,
+  GitHubPullRequestDetail,
+  GitHubPullRequestReview,
+} from '../src/github/publish';
+import { assessMergeEligibility } from '../src/domain/merges';
+
+const headSha = 'a'.repeat(40);
+
+const pull: GitHubPullRequestDetail = {
+  id: 8001,
+  number: 77,
+  url: 'https://github.com/acme/widgets/pull/77',
+  state: 'open',
+  headSha,
+  authorLogin: 'moyu-publisher[bot]',
+  authorId: 9001,
+  title: 'Fix login focus',
+  baseBranch: 'main',
+  baseSha: 'b'.repeat(40),
+  draft: false,
+  mergeable: true,
+  mergeStateStatus: 'clean',
+  createdAt: '2026-12-05T10:00:00.000Z',
+  mergedAt: null,
+  mergeCommitSha: null,
+  mergedByLogin: null,
+  mergedById: null,
+};
+
+const protection: GitHubBranchProtection = {
+  requiredChecks: [{ context: 'check', appId: null }],
+  requiredApprovingReviews: 1,
+  dismissStaleReviews: false,
+  requireConversationResolution: true,
+  requiresStatusChecks: true,
+};
+
+const passingChecks: GitHubCommitChecks = {
+  runs: [
+    {
+      name: 'check',
+      status: 'completed',
+      conclusion: 'success',
+      appId: 1,
+      detailsUrl: 'https://github.com/acme/widgets/runs/1',
+      startedAt: '2026-12-05T10:00:00.000Z',
+      completedAt: '2026-12-05T10:05:00.000Z',
+    },
+  ],
+  statuses: [],
+};
+
+const approval: GitHubPullRequestReview[] = [
+  {
+    id: 1,
+    login: 'Rikkanary',
+    userId: 10,
+    state: 'APPROVED',
+    submittedAt: '2026-12-05T10:10:00.000Z',
+    commitId: headSha,
+  },
+];
+
+function assess(
+  overrides: Partial<Parameters<typeof assessMergeEligibility>[0]> = {},
+): ReturnType<typeof assessMergeEligibility> {
+  return assessMergeEligibility({
+    pull,
+    protection,
+    checks: passingChecks,
+    reviews: approval,
+    branchRulesError: null,
+    checksError: null,
+    reviewsError: null,
+    expectedHeadSha: headSha,
+    ...overrides,
+  });
+}
+
+function codes(result: ReturnType<typeof assessMergeEligibility>): string[] {
+  return result.eligibility.reasons.map((reason) => reason.code);
+}
+
+describe('merge eligibility', () => {
+  it('enables merge only when required checks and approvals are satisfied for the rendered head', () => {
+    const result = assess();
+    expect(result.eligibility.eligible).toBe(true);
+    expect(result.eligibility.requiredChecks.state).toBe('passed');
+    expect(result.eligibility.approvals).toMatchObject({
+      required: 1,
+      approved: 1,
+      satisfied: true,
+    });
+    expect(result.eligibility.reasons).toEqual([]);
+    expect(result.missing).toEqual([]);
+  });
+
+  it('keeps merge disabled when required CI is not configured', () => {
+    const result = assess({ protection: { ...protection, requiredChecks: [] } });
+    expect(result.eligibility.eligible).toBe(false);
+    expect(codes(result)).toContain('required_checks_unconfigured');
+  });
+
+  it('keeps merge disabled while a required check is running', () => {
+    const result = assess({
+      checks: {
+        runs: [{ ...passingChecks.runs[0]!, status: 'in_progress', conclusion: null }],
+        statuses: [],
+      },
+    });
+    expect(result.eligibility.eligible).toBe(false);
+    expect(codes(result)).toContain('checks_pending');
+  });
+
+  it('keeps merge disabled when a required check failed', () => {
+    const result = assess({
+      checks: {
+        runs: [{ ...passingChecks.runs[0]!, conclusion: 'failure' }],
+        statuses: [],
+      },
+    });
+    expect(result.eligibility.eligible).toBe(false);
+    expect(codes(result)).toContain('checks_failed');
+  });
+
+  it('keeps merge disabled when a required context has not been reported yet', () => {
+    const result = assess({ checks: { runs: [], statuses: [] } });
+    expect(result.eligibility.eligible).toBe(false);
+    expect(codes(result)).toContain('checks_unreported');
+  });
+
+  it('accepts a legacy commit status context when the required check has no App restriction', () => {
+    const result = assess({
+      checks: {
+        runs: [],
+        statuses: [{ context: 'check', state: 'success', targetUrl: null, description: 'ok' }],
+      },
+    });
+    expect(result.eligibility.eligible).toBe(true);
+    expect(result.eligibility.requiredChecks.items[0]?.source).toBe('status');
+  });
+
+  it('keeps merge disabled when a required approval is missing', () => {
+    const result = assess({ reviews: [] });
+    expect(result.eligibility.eligible).toBe(false);
+    expect(codes(result)).toContain('approvals_missing');
+  });
+
+  it('does not count a stale approval when branch rules dismiss stale reviews', () => {
+    const result = assess({
+      protection: { ...protection, dismissStaleReviews: true },
+      reviews: [{ ...approval[0]!, commitId: 'c'.repeat(40) }],
+    });
+    expect(result.eligibility.eligible).toBe(false);
+    expect(codes(result)).toContain('approvals_missing');
+  });
+
+  it('does not count the PR author or bot approvals', () => {
+    const result = assess({
+      reviews: [
+        { ...approval[0]!, login: 'moyu-publisher[bot]', userId: 9001 },
+        { ...approval[0]!, login: 'other[bot]', userId: 9002 },
+      ],
+    });
+    expect(result.eligibility.eligible).toBe(false);
+    expect(codes(result)).toContain('approvals_missing');
+  });
+
+  it('rejects a request for a head other than the current one', () => {
+    const result = assess({ expectedHeadSha: 'd'.repeat(40) });
+    expect(result.eligibility.eligible).toBe(false);
+    expect(codes(result)).toContain('head_changed');
+  });
+
+  it('keeps merge disabled on a merge conflict', () => {
+    const result = assess({ pull: { ...pull, mergeable: false, mergeStateStatus: 'dirty' } });
+    expect(result.eligibility.eligible).toBe(false);
+    expect(codes(result)).toContain('conflicts');
+  });
+
+  it('keeps merge disabled while GitHub has not computed mergeability', () => {
+    const result = assess({ pull: { ...pull, mergeable: null, mergeStateStatus: 'unknown' } });
+    expect(result.eligibility.eligible).toBe(false);
+    expect(codes(result)).toContain('mergeability_unknown');
+  });
+
+  it('keeps merge disabled when branch rules cannot be read', () => {
+    const result = assess({
+      branchRulesError: {
+        message: 'HTTP 403',
+        missing: '读取目标分支规则（App 需要 Administration: read）',
+      },
+    });
+    expect(result.eligibility.eligible).toBe(false);
+    expect(codes(result)).toContain('branch_rules_unreadable');
+    expect(result.missing).toHaveLength(1);
+  });
+
+  it('keeps merge disabled when checks cannot be read', () => {
+    const result = assess({
+      checks: null,
+      checksError: { message: 'HTTP 403', missing: '读取提交检查' },
+    });
+    expect(result.eligibility.eligible).toBe(false);
+    expect(codes(result)).toContain('checks_unreadable');
+  });
+
+  it('keeps merge disabled when a blocked rule has no more specific reason', () => {
+    const result = assess({ pull: { ...pull, mergeStateStatus: 'blocked' } });
+    expect(result.eligibility.eligible).toBe(false);
+    expect(codes(result)).toContain('merge_blocked');
+  });
+});

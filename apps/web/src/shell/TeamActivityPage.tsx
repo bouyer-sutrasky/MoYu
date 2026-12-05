@@ -6,6 +6,7 @@ import { Icon } from '../components/Icon';
 import { api, ApiClientError } from '../lib/api';
 import { describeApiError } from '../lib/errors';
 import { formatUpdatedAt } from '../lib/format';
+import { TeamActivityReview } from './TeamActivityReview';
 import styles from './WorkspaceShell.module.css';
 
 const ACTIVITY_LIMIT = 50;
@@ -474,8 +475,11 @@ export function TeamActivityPage({
                   <TeamActivityRow
                     key={item.id}
                     item={item}
+                    organizationId={organization.id}
                     highlighted={item.id === targetActivityId}
                     onOpenActivity={onOpenActivity}
+                    onChanged={() => void loadActivity(organization.id, true)}
+                    onSessionLost={onSessionLost}
                   />
                 ))}
               </ul>
@@ -489,13 +493,20 @@ export function TeamActivityPage({
 
 function TeamActivityRow({
   item,
+  organizationId,
   highlighted,
   onOpenActivity,
+  onChanged,
+  onSessionLost,
 }: {
   item: TeamActivityItem;
+  organizationId: string;
   highlighted: boolean;
   onOpenActivity: (activityId: string) => void;
+  onChanged: () => void;
+  onSessionLost: () => void;
 }) {
+  const [expanded, setExpanded] = useState(false);
   const pullRequest = item.pullRequest;
   return (
     <li
@@ -535,7 +546,28 @@ function TeamActivityRow({
         >
           站内定位
         </button>
+        <button
+          type="button"
+          className={styles.teamRowLink}
+          aria-expanded={expanded}
+          aria-controls={`team-activity-review-${item.id}`}
+          aria-label={`Issue #${item.issue.number} 查看改动`}
+          onClick={() => setExpanded((value) => !value)}
+        >
+          查看改动
+        </button>
       </div>
+      {expanded ? (
+        <div id={`team-activity-review-${item.id}`}>
+          <TeamActivityReview
+            organizationId={organizationId}
+            activityId={item.id}
+            issueNumber={item.issue.number}
+            onSessionLost={onSessionLost}
+            onMerged={onChanged}
+          />
+        </div>
+      ) : null}
     </li>
   );
 }

@@ -37,12 +37,18 @@ const ROLLBACK_0030 = path.join(
   'packages/db/migrations/rollback/0030_far_edwin_jarvis.down.sql',
 );
 const FORWARD_0030 = path.join(ROOT, 'packages/db/migrations/0030_far_edwin_jarvis.sql');
+const ROLLBACK_0031 = path.join(
+  ROOT,
+  'packages/db/migrations/rollback/0031_worried_morph.down.sql',
+);
+const FORWARD_0031 = path.join(ROOT, 'packages/db/migrations/0031_worried_morph.sql');
 
 let hash0026 = '';
 let hash0027 = '';
 let hash0028 = '';
 let hash0029 = '';
 let hash0030 = '';
+let hash0031 = '';
 const databases: TestDatabase[] = [];
 
 function runScript(database: TestDatabase, file: string, scriptHash: string) {
@@ -96,6 +102,9 @@ describe('0026 rollback guard and authorised purge path', () => {
       .digest('hex');
     hash0030 = createHash('sha256')
       .update(await readFile(FORWARD_0030))
+      .digest('hex');
+    hash0031 = createHash('sha256')
+      .update(await readFile(FORWARD_0031))
       .digest('hex');
   });
 
@@ -226,6 +235,9 @@ describe('0026 rollback guard and authorised purge path', () => {
 
     // Documented reverse order: 0029, 0028, then 0027, then 0026. Stage 1 still
     // needs 0025, so the stage-1 stop point is here; do not reverse 0025.
+    const mergeAuditDown = runScript(database, ROLLBACK_0031, hash0031);
+    expect(mergeAuditDown.stderr).toBe('');
+    expect(mergeAuditDown.status).toBe(0);
     const pollCursorDown = runScript(database, ROLLBACK_0030, hash0030);
     expect(pollCursorDown.stderr).toBe('');
     expect(pollCursorDown.status).toBe(0);
