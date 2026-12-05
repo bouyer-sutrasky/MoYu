@@ -103,7 +103,8 @@ psql "$DATABASE_URL" -v ON_ERROR_STOP=1 \
   requests 写）。broker 读取 0600 的 client-token→仓库映射文件。
 - 缓存凭据入口：共享仓库缓存优先使用实例 `home/bin/git-credential-moyu-app`；实例尚未生成时
   回退为 `github-app-credential.mjs --git-credential` 显式模式，不再把原始脚本名当 helper。
-  真实 `git credential fill` + broker 测试验证凭据路径，另用同一 helper 环境跑通缓存 clone/fetch。
+  真实 `git credential fill` + broker 测试验证凭据路径，另用同一 helper 环境跑通缓存 clone/fetch：
+  `node --test scripts/stage3/git-cache-broker.test.mjs`。
 - 共享工作树与缓存远端：Supervisor 对 `organization_id` 非空的仓库使用
   `https://github.com/<owner>/<repo>.git` 作为任务工作树 origin，并在缓存准备环境注入 broker
   socket/client token 与清空旧 helper 的 Git 配置；个人仓库仍用原 SSH 路径。缓存由 Supervisor

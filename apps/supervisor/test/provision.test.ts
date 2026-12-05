@@ -301,6 +301,12 @@ describe('runtime home provisioning', () => {
       'bouyer-sutrasky/shared-one',
     );
     expect(refreshed).toBe('scoped-bouyer-sutrasky/shared-one');
+
+    // A later prepare while the instance is online must keep the running
+    // generation's client token rather than revoking it.
+    const again = await prepareInstance(sharedConfig, store as never, sharedRepositoryId);
+    const againEnv = readFileSync(again.envFile, 'utf8');
+    expect(againEnv).toContain(`MOYU_GITHUB_BROKER_TOKEN=${token}`);
   });
 
   it('rejects a regular file that is not a Unix broker socket', async () => {

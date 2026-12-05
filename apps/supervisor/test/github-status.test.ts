@@ -1,3 +1,4 @@
+import { spawn, type ChildProcess } from 'node:child_process';
 import { createServer, type Server } from 'node:http';
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -6,12 +7,14 @@ import { join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 
 import type { SupervisorConfig } from '../src/config';
+import type { InstanceRow } from '../src/store';
 import { InstanceManager } from '../src/manager';
 
 const repositoryId = '00000000-0000-4000-8000-000000000001';
 let root: string;
 let socketPath: string;
 let broker: Server;
+const validTokens = new Set(['client-token']);
 
 beforeAll(async () => {
   root = mkdtempSync(join(tmpdir(), 'moyu-status-'));
@@ -19,7 +22,7 @@ beforeAll(async () => {
   broker = createServer((request, response) => {
     const supplied = (request.headers.authorization ?? '').replace(/^Bearer\s+/i, '');
     response.setHeader('content-type', 'application/json');
-    if (request.url === '/token' && supplied === 'client-token') {
+    if (request.url === '/token' && validTokens.has(supplied)) {
       response.end(JSON.stringify({ token: 'scoped', expiresAt: Date.now() + 3_600_000 }));
       return;
     }
@@ -34,8 +37,20 @@ afterAll(() => {
   rmSync(root, { recursive: true, force: true });
 });
 
+function runtimeProcess(token: string): ChildProcess {
+  return spawn('sleep', ['30'], {
+    env: {
+      PATH: process.env.PATH,
+      MOYU_GITHUB_BROKER_SOCKET: socketPath,
+      MOYU_GITHUB_BROKER_TOKEN: token,
+      MOYU_GITHUB_REPOSITORY: 'acme/widgets',
+    },
+    stdio: 'ignore',
+  });
+}
+
 describe('github credential generation status', () => {
-  function setup() {
+  function setup(token: string, pid: number) {
     const instanceEnvDir = join(root, 'instances');
     mkdirSync(instanceEnvDir, { recursive: true });
     const dshHome = join(root, 'dsh');
@@ -44,7 +59,7 @@ describe('github credential generation status', () => {
       join(instanceEnvDir, `${repositoryId}.env`),
       [
         `MOYU_GITHUB_BROKER_SOCKET=${socketPath}`,
-        'MOYU_GITHUB_BROKER_TOKEN=client-token',
+        `MOYU_GITHUB_BROKER_TOKEN=${token}`,
         'MOYU_GITHUB_REPOSITORY=acme/widgets',
       ].join('\n'),
     );
@@ -60,22 +75,22 @@ describe('github credential generation status', () => {
       status: 'active',
       deletionState: 'none',
     };
-    const instance = {
+    const row = {
       repositoryId,
       fullName: 'acme/widgets',
       defaultBranch: 'main',
       state: 'online',
       desiredState: 'online',
-      pid: process.pid,
+      pid,
       profile: 'profile',
       bridgePort: 9,
       ownership: {},
-    };
+    } as unknown as InstanceRow;
     const store = {
       getRepository: async () => repository,
-      getInstance: async () => instance,
+      getInstance: async () => row,
       updateInstance: async () => undefined,
-      listInstances: async () => [instance],
+      listInstances: async () => [row],
     };
     const config = {
       dshHome,
@@ -87,20 +102,44 @@ describe('github credential generation status', () => {
       store as never,
       { info: () => undefined, warn: () => undefined, error: () => undefined } as never,
     );
-    return { manager, instance };
+    return { manager, row };
   }
 
-  it('distinguishes prepared credentials from the current adopted generation', async () => {
-    const { manager, instance } = setup();
-    const prepared = await manager.githubCredentialStatus(repositoryId);
-    expect(prepared.prepared).toBe(true);
-    expect(prepared.current).toBe(false);
-    (manager as unknown as { adoptRuntimeHandle: (row: unknown) => void }).adoptRuntimeHandle(
-      instance,
-    );
-    const current = await manager.githubCredentialStatus(repositoryId);
-    expect(current.prepared).toBe(true);
-    expect(current.current).toBe(true);
-    expect(current.brokerReady).toBe(true);
+  it('requires the running process credential, not only the prepared env', async () => {
+    const first = runtimeProcess('client-token');
+    const second = runtimeProcess('next-token');
+    const cleanup = () => {
+      first.kill('SIGTERM');
+      second.kill('SIGTERM');
+    };
+    try {
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      const { manager, row } = setup('client-token', first.pid!);
+      const prepared = await manager.githubCredentialStatus(repositoryId);
+      expect(prepared.prepared).toBe(true);
+      expect(prepared.current).toBe(false);
+      manager.adoptRuntimeHandle(row);
+      const current = await manager.githubCredentialStatus(repositoryId);
+      expect(current.current).toBe(true);
+
+      // Rotate the on-disk token and revoke the old one. The still-running
+      // process keeps the old token, so current must become false.
+      validTokens.clear();
+      validTokens.add('next-token');
+      const rotated = setup('next-token', first.pid!);
+      rotated.manager.adoptRuntimeHandle(rotated.row);
+      const stale = await rotated.manager.githubCredentialStatus(repositoryId);
+      expect(stale.prepared).toBe(true);
+      expect(stale.current).toBe(false);
+
+      // A controlled restart with the new token restores confirmation.
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      const restarted = setup('next-token', second.pid!);
+      restarted.manager.adoptRuntimeHandle(restarted.row);
+      const recovered = await restarted.manager.githubCredentialStatus(repositoryId);
+      expect(recovered.current).toBe(true);
+    } finally {
+      cleanup();
+    }
   });
 });

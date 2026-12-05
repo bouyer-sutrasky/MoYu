@@ -4,6 +4,7 @@ import {
   closeSync,
   mkdirSync,
   openSync,
+  readFileSync,
   rmSync,
   writeFileSync,
 } from 'node:fs';
@@ -531,7 +532,7 @@ export class InstanceManager {
    * cannot prove an empty boundary stays `stopping`.
    */
   /** Reconstructs the in-memory handle for a runtime that survived a restart. */
-  private adoptRuntimeHandle(row: InstanceRow): void {
+  adoptRuntimeHandle(row: InstanceRow): void {
     if (!row.pid || !pidAlive(row.pid)) return;
     this.handles.set(row.repositoryId, { pid: row.pid, generation: ++this.generation });
   }
@@ -821,21 +822,48 @@ export class InstanceManager {
       return { mode: 'personal', prepared: false, current: false, brokerReady: false, online };
     }
     const handle = this.handles.get(repositoryId);
-    const current =
-      instance?.state === 'online' && handle !== undefined && handle.pid === instance.pid;
+    let prepared = false;
     try {
       await requestBrokerToken(socket, token, repository.fullName);
-      return { mode: 'broker', prepared: true, current, brokerReady: current, online };
-    } catch (error) {
-      return {
-        mode: 'broker',
-        prepared: false,
-        current: false,
-        brokerReady: false,
-        online,
-        error: error instanceof Error ? error.message.slice(0, 300) : String(error),
-      };
+      prepared = true;
+    } catch {
+      prepared = false;
     }
+    let current = false;
+    let runtimeError: string | undefined;
+    if (prepared && instance?.state === 'online' && handle?.pid === instance.pid) {
+      try {
+        const runtimeEnv = readFileSync(`/proc/${instance.pid}/environ`)
+          .toString('utf8')
+          .split('\0');
+        const values = new Map(
+          runtimeEnv.filter(Boolean).map((entry) => {
+            const index = entry.indexOf('=');
+            return [entry.slice(0, index), entry.slice(index + 1)] as const;
+          }),
+        );
+        const runtimeToken = values.get('MOYU_GITHUB_BROKER_TOKEN');
+        const runtimeSocket = values.get('MOYU_GITHUB_BROKER_SOCKET');
+        const runtimeRepository = values.get('MOYU_GITHUB_REPOSITORY');
+        if (runtimeToken && runtimeSocket && runtimeRepository === repository.fullName) {
+          await requestBrokerToken(runtimeSocket, runtimeToken, runtimeRepository);
+          current = true;
+        } else {
+          runtimeError = 'running process does not carry broker credentials';
+        }
+      } catch (error) {
+        runtimeError = error instanceof Error ? error.message.slice(0, 300) : String(error);
+      }
+    }
+    return {
+      mode: 'broker',
+      prepared,
+      current,
+      brokerReady: current,
+      online,
+      ...(prepared ? {} : { error: 'broker handshake failed for prepared credentials' }),
+      ...(runtimeError ? { error: runtimeError } : {}),
+    };
   }
 
   async wake(repositoryId: string, input: WakeInput): Promise<WakeResult> {

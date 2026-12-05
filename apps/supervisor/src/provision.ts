@@ -712,7 +712,24 @@ async function prepareSharedGithubAccess(
   chmodSync(emptyConfig, 0o700);
   if (privileged) chownTree(emptyConfig, uid!, gid!);
 
-  const token = randomBytes(32).toString('hex');
+  // A regular prepare may run while this instance is online. Rotating the
+  // client token would leave the running process holding a revoked credential,
+  // so keep the current token whenever the broker still accepts it.
+  const envFile = join(config.instanceEnvDir, `${repository.id}.env`);
+  let token: string | null = null;
+  if (pathExists(envFile)) {
+    const previous = parseEnvFile(envFile);
+    const candidate = previous.MOYU_GITHUB_BROKER_TOKEN;
+    if (candidate) {
+      try {
+        await requestBrokerToken(socket, candidate, repository.fullName);
+        token = candidate;
+      } catch {
+        // The broker no longer accepts it; mint a fresh client token below.
+      }
+    }
+  }
+  token ??= randomBytes(32).toString('hex');
   let tokens: Record<string, string> = {};
   if (existsSync(tokensFile)) {
     const parsed = JSON.parse(readFileSync(tokensFile, 'utf8')) as unknown;
