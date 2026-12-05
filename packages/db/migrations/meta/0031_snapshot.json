@@ -1,5 +1,5 @@
 {
-  "id": "f25213cd-4d79-472a-a460-1dea7c95facd",
+  "id": "5cee7572-1400-46fb-806e-3a17d0c4d806",
   "prevId": "917de78c-5708-46bd-80fb-afa51bdace11",
   "version": "7",
   "dialect": "postgresql",
@@ -2966,6 +2966,18 @@
           "primaryKey": false,
           "notNull": false
         },
+        "lease_token": {
+          "name": "lease_token",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "lease_expires_at": {
+          "name": "lease_expires_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
         "created_at": {
           "name": "created_at",
           "type": "timestamp with time zone",
@@ -3150,7 +3162,7 @@
         },
         "publication_merge_operations_state_check": {
           "name": "publication_merge_operations_state_check",
-          "value": "\"publication_merge_operations\".\"state\" in ('pending', 'merging', 'enqueued', 'merged', 'failed', 'superseded')"
+          "value": "\"publication_merge_operations\".\"state\" in ('pending', 'merging', 'enqueued', 'dequeued', 'merged', 'failed', 'superseded')"
         },
         "publication_merge_operations_head_check": {
           "name": "publication_merge_operations_head_check",

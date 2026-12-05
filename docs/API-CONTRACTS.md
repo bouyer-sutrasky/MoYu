@@ -108,24 +108,38 @@ Web 缓存的隔离：草稿、附件草稿、通知去重与活动已读标记�
 
 - 必需 CI 取经典分支保护的 `required_status_checks`（含 `checks` 的 app 约束），或该分支的
   repository rules；经典保护读取需要 Administration 只读，权限不足时回退到 rules endpoint。
-  两者都不可读、未配置必需检查、尚未上报、运行中、失败（非 `success`）或无法确认时禁用并返回原因。
+  规则指定 App 时，只有该 App 的 Check Run 能通过；同名 legacy commit status 没有 App 身份，
+  不能顶替（显示 `checks_unreported`）。两者都不可读、未配置必需检查、尚未上报、运行中、
+  失败（非 `success`）或无法确认时禁用并返回原因。
 - 缺少必需审批、审批因新提交失效、存在冲突、GitHub 尚未计算 mergeability、草稿/非开启 PR、
   分支落后或规则未满足（如未解决对话）时禁用。PR 作者与 bot 的批准不计入。
 - 读取检查、审批或分支规则的权限不足时返回 `permissions.missing` 并在界面说明缺项，合并保持禁用。
 
 机器人执行前重新读取成员资格（账号 active 且仍是组织成员）、仓库绑定、当前 head、CI、审批和
-规则；以成员确认的完整 SHA 请求 `merge_method=squash`。head 已变化时把旧操作标记
-`superseded`（「PR 已更新，请查看新版后重新合并」），不合并任何版本。仓库启用 merge queue 时，
-GitHub 的入队结果记为 `enqueued` 并继续轮询，只有真实 `merged` 才显示成功；操作状态为
-`pending`/`merging`/`enqueued`/`merged`/`failed`/`superseded`。合并超时先回读 PR，若远端已合并
-则按 `merge_commit_sha` 收敛，避免重复合并。阶段 5 的回滚 PR 复用同一资格判断、操作表
-（`kind='rollback'`）和执行路径。
+规则。**先核对 head，再判断 merged**：成员批准 A 后他人推送并合入 B 时，A 的操作标记
+`superseded` 且 `merged_sha` 为空；B 的外部合并事实只写入发布投影，绝不成为 A 的回滚依据。
+head 未变化时以完整 SHA 请求 `merge_method=squash`。
+
+仓库实际启用 merge queue 时（GraphQL `isMergeQueueEnabled`），客户端调用支持的
+`enqueuePullRequest(input:{pullRequestId, expectedHeadOid})` 入队，并用 `mergeQueueEntry`
+读取真实状态，不再从同步合并响应猜测。操作状态为
+`pending`/`merging`/`enqueued`/`dequeued`/`merged`/`failed`/`superseded`；队列检查失败把
+同一 head 移出但 PR 仍开放时标记 `dequeued` 并保存原因，成员修复后可用新请求重试。
+只有真实 `merged` 才显示成功。合并超时先回读 PR，若远端已合并则按 `merge_commit_sha` 收敛，
+避免重复合并。阶段 5 的回滚 PR 复用同一资格判断、操作表（`kind='rollback'`）和执行路径。
+
+执行使用数据库租约：领取时原子写入 `lease_token`/`lease_expires_at`，只有租约仍有效的
+worker 能推进操作；租约过期被接管后，旧 worker 的迟到回写不能覆盖 `merged`/`failed`/
+`superseded` 终态。并发点击按 `(repository, pr, head)` 合并为一项操作并保留首个有效请求
+账号；`client_request_id` 幂等键同时绑定发起账号、仓库、发布记录和 PR，重用同一键请求另一条
+PR 返回 409，且不会改变第一条 PR 的已有（含失败）操作。
 
 审计字段：`source_owner_id`（任务发起账号）、`requested_by`（首个有效请求合并账号）、
 `execution_login`/`execution_id`（GitHub 执行身份）、`expected_head_sha`（批准的 head）、
-`merged_sha`/`merged_at`（实际 squash 提交与时间）、`enqueued_at`、`created_at`/`updated_at`、
-`message` 与 `response`（GitHub 合并/入队应答）。团队动态投影同时保存 `merged_sha` 与
-`merged_at`，供阶段 5 回滚定位真实源 PR 与落地 SHA。
+`merged_sha`/`merged_at`（仅当批准的 head 实际合并时写入）、`enqueued_at`、
+`lease_token`/`lease_expires_at`、`created_at`/`updated_at`、`message` 与 `response`
+（GitHub 合并/入队应答）。团队动态投影同时保存 `merged_sha` 与 `merged_at`，供阶段 5 回滚
+定位真实源 PR 与落地 SHA。
 
 ## 仓库、任务与消息
 

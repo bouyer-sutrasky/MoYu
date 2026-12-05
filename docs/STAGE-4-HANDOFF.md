@@ -44,27 +44,37 @@
 - 接口：`GET .../activity/:activityId/review` 返回 `eligibility`、
   `pullRequest.headSha`/`shortHeadSha`、`files`、`reviewers`、`timeline`、`operation`、
   `permissions.missing`、`canRequestMerge`；`POST .../merge` 返回 202 的
-  `operation`，状态为 `pending|merging|enqueued|merged|failed|superseded`。
+  `operation`，状态为 `pending|merging|enqueued|dequeued|merged|failed|superseded`。
 - 资格原因代码：`pr_missing`、`pr_not_open`、`draft`、`head_changed`、`conflicts`、
   `mergeability_unknown`、`required_checks_unconfigured`、`checks_unreported`、
   `checks_pending`、`checks_failed`、`checks_unreadable`、`approvals_missing`、
   `reviews_unreadable`、`branch_rules_unreadable`、`branch_rules_unavailable`、
   `merge_blocked`、`permission_missing`。
 - 必需 CI 以目标分支的经典分支保护（`required_status_checks`，含 app 约束）为准；读取
-  经典保护需要 Administration 只读，权限不足时回退到 repository rules endpoint。两者都
-  不可读或没有必需检查时保持禁用，不会把「无规则」当作可合并。
+  经典保护需要 Administration 只读，权限不足时回退到 repository rules endpoint。规则指定
+  App 时只接受该 App 的 Check Run，同名 legacy commit status 不能顶替；两者都不可读或没有
+  必需检查时保持禁用，不会把「无规则」当作可合并。
 - 审批取 PR 当前 head 上每个账号的最新 review；`dismiss_stale_reviews`/ruleset 的
   stale 语义下旧提交的批准不计入；PR 作者与 bot 的批准不计入。合并前仍由 GitHub 分支规则
   做最终把关。
-- 仓库启用 merge queue 时使用支持 expected SHA 的 merge 接口；202/入队文案记为
-  `enqueued`，后台轮询到真实合并才写 `merged`。未观察到真实仓库的队列行为，待补验。
+- 机器人执行前先核对 head，再判断 merged。成员批准 A、他人推送并合入 B 时，A 的操作标记
+  `superseded` 且不写 `merged_sha`；B 的外部合并事实只写发布投影，不进入 A 的回滚依据。
+- 仓库实际启用 merge queue 时使用 GitHub GraphQL `isMergeQueueEnabled` 判定，并以
+  `enqueuePullRequest(input:{pullRequestId, expectedHeadOid})` 入队，读取 `mergeQueueEntry`
+  的真实状态；队列检查失败移出但 PR 开放时标记 `dequeued` 并保存原因，成员修复可用新请求
+  重试。未观察到真实仓库的队列行为，待补验。
+- 执行使用数据库租约：原子领取写入 `lease_token`/`lease_expires_at`，只有租约仍有效的
+  worker 能推进；租约过期被接管后，旧 worker 的迟到回写不能覆盖终态。
+- `client_request_id` 幂等键同时绑定发起账号、仓库、发布记录和 PR；同一键用于另一条 PR 返回
+  409，且不改变第一条 PR 的已有操作。
 
 ## 审计字段
 
 `publication_merge_operations` 保留：`source_owner_id`（任务发起账号）、`requested_by`
 （首个有效请求合并账号）、`execution_login`/`execution_id`（GitHub 执行身份）、
-`expected_head_sha`（批准的完整 head）、`merged_sha`/`merged_at`（实际 squash 提交与时间）、
-`enqueued_at`、`created_at`/`updated_at`、`message`、`response`。团队动态投影同步保存
+`expected_head_sha`（批准的完整 head）、`merged_sha`/`merged_at`（仅当批准的 head 实际合并
+时写入）、`enqueued_at`、`lease_token`/`lease_expires_at`、`created_at`/`updated_at`、
+`message`、`response`。团队动态投影同步保存
 `merged_sha`/`merged_at`，阶段 5 回滚可直接定位真实源 PR 与落地 SHA。
 
 ## 数据库迁移与回退
@@ -97,9 +107,9 @@ psql "$DATABASE_URL" -v ON_ERROR_STOP=1 \
 | --- | --- |
 | `pnpm check` | 通过（lint、format、typecheck、全部 unit tests） |
 | `pnpm build` | 通过（contracts/db/web/api/dispatcher/supervisor） |
-| `TEST_DATABASE_ADMIN_URL=... pnpm test:integration`（真实 PostgreSQL） | 通过：db 21 文件/75 测试、API 25 文件/205 测试、dispatcher 22 文件/131 通过 + 1 跳过、supervisor 1 文件/4 测试 |
-| `pnpm --filter @moyu/api exec vitest run test/merge-eligibility.test.ts` | 15/15 通过 |
-| `pnpm --filter @moyu/api exec vitest run test/integration/merges.integration.test.ts` | 10/10 通过（A→B、失败 CI、缺审批、冲突、双人并发、超时回读、入队→合并、权限不足、成员越权） |
+| `TEST_DATABASE_ADMIN_URL=... pnpm test:integration`（真实 PostgreSQL） | 通过：db 21 文件/75 测试、API 25 文件/211 测试、dispatcher 22 文件/131 通过 + 1 跳过、supervisor 1 文件/4 测试 |
+| `pnpm --filter @moyu/api exec vitest run test/merge-eligibility.test.ts` | 16/16 通过 |
+| `pnpm --filter @moyu/api exec vitest run test/integration/merges.integration.test.ts` | 16/16 通过（含 A→B 外部合并、CI 来源、真实队列入队/合并/出队重试、双 worker 租约、租约过期接管、跨 PR 幂等键，以及原有失败 CI/缺审批/冲突/超时/权限/成员越权） |
 | `pnpm --filter @moyu/db exec vitest run test/integration/rollback-0031.integration.test.ts` | 3/3 通过 |
 | 隔离浏览器验收 `node scripts/stage4/e2e.mjs` | 通过；结果见 `docs/evidence/org-collab/stage-4/after-e2e-result.json` |
 

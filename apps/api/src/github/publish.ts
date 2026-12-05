@@ -120,6 +120,40 @@ export interface GitHubMergeResult {
   status: number;
 }
 
+/** One entry in GitHub's merge queue, read from the supported GraphQL API. */
+export interface GitHubMergeQueueEntry {
+  id: string;
+  /** QUEUED | AWAITING_CHECKS | MERGEABLE | UNMERGEABLE | LOCKED. */
+  state: string;
+  position: number | null;
+  enqueuedAt: string | null;
+  estimatedTimeToMerge: number | null;
+}
+
+/**
+ * The PR's queue state. `isMergeQueueEnabled` says whether the target branch
+ * uses a merge queue at all; `entry` is the real queue entry, not a guess from
+ * a synchronous merge response.
+ */
+export interface GitHubPullRequestQueueState {
+  pullRequestId: string;
+  headSha: string;
+  isInMergeQueue: boolean;
+  isMergeQueueEnabled: boolean;
+  entry: GitHubMergeQueueEntry | null;
+  state: 'open' | 'merged' | 'closed';
+  baseBranch: string;
+  mergeStateStatus: string | null;
+  mergedAt: string | null;
+  mergeCommitSha: string | null;
+}
+
+export interface GitHubEnqueueResult {
+  enqueued: boolean;
+  entry: GitHubMergeQueueEntry | null;
+  message: string;
+}
+
 export interface CreateIssueInput {
   fullName: string;
   title: string;
@@ -167,6 +201,12 @@ export interface GitHubPublisher {
     number: number,
     input: { sha: string; mergeMethod: 'squash' },
   ): Promise<GitHubMergeResult>;
+  getPullRequestQueueState?(fullName: string, number: number): Promise<GitHubPullRequestQueueState>;
+  enqueuePullRequest?(
+    fullName: string,
+    number: number,
+    expectedHeadSha: string,
+  ): Promise<GitHubEnqueueResult>;
 }
 
 /** The merge gate requires every read below; production App mode provides them. */
@@ -184,6 +224,12 @@ export interface GitHubMergePublisher extends GitHubPublisher {
     number: number,
     input: { sha: string; mergeMethod: 'squash' },
   ): Promise<GitHubMergeResult>;
+  getPullRequestQueueState(fullName: string, number: number): Promise<GitHubPullRequestQueueState>;
+  enqueuePullRequest(
+    fullName: string,
+    number: number,
+    expectedHeadSha: string,
+  ): Promise<GitHubEnqueueResult>;
 }
 
 /** Narrows a publisher to the merge-capable variant without casting in callers. */
@@ -193,7 +239,9 @@ export function asMergePublisher(publisher: GitHubPublisher): GitHubMergePublish
     typeof publisher.getCommitChecks === 'function' &&
     typeof publisher.listPullRequestReviews === 'function' &&
     typeof publisher.listPullRequestFiles === 'function' &&
-    typeof publisher.mergePullRequest === 'function'
+    typeof publisher.mergePullRequest === 'function' &&
+    typeof publisher.getPullRequestQueueState === 'function' &&
+    typeof publisher.enqueuePullRequest === 'function'
     ? (publisher as GitHubMergePublisher)
     : null;
 }
@@ -477,6 +525,25 @@ function parseBranchRules(row: unknown): GitHubBranchProtection | null {
   };
 }
 
+function parseMergeQueueEntry(value: unknown): GitHubMergeQueueEntry | null {
+  if (typeof value !== 'object' || value === null) return null;
+  const entry = value as {
+    id?: unknown;
+    state?: unknown;
+    position?: unknown;
+    enqueuedAt?: unknown;
+    estimatedTimeToMerge?: unknown;
+  };
+  if (typeof entry.id !== 'string' || entry.id.length === 0) return null;
+  return {
+    id: entry.id,
+    state: typeof entry.state === 'string' ? entry.state : 'QUEUED',
+    position: nullableNumber(entry.position),
+    enqueuedAt: nullableString(entry.enqueuedAt),
+    estimatedTimeToMerge: nullableNumber(entry.estimatedTimeToMerge),
+  };
+}
+
 function base64url(value: string | Buffer): string {
   return Buffer.from(value).toString('base64url');
 }
@@ -572,6 +639,71 @@ class AppGitHubPublisher implements GitHubMergePublisher {
         retryable: false,
       });
     }
+  }
+
+  private async graphqlRequest<T>(
+    query: string,
+    variables: Record<string, unknown>,
+    token: string,
+  ): Promise<T> {
+    const endpoint = `${this.config.githubApiBaseUrl.replace(/\/$/, '')}/graphql`;
+    let response: Response;
+    try {
+      response = await fetch(endpoint, {
+        method: 'POST',
+        headers: {
+          authorization: `Bearer ${token}`,
+          accept: 'application/vnd.github+json',
+          'x-github-api-version': '2022-11-28',
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify({ query, variables }),
+        signal: AbortSignal.timeout(this.config.githubPublishTimeoutMs),
+      });
+    } catch {
+      throw new GitHubPublishError(
+        'GitHub GraphQL did not answer in time; the result is unconfirmed',
+        {
+          status: null,
+          retryable: true,
+        },
+      );
+    }
+    const text = await response.text();
+    if (!response.ok) {
+      const retryable = response.status === 429 || response.status >= 500;
+      throw new GitHubPublishError(
+        `GitHub GraphQL failed with HTTP ${response.status}${retryable ? ' (retryable)' : ''}`,
+        { status: response.status, retryable },
+      );
+    }
+    let parsed: { data?: T; errors?: Array<{ message?: unknown; type?: unknown }> } | null = null;
+    try {
+      parsed = text ? JSON.parse(text) : null;
+    } catch {
+      throw new GitHubPublishError('GitHub GraphQL returned unreadable JSON', {
+        status: response.status,
+        retryable: false,
+      });
+    }
+    if (parsed?.errors && parsed.errors.length > 0) {
+      const message = parsed.errors
+        .map((error) => (typeof error.message === 'string' ? error.message : String(error)))
+        .join('; ')
+        .slice(0, 500);
+      const type = parsed.errors[0]?.type;
+      throw new GitHubPublishError(
+        `GitHub GraphQL rejected the request: ${message}${typeof type === 'string' ? ` (${type})` : ''}`,
+        { status: response.status, retryable: false },
+      );
+    }
+    if (!parsed || parsed.data === undefined) {
+      throw new GitHubPublishError('GitHub GraphQL returned no data', {
+        status: response.status,
+        retryable: false,
+      });
+    }
+    return parsed.data;
   }
 
   private async installationToken(fullName: string): Promise<string> {
@@ -795,6 +927,126 @@ class AppGitHubPublisher implements GitHubMergePublisher {
       message,
       enqueued: !merged && (result.status === 202 || /queue/i.test(message)),
       status: result.status,
+    };
+  }
+
+  /**
+   * Reads the PR's real merge-queue state with GitHub's supported GraphQL API.
+   * `isMergeQueueEnabled` is authoritative for choosing the enqueue path; a
+   * synchronous merge response is never used to guess whether a queue exists.
+   */
+  async getPullRequestQueueState(
+    fullName: string,
+    number: number,
+  ): Promise<GitHubPullRequestQueueState> {
+    const token = await this.installationToken(fullName);
+    const [owner, name] = fullName.split('/');
+    if (!owner || !name) {
+      throw new GitHubPublishError('repository must be owner/name', {
+        status: null,
+        retryable: false,
+      });
+    }
+    const data = await this.graphqlRequest<{
+      repository?: {
+        pullRequest?: {
+          id?: unknown;
+          headRefOid?: unknown;
+          isInMergeQueue?: unknown;
+          isMergeQueueEnabled?: unknown;
+          state?: unknown;
+          merged?: unknown;
+          mergedAt?: unknown;
+          mergeCommitSha?: unknown;
+          mergeStateStatus?: unknown;
+          baseRefName?: unknown;
+          mergeQueueEntry?: unknown;
+        } | null;
+      } | null;
+    }>(
+      `query($owner: String!, $name: String!, $number: Int!) {
+        repository(owner: $owner, name: $name) {
+          pullRequest(number: $number) {
+            id
+            headRefOid
+            isInMergeQueue
+            isMergeQueueEnabled
+            state
+            merged
+            mergedAt
+            mergeCommitSha
+            mergeStateStatus
+            baseRefName
+            mergeQueueEntry { id state position enqueuedAt estimatedTimeToMerge }
+          }
+        }
+      }`,
+      { owner, name, number },
+      token,
+    );
+    const pull = data.repository?.pullRequest;
+    if (!pull || typeof pull.id !== 'string' || typeof pull.headRefOid !== 'string') {
+      throw new GitHubPublishError('GitHub returned no pull request for the queue state', {
+        status: null,
+        retryable: false,
+      });
+    }
+    const merged = pull.merged === true || pull.state === 'MERGED';
+    return {
+      pullRequestId: pull.id,
+      headSha: pull.headRefOid,
+      isInMergeQueue: pull.isInMergeQueue === true,
+      isMergeQueueEnabled: pull.isMergeQueueEnabled === true,
+      entry: parseMergeQueueEntry(pull.mergeQueueEntry),
+      state: merged ? 'merged' : pull.state === 'OPEN' ? 'open' : 'closed',
+      baseBranch: typeof pull.baseRefName === 'string' ? pull.baseRefName : '',
+      mergeStateStatus: nullableString(pull.mergeStateStatus),
+      mergedAt: nullableString(pull.mergedAt),
+      mergeCommitSha: nullableString(pull.mergeCommitSha),
+    };
+  }
+
+  /**
+   * Adds the PR to the merge queue with the expected head SHA. GitHub rejects
+   * the mutation when the branch moved or the queue is unavailable; the error
+   * is propagated so the operation is invalidated rather than silently merged.
+   */
+  async enqueuePullRequest(
+    fullName: string,
+    number: number,
+    expectedHeadSha: string,
+  ): Promise<GitHubEnqueueResult> {
+    const state = await this.getPullRequestQueueState(fullName, number);
+    if (state.headSha !== expectedHeadSha) {
+      return { enqueued: false, entry: null, message: 'PR 已更新，旧 head 不能入队。' };
+    }
+    if (state.entry) {
+      return { enqueued: true, entry: state.entry, message: 'PR 已在合并队列中。' };
+    }
+    if (!state.isMergeQueueEnabled) {
+      return {
+        enqueued: false,
+        entry: null,
+        message: '目标分支未启用 merge queue。',
+      };
+    }
+    const token = await this.installationToken(fullName);
+    const data = await this.graphqlRequest<{
+      enqueuePullRequest?: { mergeQueueEntry?: unknown } | null;
+    }>(
+      `mutation($input: EnqueuePullRequestInput!) {
+        enqueuePullRequest(input: $input) {
+          mergeQueueEntry { id state position enqueuedAt estimatedTimeToMerge }
+        }
+      }`,
+      { input: { pullRequestId: state.pullRequestId, expectedHeadOid: expectedHeadSha } },
+      token,
+    );
+    const entry = parseMergeQueueEntry(data.enqueuePullRequest?.mergeQueueEntry);
+    return {
+      enqueued: true,
+      entry,
+      message: entry ? '已加入合并队列。' : 'GitHub 已接受入队请求，等待队列条目。',
     };
   }
 }

@@ -72,6 +72,13 @@ export const publicationMergeOperations = pgTable(
     response: jsonb('response'),
     attempts: integer('attempts').notNull().default(0),
     lastCheckedAt: timestamp('last_checked_at', { withTimezone: true }),
+    /**
+     * Worker lease. A claim writes a fresh token and expiry; every later write
+     * must present the same token, so a worker whose lease expired cannot
+     * overwrite the terminal state produced by the worker that took over.
+     */
+    leaseToken: uuid('lease_token'),
+    leaseExpiresAt: timestamp('lease_expires_at', { withTimezone: true }),
     createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
     updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
   },
@@ -91,7 +98,7 @@ export const publicationMergeOperations = pgTable(
     check('publication_merge_operations_kind_check', sql`${table.kind} in ('merge', 'rollback')`),
     check(
       'publication_merge_operations_state_check',
-      sql`${table.state} in ('pending', 'merging', 'enqueued', 'merged', 'failed', 'superseded')`,
+      sql`${table.state} in ('pending', 'merging', 'enqueued', 'dequeued', 'merged', 'failed', 'superseded')`,
     ),
     check(
       'publication_merge_operations_head_check',

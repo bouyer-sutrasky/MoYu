@@ -30,12 +30,15 @@ import {
   type GitHubBranchProtection,
   type GitHubCheckRun,
   type GitHubCommitChecks,
+  type GitHubEnqueueResult,
   type GitHubIssue,
   type GitHubMergePublisher,
+  type GitHubMergeQueueEntry,
   type GitHubMergeResult,
   type GitHubPullRequest,
   type GitHubPullRequestDetail,
   type GitHubPullRequestFile,
+  type GitHubPullRequestQueueState,
   type GitHubPullRequestReview,
   type GitHubStatusContext,
 } from '../../src/github/publish';
@@ -91,8 +94,28 @@ class FakeMergePublisher implements GitHubMergePublisher {
       patch: '@@ -1,2 +1,3 @@\n-focus\n+focus again',
     },
   ];
-  mergeMode: 'merged' | 'enqueued' | 'timeout' | 'failure' = 'merged';
+  mergeMode: 'merged' | 'timeout' | 'failure' = 'merged';
   mergeCalls: Array<{ sha: string; method: 'squash'; token: string }> = [];
+  requiredCheckAppId: number | null = null;
+  statusOnly = false;
+  queueEnabled = false;
+  queueEntry: GitHubMergeQueueEntry | null = null;
+  queueEnqueueCalls: string[] = [];
+  mergeShas: string[] = [];
+  private mergeGate: Promise<void> | null = null;
+  private releaseGate: (() => void) | null = null;
+
+  holdNextMerge(): void {
+    this.mergeGate = new Promise((resolve) => {
+      this.releaseGate = resolve;
+    });
+  }
+
+  releaseNextMerge(): void {
+    this.releaseGate?.();
+    this.releaseGate = null;
+    this.mergeGate = null;
+  }
 
   reset(): void {
     this.headSha = HEAD_A;
@@ -123,6 +146,13 @@ class FakeMergePublisher implements GitHubMergePublisher {
     ];
     this.mergeMode = 'merged';
     this.mergeCalls = [];
+    this.requiredCheckAppId = null;
+    this.statusOnly = false;
+    this.queueEnabled = false;
+    this.queueEntry = null;
+    this.queueEnqueueCalls = [];
+    this.mergeShas = [];
+    this.releaseNextMerge();
   }
 
   async createIssue(): Promise<GitHubIssue> {
@@ -149,19 +179,28 @@ class FakeMergePublisher implements GitHubMergePublisher {
   async getCommitChecks(): Promise<GitHubCommitChecks> {
     if (this.checksError) throw this.checksError;
     const runs: GitHubCheckRun[] = [];
-    if (this.checkMode !== 'unreported') {
+    if (!this.statusOnly && this.checkMode !== 'unreported') {
       runs.push({
         name: 'check',
         status: this.checkMode === 'pending' ? 'in_progress' : 'completed',
         conclusion:
           this.checkMode === 'passed' ? 'success' : this.checkMode === 'failed' ? 'failure' : null,
-        appId: 1,
+        appId: this.requiredCheckAppId ?? 1,
         detailsUrl: 'https://github.com/acme/widgets/runs/1',
         startedAt: '2026-12-05T10:00:00.000Z',
         completedAt: '2026-12-05T10:05:00.000Z',
       });
     }
-    const statuses: GitHubStatusContext[] = [];
+    const statuses: GitHubStatusContext[] = this.statusOnly
+      ? [
+          {
+            context: 'check',
+            state: 'success',
+            targetUrl: 'https://github.com/acme/widgets/status/1',
+            description: 'legacy status',
+          },
+        ]
+      : [];
     return { runs, statuses };
   }
 
@@ -178,16 +217,57 @@ class FakeMergePublisher implements GitHubMergePublisher {
     return { files: this.files, truncated: false };
   }
 
+  async getPullRequestQueueState(): Promise<GitHubPullRequestQueueState> {
+    return {
+      pullRequestId: 'PR_node_77',
+      headSha: this.headSha,
+      isInMergeQueue: this.queueEntry !== null,
+      isMergeQueueEnabled: this.queueEnabled,
+      entry: this.queueEntry,
+      state: this.merged ? 'merged' : 'open',
+      baseBranch: 'main',
+      mergeStateStatus: this.mergeStateStatus,
+      mergedAt: this.merged ? '2026-12-05T10:30:00.000Z' : null,
+      mergeCommitSha: this.mergedSha,
+    };
+  }
+
+  async enqueuePullRequest(
+    _fullName: string,
+    _number: number,
+    expectedHeadSha: string,
+  ): Promise<GitHubEnqueueResult> {
+    this.queueEnqueueCalls.push(expectedHeadSha);
+    if (expectedHeadSha !== this.headSha) {
+      return { enqueued: false, entry: null, message: 'PR 已更新' };
+    }
+    if (!this.queueEnabled) {
+      return { enqueued: false, entry: null, message: '目标分支未启用 merge queue' };
+    }
+    this.queueEntry = this.queueEntry ?? {
+      id: 'queue-entry-1',
+      state: 'QUEUED',
+      position: 1,
+      enqueuedAt: '2026-12-05T10:15:00.000Z',
+      estimatedTimeToMerge: 120,
+    };
+    return { enqueued: true, entry: this.queueEntry, message: '已加入合并队列。' };
+  }
+
   async mergePullRequest(
     _fullName: string,
     _number: number,
     input: { sha: string; mergeMethod: 'squash' },
   ): Promise<GitHubMergeResult> {
+    const callIndex = this.mergeCalls.length;
     this.mergeCalls.push({
       sha: input.sha,
       method: input.mergeMethod,
       token: 'installation-token',
     });
+    if (callIndex === 0 && this.mergeGate) {
+      await this.mergeGate;
+    }
     if (this.mergeMode === 'timeout') {
       this.merged = true;
       this.mergedSha = MERGED_SHA;
@@ -202,20 +282,12 @@ class FakeMergePublisher implements GitHubMergePublisher {
         retryable: false,
       });
     }
-    if (this.mergeMode === 'enqueued') {
-      return {
-        merged: false,
-        sha: null,
-        message: 'Pull request queued for merging',
-        enqueued: true,
-        status: 202,
-      };
-    }
+    const sha = this.mergeShas[callIndex] ?? MERGED_SHA;
     this.merged = true;
-    this.mergedSha = MERGED_SHA;
+    this.mergedSha = sha;
     return {
       merged: true,
-      sha: MERGED_SHA,
+      sha,
       message: 'Pull request successfully merged',
       enqueued: false,
       status: 200,
@@ -303,11 +375,11 @@ async function review(
 
 async function requestMerge(
   cookie: string,
-  input: { clientRequestId?: string; headSha: string },
+  input: { clientRequestId?: string; headSha: string; activityId?: string },
 ): Promise<{ statusCode: number; body: unknown }> {
   const response = await harness.app.inject({
     method: 'POST',
-    url: `/api/v1/organizations/${harness.organizationId}/activity/${harness.publicationId}/merge`,
+    url: `/api/v1/organizations/${harness.organizationId}/activity/${input.activityId ?? harness.publicationId}/merge`,
     headers: { cookie },
     payload: {
       clientRequestId: input.clientRequestId ?? randomUUID(),
@@ -315,6 +387,15 @@ async function requestMerge(
     },
   });
   return { statusCode: response.statusCode, body: response.json() };
+}
+
+async function waitFor(predicate: () => boolean | Promise<boolean>, timeoutMs = 10_000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (await predicate()) return;
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+  throw new Error('condition did not become true');
 }
 
 async function operations(): Promise<Array<typeof publicationMergeOperations.$inferSelect>> {
@@ -593,33 +674,74 @@ describe('shared PR review and merge', () => {
     expect(harness.publisher.mergeCalls).toHaveLength(1);
   });
 
-  it('shows an enqueued merge separately and updates it once the queue merges', async () => {
-    harness.publisher.mergeMode = 'enqueued';
+  it('binds the audit to the member-approved head when another version is merged externally', async () => {
     const cookie = harness.cookies.get('Rikkanary') ?? '';
     expect((await requestMerge(cookie, { headSha: HEAD_A })).statusCode).toBe(202);
 
-    const deadline = Date.now() + 10_000;
-    let enqueued: typeof publicationMergeOperations.$inferSelect | undefined;
-    while (Date.now() < deadline) {
+    // The member approved A; someone pushes and merges B.
+    harness.publisher.headSha = HEAD_B;
+    harness.publisher.merged = true;
+    harness.publisher.mergedSha = MERGED_SHA;
+
+    const terminal = await waitForTerminalOperation();
+    expect(terminal.state).toBe('superseded');
+    expect(terminal.expectedHeadSha).toBe(HEAD_A);
+    expect(terminal.mergedSha).toBeNull();
+
+    const [publication] = await harness.database
+      .select()
+      .from(organizationPublications)
+      .where(eq(organizationPublications.id, harness.publicationId));
+    expect(publication?.prState).toBe('merged');
+    expect(publication?.prHeadSha).toBe(HEAD_B);
+    expect(publication?.mergedSha).toBe(MERGED_SHA);
+  });
+
+  it('does not accept a same-named legacy status when the required check names an App', async () => {
+    harness.publisher.protection = {
+      requiredChecks: [{ context: 'check', appId: 1 }],
+      requiredApprovingReviews: 1,
+      dismissStaleReviews: false,
+      requireConversationResolution: true,
+      requiresStatusChecks: true,
+    };
+    harness.publisher.statusOnly = true;
+    const cookie = harness.cookies.get('Rikkanary') ?? '';
+    const listed = await review(cookie);
+    expect(listed.data?.eligibility.eligible).toBe(false);
+    expect(listed.data?.eligibility.reasons.map((item) => item.code)).toContain(
+      'checks_unreported',
+    );
+    expect(listed.data?.canRequestMerge).toBe(false);
+
+    const direct = await requestMerge(cookie, { headSha: HEAD_A });
+    expect(direct.statusCode).toBe(409);
+    expect(await operations()).toHaveLength(0);
+  });
+
+  it('enqueues through the merge queue API and merges only when the queue reports merged', async () => {
+    harness.publisher.queueEnabled = true;
+    const cookie = harness.cookies.get('Rikkanary') ?? '';
+    expect((await requestMerge(cookie, { headSha: HEAD_A })).statusCode).toBe(202);
+
+    await waitFor(async () => {
       await processPublicationMergeOperations(
         { config: harness.config, database: harness.database, publisher: harness.publisher },
         logger,
       );
       const [row] = await operations();
-      if (row?.state === 'enqueued') {
-        enqueued = row;
-        break;
-      }
-      await new Promise((resolve) => setTimeout(resolve, 50));
-    }
-    expect(enqueued?.state).toBe('enqueued');
-    expect(enqueued?.enqueuedAt).not.toBeNull();
+      return row?.state === 'enqueued';
+    });
+    expect(harness.publisher.queueEnqueueCalls).toEqual([HEAD_A]);
+    expect(harness.publisher.mergeCalls).toHaveLength(0);
     const listed = await review(cookie);
     expect(listed.data?.operation?.state).toBe('enqueued');
     expect(listed.data?.operation?.enqueued).toBe(true);
 
+    harness.publisher.queueEntry = null;
     harness.publisher.merged = true;
     harness.publisher.mergedSha = MERGED_SHA;
+    const [enqueued] = await operations();
     await harness.database
       .update(publicationMergeOperations)
       .set({ lastCheckedAt: new Date(Date.now() - 10_000) })
@@ -627,6 +749,173 @@ describe('shared PR review and merge', () => {
     const terminal = await waitForTerminalOperation();
     expect(terminal.state).toBe('merged');
     expect(terminal.mergedSha).toBe(MERGED_SHA);
+    expect(harness.publisher.mergeCalls).toHaveLength(0);
+  });
+
+  it('shows a queue removal reason and allows a new request after the conditions are fixed', async () => {
+    harness.publisher.queueEnabled = true;
+    const cookie = harness.cookies.get('Rikkanary') ?? '';
+    expect((await requestMerge(cookie, { headSha: HEAD_A })).statusCode).toBe(202);
+    await waitFor(async () => {
+      await processPublicationMergeOperations(
+        { config: harness.config, database: harness.database, publisher: harness.publisher },
+        logger,
+      );
+      const [row] = await operations();
+      return row?.state === 'enqueued';
+    });
+
+    // A queue check fails: GitHub removes the entry while the PR stays open.
+    harness.publisher.queueEntry = null;
+    harness.publisher.merged = false;
+    harness.publisher.mergeStateStatus = 'blocked';
+    const [enqueued] = await operations();
+    await harness.database
+      .update(publicationMergeOperations)
+      .set({ lastCheckedAt: new Date(Date.now() - 10_000) })
+      .where(eq(publicationMergeOperations.id, enqueued!.id));
+    await waitFor(async () => {
+      await processPublicationMergeOperations(
+        { config: harness.config, database: harness.database, publisher: harness.publisher },
+        logger,
+      );
+      const [row] = await operations();
+      return row?.state === 'dequeued';
+    });
+    const [dequeued] = await operations();
+    expect(dequeued?.message).toContain('已从合并队列移出');
+
+    harness.publisher.mergeStateStatus = 'clean';
+    const listed = await review(cookie);
+    expect(listed.data?.canRequestMerge).toBe(true);
+    const retried = await requestMerge(cookie, {
+      headSha: HEAD_A,
+      clientRequestId: 'queue-retry-request',
+    });
+    expect(retried.statusCode).toBe(202);
+    await waitFor(async () => {
+      await processPublicationMergeOperations(
+        { config: harness.config, database: harness.database, publisher: harness.publisher },
+        logger,
+      );
+      const [row] = await operations();
+      return row?.state === 'enqueued';
+    });
+    expect(harness.publisher.queueEnqueueCalls).toHaveLength(2);
+  });
+
+  it('lets only one worker execute a pending operation during the lease', async () => {
+    harness.publisher.holdNextMerge();
+    const cookie = harness.cookies.get('Rikkanary') ?? '';
+    expect((await requestMerge(cookie, { headSha: HEAD_A })).statusCode).toBe(202);
+
+    const first = processPublicationMergeOperations(
+      { config: harness.config, database: harness.database, publisher: harness.publisher },
+      logger,
+    );
+    await waitFor(() => harness.publisher.mergeCalls.length === 1);
+    // The first worker now owns the operation (state merging, lease valid).
+    const second = processPublicationMergeOperations(
+      { config: harness.config, database: harness.database, publisher: harness.publisher },
+      logger,
+    );
+    await second;
+    expect(harness.publisher.mergeCalls).toHaveLength(1);
+
+    harness.publisher.releaseNextMerge();
+    await first;
+    const terminal = await waitForTerminalOperation();
+    expect(terminal.state).toBe('merged');
+    expect(harness.publisher.mergeCalls).toHaveLength(1);
+  });
+
+  it('does not let a late worker overwrite the terminal state after lease takeover', async () => {
+    const LATE_SHA = 'd'.repeat(40);
+    const TAKEOVER_SHA = 'f'.repeat(40);
+    harness.publisher.holdNextMerge();
+    harness.publisher.mergeShas = [LATE_SHA, TAKEOVER_SHA];
+    const cookie = harness.cookies.get('Rikkanary') ?? '';
+    expect((await requestMerge(cookie, { headSha: HEAD_A })).statusCode).toBe(202);
+
+    const first = processPublicationMergeOperations(
+      { config: harness.config, database: harness.database, publisher: harness.publisher },
+      logger,
+    );
+    await waitFor(() => harness.publisher.mergeCalls.length === 1);
+    const [claimed] = await operations();
+    await harness.database
+      .update(publicationMergeOperations)
+      .set({ leaseExpiresAt: new Date(Date.now() - 1_000) })
+      .where(eq(publicationMergeOperations.id, claimed!.id));
+
+    const second = processPublicationMergeOperations(
+      { config: harness.config, database: harness.database, publisher: harness.publisher },
+      logger,
+    );
+    await second;
+    const [takeover] = await operations();
+    expect(takeover?.state).toBe('merged');
+    expect(takeover?.mergedSha).toBe(TAKEOVER_SHA);
+
+    harness.publisher.releaseNextMerge();
+    await first;
+    const [afterLate] = await operations();
+    expect(afterLate?.mergedSha).toBe(TAKEOVER_SHA);
+    const [publication] = await harness.database
+      .select()
+      .from(organizationPublications)
+      .where(eq(organizationPublications.id, harness.publicationId));
+    expect(publication?.mergedSha).toBe(TAKEOVER_SHA);
+  });
+
+  it('binds the idempotency key to the publication and PR', async () => {
+    const cookie = harness.cookies.get('Rikkanary') ?? '';
+    const first = await requestMerge(cookie, {
+      headSha: HEAD_A,
+      clientRequestId: 'cross-pr-key',
+    });
+    expect(first.statusCode).toBe(202);
+    const [firstOperation] = await operations();
+    await harness.database
+      .update(publicationMergeOperations)
+      .set({ state: 'failed', message: 'first PR failed' })
+      .where(eq(publicationMergeOperations.id, firstOperation!.id));
+
+    const [otherPublication] = await harness.database
+      .insert(organizationPublications)
+      .values({
+        organizationId: harness.organizationId,
+        repositoryId: harness.repositoryId,
+        issueNumber: 43,
+        issueId: 7002,
+        issueUrl: 'https://github.com/acme/widgets/issues/43',
+        issueTitle: 'Second published task',
+        sourceOwnerId: harness.owners.get('Xero-Blip')!.id,
+        prNumber: 78,
+        prId: 8002,
+        prUrl: 'https://github.com/acme/widgets/pull/78',
+        prHeadSha: HEAD_A,
+        prState: 'open',
+        checksState: 'passed',
+      })
+      .returning();
+    try {
+      const conflict = await requestMerge(cookie, {
+        headSha: HEAD_A,
+        clientRequestId: 'cross-pr-key',
+        activityId: otherPublication!.id,
+      });
+      expect(conflict.statusCode).toBe(409);
+      const [unchanged] = await operations();
+      expect(unchanged?.id).toBe(firstOperation?.id);
+      expect(unchanged?.state).toBe('failed');
+      expect(unchanged?.message).toBe('first PR failed');
+      expect(unchanged?.publicationId).toBe(harness.publicationId);
+    } finally {
+      await harness.database
+        .delete(organizationPublications)
+        .where(eq(organizationPublications.id, otherPublication!.id));
+    }
   });
 
   it('rejects a direct call for a non-member and for another organisation', async () => {

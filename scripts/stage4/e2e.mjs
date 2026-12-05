@@ -149,6 +149,52 @@ function startMockGitHub() {
       return;
     }
     const authorization = request.headers.authorization ?? '';
+    if (request.method === 'POST' && url.pathname === '/graphql') {
+      let body = '';
+      request.on('data', (chunk) => {
+        body += chunk.toString();
+      });
+      request.on('end', () => {
+        const payload = JSON.parse(body || '{}');
+        const query = typeof payload.query === 'string' ? payload.query : '';
+        if (query.includes('enqueuePullRequest')) {
+          send(200, {
+            data: {
+              enqueuePullRequest: {
+                mergeQueueEntry: {
+                  id: 'queue-entry-1',
+                  state: 'QUEUED',
+                  position: 1,
+                  enqueuedAt: new Date().toISOString(),
+                  estimatedTimeToMerge: 120,
+                },
+              },
+            },
+          });
+          return;
+        }
+        send(200, {
+          data: {
+            repository: {
+              pullRequest: {
+                id: 'PR_node_77',
+                headRefOid: state.headSha,
+                isInMergeQueue: false,
+                isMergeQueueEnabled: false,
+                state: state.merged ? 'MERGED' : 'OPEN',
+                merged: state.merged,
+                mergedAt: state.mergedAt,
+                mergeCommitSha: state.mergedSha,
+                mergeStateStatus: state.mergeStateStatus,
+                baseRefName: 'main',
+                mergeQueueEntry: null,
+              },
+            },
+          },
+        });
+      });
+      return;
+    }
     if (url.pathname === '/repos/acme/widgets/installation') {
       send(200, { id: 42 });
       return;

@@ -1,4 +1,6 @@
-import { and, desc, eq, inArray, sql } from 'drizzle-orm';
+import { randomUUID } from 'node:crypto';
+
+import { and, desc, eq, sql } from 'drizzle-orm';
 import type { FastifyBaseLogger } from 'fastify';
 
 import type {
@@ -33,15 +35,20 @@ import {
   type GitHubCheckRun,
   type GitHubCommitChecks,
   type GitHubMergePublisher,
+  type GitHubMergeQueueEntry,
   type GitHubMergeResult,
   type GitHubPullRequestDetail,
+  type GitHubPullRequestQueueState,
   type GitHubPullRequestReview,
   type GitHubStatusContext,
 } from '../github/publish';
 import { ApiProblem } from '../lib/errors';
+import { isUniqueViolation } from '../lib/pg';
 import { requireOrganizationMember } from './organizations';
 /** A claimed operation is retried after this long, so one crash cannot park it. */
 const MERGE_RETRY_INTERVAL_MS = 15_000;
+/** Worker lease; longer than a GitHub call so normal work is not stolen. */
+const MERGE_LEASE_MS = 90_000;
 const MERGE_BATCH = 5;
 /** Bounded retries for an unconfirmed remote merge; the PR is re-read first. */
 const MERGE_MAX_ATTEMPTS = 8;
@@ -92,6 +99,9 @@ function resolveRequiredChecks(
   state: MergeChecksState;
 } {
   const items = protection.requiredChecks.map((required) => {
+    // A required check that names an App must be a Check Run from that App.
+    // Legacy commit statuses have no App identity, so a same-named successful
+    // status from another source must not satisfy it.
     const run = checks.runs.find(
       (candidate) =>
         candidate.name === required.context &&
@@ -107,11 +117,21 @@ function resolveRequiredChecks(
         description: run.conclusion,
       };
     }
+    if (required.appId !== null) {
+      return {
+        name: required.context,
+        appId: required.appId,
+        state: 'unreported' as const,
+        source: 'check_run' as const,
+        url: null,
+        description: null,
+      };
+    }
     const status = checks.statuses.find((candidate) => candidate.context === required.context);
     if (status) {
       return {
         name: required.context,
-        appId: required.appId,
+        appId: null,
         state: checkStateFromStatus(status),
         source: 'status' as const,
         url: status.targetUrl,
@@ -120,7 +140,7 @@ function resolveRequiredChecks(
     }
     return {
       name: required.context,
-      appId: required.appId,
+      appId: null,
       state: 'unreported' as const,
       source: 'check_run' as const,
       url: null,
@@ -1042,6 +1062,16 @@ async function insertOrReuseOperation(
     headSha: string;
   },
 ): Promise<PublicationMergeOperation> {
+  const assertRequestScope = (row: PublicationMergeOperation, expected: typeof input): void => {
+    if (
+      row.publicationId !== expected.publication.id ||
+      row.prNumber !== (expected.publication.prNumber ?? 0)
+    ) {
+      throw ApiProblem.conflict(
+        'clientRequestId 已用于另一条发布记录或 PR 的合并请求；请使用新的请求 ID',
+      );
+    }
+  };
   const existingByRequest = await database
     .select()
     .from(publicationMergeOperations)
@@ -1054,13 +1084,25 @@ async function insertOrReuseOperation(
     )
     .limit(1);
   if (existingByRequest[0]) {
+    assertRequestScope(existingByRequest[0], input);
     if (existingByRequest[0].expectedHeadSha !== input.headSha) {
       throw ApiProblem.conflict('clientRequestId 已用于另一个 head 的合并请求');
     }
-    if (existingByRequest[0].state === 'failed' || existingByRequest[0].state === 'superseded') {
+    if (
+      existingByRequest[0].state === 'failed' ||
+      existingByRequest[0].state === 'superseded' ||
+      existingByRequest[0].state === 'dequeued'
+    ) {
       const [retried] = await database
         .update(publicationMergeOperations)
-        .set({ state: 'pending', message: null, updatedAt: new Date() })
+        .set({
+          state: 'pending',
+          message: null,
+          attempts: 0,
+          leaseToken: null,
+          leaseExpiresAt: null,
+          updatedAt: new Date(),
+        })
         .where(eq(publicationMergeOperations.id, existingByRequest[0].id))
         .returning();
       return retried ?? existingByRequest[0];
@@ -1068,28 +1110,56 @@ async function insertOrReuseOperation(
     return existingByRequest[0];
   }
 
-  const [inserted] = await database
-    .insert(publicationMergeOperations)
-    .values({
-      organizationId: input.publication.organizationId,
-      repositoryId: input.repository.id,
-      publicationId: input.publication.id,
-      kind: 'merge',
-      prNumber: input.publication.prNumber ?? 0,
-      prId: input.publication.prId,
-      sourceOwnerId: input.publication.sourceOwnerId,
-      requestedBy: input.requestedBy,
-      clientRequestId: input.clientRequestId,
-      expectedHeadSha: input.headSha,
-    })
-    .onConflictDoNothing({
-      target: [
-        publicationMergeOperations.repositoryId,
-        publicationMergeOperations.prNumber,
-        publicationMergeOperations.expectedHeadSha,
-      ],
-    })
-    .returning();
+  let inserted: PublicationMergeOperation | undefined;
+  try {
+    [inserted] = await database
+      .insert(publicationMergeOperations)
+      .values({
+        organizationId: input.publication.organizationId,
+        repositoryId: input.repository.id,
+        publicationId: input.publication.id,
+        kind: 'merge',
+        prNumber: input.publication.prNumber ?? 0,
+        prId: input.publication.prId,
+        sourceOwnerId: input.publication.sourceOwnerId,
+        requestedBy: input.requestedBy,
+        clientRequestId: input.clientRequestId,
+        expectedHeadSha: input.headSha,
+      })
+      .onConflictDoNothing({
+        target: [
+          publicationMergeOperations.repositoryId,
+          publicationMergeOperations.prNumber,
+          publicationMergeOperations.expectedHeadSha,
+        ],
+      })
+      .returning();
+  } catch (error) {
+    if (!isUniqueViolation(error, 'publication_merge_operations_request_uq')) {
+      throw error;
+    }
+    // A concurrent request used the same key. Re-read it and enforce the same
+    // publication/PR binding; never silently reuse another PR's operation.
+    const [raced] = await database
+      .select()
+      .from(publicationMergeOperations)
+      .where(
+        and(
+          eq(publicationMergeOperations.requestedBy, input.requestedBy),
+          eq(publicationMergeOperations.repositoryId, input.repository.id),
+          eq(publicationMergeOperations.clientRequestId, input.clientRequestId),
+        ),
+      )
+      .limit(1);
+    if (!raced) {
+      throw ApiProblem.conflict('合并请求发生并发冲突，请刷新后重试');
+    }
+    assertRequestScope(raced, input);
+    if (raced.expectedHeadSha !== input.headSha) {
+      throw ApiProblem.conflict('clientRequestId 已用于另一个 head 的合并请求');
+    }
+    return raced;
+  }
   if (inserted) return inserted;
 
   const [coalesced] = await database
@@ -1110,7 +1180,11 @@ async function insertOrReuseOperation(
   // operation is live; a failed or superseded one may be retried by the same or
   // a later member (the head is still the same, so it stays one audit row and
   // records the member who issued the currently valid request).
-  if (coalesced.state === 'failed' || coalesced.state === 'superseded') {
+  if (
+    coalesced.state === 'failed' ||
+    coalesced.state === 'superseded' ||
+    coalesced.state === 'dequeued'
+  ) {
     const [retried] = await database
       .update(publicationMergeOperations)
       .set({
@@ -1118,6 +1192,9 @@ async function insertOrReuseOperation(
         clientRequestId: input.clientRequestId,
         state: 'pending',
         message: null,
+        attempts: 0,
+        leaseToken: null,
+        leaseExpiresAt: null,
         updatedAt: new Date(),
       })
       .where(eq(publicationMergeOperations.id, coalesced.id))
@@ -1221,6 +1298,8 @@ interface ProcessContext {
   operation: PublicationMergeOperation;
   publication: OrganizationPublication;
   repository: Repository;
+  /** Token written by the claim; every later write must present it. */
+  leaseToken: string;
 }
 
 function errorMessage(error: unknown): string {
@@ -1230,6 +1309,7 @@ function errorMessage(error: unknown): string {
 async function markOperation(
   database: Database,
   operationId: string,
+  leaseToken: string,
   values: Partial<{
     state: PublicationMergeOperation['state'];
     executionLogin: string | null;
@@ -1242,11 +1322,44 @@ async function markOperation(
     lastCheckedAt: Date | null;
     updatedAt: Date;
   }>,
-): Promise<void> {
-  await database
+): Promise<boolean> {
+  const [updated] = await database
     .update(publicationMergeOperations)
     .set({ updatedAt: new Date(), ...values })
-    .where(eq(publicationMergeOperations.id, operationId));
+    .where(
+      and(
+        eq(publicationMergeOperations.id, operationId),
+        eq(publicationMergeOperations.leaseToken, leaseToken),
+        sql`${publicationMergeOperations.state} not in ('merged', 'failed', 'superseded')`,
+      ),
+    )
+    .returning({ id: publicationMergeOperations.id });
+  return Boolean(updated);
+}
+
+/** Records a merge that happened outside this member request (different head). */
+async function recordExternalMerge(
+  database: Database,
+  publication: OrganizationPublication,
+  pull: GitHubPullRequestDetail,
+): Promise<void> {
+  await database
+    .update(organizationPublications)
+    .set({
+      prState: 'merged',
+      prHeadSha: pull.headSha,
+      prId: pull.id,
+      prUrl: pull.url,
+      prBaseBranch: pull.baseBranch || publication.prBaseBranch,
+      prMergeable: pull.mergeable,
+      prMergeStateStatus: pull.mergeStateStatus,
+      prAuthorLogin: pull.authorLogin,
+      prAuthorId: pull.authorId,
+      mergedSha: pull.mergeCommitSha,
+      mergedAt: pull.mergedAt ? new Date(pull.mergedAt) : new Date(),
+      updatedAt: new Date(),
+    })
+    .where(eq(organizationPublications.id, publication.id));
 }
 
 async function markMerged(
@@ -1255,11 +1368,26 @@ async function markMerged(
   pull: GitHubPullRequestDetail,
   fallbackSha: string | null,
   publisherLabel: string | null,
-): Promise<void> {
+): Promise<boolean> {
+  if (pull.headSha !== context.operation.expectedHeadSha) {
+    // The member approved A, but B is what actually merged. Keep B's fact on
+    // the publication and never turn A's request into a merged audit row with
+    // B's squash SHA.
+    if (pull.state === 'merged') {
+      await recordExternalMerge(database, context.publication, pull);
+    }
+    await failOperation(
+      database,
+      context,
+      `PR 已更新并合入了另一版本（${pull.headSha.slice(0, 7)}）；成员批准的 head ${context.operation.expectedHeadSha.slice(0, 7)} 未被合并。`,
+      'superseded',
+    );
+    return false;
+  }
   const mergedSha = pull.mergeCommitSha ?? fallbackSha;
   const mergedAt = pull.mergedAt ? new Date(pull.mergedAt) : new Date();
-  await database.transaction(async (transaction) => {
-    await transaction
+  return database.transaction(async (transaction) => {
+    const [updated] = await transaction
       .update(publicationMergeOperations)
       .set({
         state: 'merged',
@@ -1271,7 +1399,19 @@ async function markMerged(
         updatedAt: new Date(),
         lastCheckedAt: new Date(),
       })
-      .where(eq(publicationMergeOperations.id, context.operation.id));
+      .where(
+        and(
+          eq(publicationMergeOperations.id, context.operation.id),
+          eq(publicationMergeOperations.leaseToken, context.leaseToken),
+          sql`${publicationMergeOperations.state} not in ('merged', 'failed', 'superseded')`,
+        ),
+      )
+      .returning({ id: publicationMergeOperations.id });
+    if (!updated) {
+      // A newer worker owns the operation (or it already reached a terminal
+      // state); a late response must not overwrite that result.
+      return false;
+    }
     await transaction
       .update(organizationPublications)
       .set({
@@ -1292,16 +1432,17 @@ async function markMerged(
         updatedAt: new Date(),
       })
       .where(eq(organizationPublications.id, context.publication.id));
+    return true;
   });
 }
 
 async function failOperation(
   database: Database,
-  operationId: string,
+  context: ProcessContext,
   message: string,
-  state: 'failed' | 'superseded' = 'failed',
-): Promise<void> {
-  await markOperation(database, operationId, {
+  state: 'failed' | 'superseded' | 'dequeued' = 'failed',
+): Promise<boolean> {
+  return markOperation(database, context.operation.id, context.leaseToken, {
     state,
     message,
     lastCheckedAt: new Date(),
@@ -1318,18 +1459,14 @@ async function verifyAndMerge(
   const { operation, publication, repository } = context;
 
   if (!(await activeMergeMembership(database, publication.organizationId, operation.requestedBy))) {
-    await failOperation(
-      database,
-      operation.id,
-      '请求合并的账号已停用或不再是组织成员；未执行合并。',
-    );
+    await failOperation(database, context, '请求合并的账号已停用或不再是组织成员；未执行合并。');
     return;
   }
   if (
     repository.organizationId !== publication.organizationId ||
     repository.deletionState !== 'none'
   ) {
-    await failOperation(database, operation.id, '共享仓库已移除或不再绑定到该组织；未执行合并。');
+    await failOperation(database, context, '共享仓库已移除或不再绑定到该组织；未执行合并。');
     return;
   }
 
@@ -1342,15 +1479,14 @@ async function verifyAndMerge(
       operation.expectedHeadSha,
     );
   } catch (error) {
-    const attempts = operation.attempts;
-    if (attempts >= MERGE_MAX_ATTEMPTS) {
+    if (operation.attempts >= MERGE_MAX_ATTEMPTS) {
       await failOperation(
         database,
-        operation.id,
+        context,
         `无法确认 PR 状态：${errorMessage(error)}；请刷新核对 GitHub。`,
       );
     } else {
-      await markOperation(database, operation.id, {
+      await markOperation(database, operation.id, context.leaseToken, {
         state: 'pending',
         message: `读取 PR 状态失败，稍后核对：${errorMessage(error)}`,
       });
@@ -1359,31 +1495,35 @@ async function verifyAndMerge(
   }
 
   const pull = facts.pull;
+  // The audit is bound to the member-approved head. Check the head before the
+  // merged flag: a different head merged by someone else must invalidate A's
+  // request and must never inherit B's squash SHA.
+  if (pull.headSha !== operation.expectedHeadSha) {
+    if (pull.state === 'merged') {
+      await recordExternalMerge(database, publication, pull);
+      await failOperation(
+        database,
+        context,
+        `PR 已更新并合入了另一版本（${pull.headSha.slice(0, 7)}）；成员批准的 head ${operation.expectedHeadSha.slice(0, 7)} 未被合并。`,
+        'superseded',
+      );
+    } else {
+      await updatePublicationFacts(database, publication, repository, pull, 'unknown', operation);
+      await failOperation(
+        database,
+        context,
+        'PR 已更新，旧合并请求已作废；请查看新版后重新合并。',
+        'superseded',
+      );
+    }
+    return;
+  }
   if (pull.state === 'merged') {
     await markMerged(database, context, pull, operation.mergedSha, publisher.label);
     return;
   }
-  if (pull.headSha !== operation.expectedHeadSha) {
-    await database
-      .update(organizationPublications)
-      .set({
-        prHeadSha: pull.headSha,
-        prBaseBranch: pull.baseBranch || repository.defaultBranch,
-        prMergeable: pull.mergeable,
-        prMergeStateStatus: pull.mergeStateStatus,
-        updatedAt: new Date(),
-      })
-      .where(eq(organizationPublications.id, publication.id));
-    await failOperation(
-      database,
-      operation.id,
-      'PR 已更新，旧合并请求已作废；请查看新版后重新合并。',
-      'superseded',
-    );
-    return;
-  }
   if (pull.state !== 'open') {
-    await failOperation(database, operation.id, 'PR 已关闭，合并请求不再有效。');
+    await failOperation(database, context, 'PR 已关闭，合并请求不再有效。');
     return;
   }
 
@@ -1408,108 +1548,93 @@ async function verifyAndMerge(
     );
     await failOperation(
       database,
-      operation.id,
+      context,
       `机器人复核未通过：${assessed.eligibility.reasons.map((item) => item.message).join('；')}`,
     );
     return;
   }
 
-  let result: GitHubMergeResult;
+  let queue: GitHubPullRequestQueueState | null = null;
   try {
-    result = await publisher.mergePullRequest(repository.fullName, operation.prNumber, {
-      sha: operation.expectedHeadSha,
-      mergeMethod: 'squash',
-    });
+    queue = await publisher.getPullRequestQueueState(repository.fullName, operation.prNumber);
   } catch (error) {
-    const githubError = error instanceof GitHubPublishError ? error : null;
-    // Before deciding a timeout/failure is final, re-read the PR: the merge may
-    // have succeeded while the response was lost.
-    try {
-      const after = await publisher.getPullRequestDetail(repository.fullName, operation.prNumber);
-      if (after.state === 'merged') {
-        await markMerged(database, context, after, operation.mergedSha, publisher.label);
-        return;
-      }
-      if (after.headSha !== operation.expectedHeadSha) {
-        await failOperation(
-          database,
-          operation.id,
-          'PR 已更新，旧合并请求已作废；请查看新版后重新合并。',
-          'superseded',
-        );
-        return;
-      }
-    } catch {
-      // The re-read failed too; keep the operation retryable below.
-    }
-    const retryable =
-      githubError === null || githubError.options.retryable || githubError.options.status === 405;
-    if (retryable && operation.attempts < MERGE_MAX_ATTEMPTS) {
-      await markOperation(database, operation.id, {
-        state: 'pending',
-        message: `GitHub 未确认合并结果，正在核对：${errorMessage(error)}`,
-      });
+    if (operation.attempts >= MERGE_MAX_ATTEMPTS) {
+      await failOperation(
+        database,
+        context,
+        `无法读取目标分支的 merge queue 状态：${errorMessage(error)}`,
+      );
     } else {
-      await failOperation(database, operation.id, `合并未完成：${errorMessage(error)}`);
+      await markOperation(database, operation.id, context.leaseToken, {
+        state: 'pending',
+        message: `读取 merge queue 状态失败，稍后核对：${errorMessage(error)}`,
+      });
     }
     return;
   }
-
-  if (result.merged) {
-    let after: GitHubPullRequestDetail | null = null;
-    try {
-      after = await publisher.getPullRequestDetail(repository.fullName, operation.prNumber);
-    } catch {
-      after = null;
+  if (queue.headSha !== operation.expectedHeadSha) {
+    if (queue.state === 'merged') {
+      await recordExternalMerge(database, publication, {
+        ...pull,
+        state: 'merged',
+        headSha: queue.headSha,
+        mergeCommitSha: queue.mergeCommitSha,
+        mergedAt: queue.mergedAt,
+      });
     }
-    await markOperation(database, operation.id, {
-      state: 'merged',
-      mergedSha: result.sha ?? after?.mergeCommitSha ?? null,
-      mergedAt: new Date(),
-      executionLogin: after?.mergedByLogin ?? operation.executionLogin ?? publisher.label,
-      executionId: after?.mergedById ?? operation.executionId,
-      message: result.message || null,
-      response: result,
-      lastCheckedAt: new Date(),
-    });
-    await database
-      .update(organizationPublications)
-      .set({
-        prState: 'merged',
-        prHeadSha: pull.headSha,
-        prId: pull.id,
-        prUrl: pull.url,
-        prBaseBranch: pull.baseBranch || repository.defaultBranch,
-        prMergeable: pull.mergeable,
-        prMergeStateStatus: pull.mergeStateStatus,
-        mergedSha: result.sha ?? after?.mergeCommitSha ?? null,
-        mergedAt: new Date(),
-        checksState: assessed.eligibility.requiredChecks.state,
-        checksCheckedAt: new Date(),
-        requestedMergeBy: operation.requestedBy,
-        updatedAt: new Date(),
-      })
-      .where(eq(organizationPublications.id, publication.id));
-    logger.info(
-      {
-        event: 'publication.merge_completed',
-        publicationId: publication.id,
-        prNumber: operation.prNumber,
-        expectedHeadSha: operation.expectedHeadSha,
-        mergedSha: result.sha ?? after?.mergeCommitSha ?? null,
-      },
-      'member-requested merge completed',
+    await failOperation(
+      database,
+      context,
+      `PR 已更新为 ${queue.headSha.slice(0, 7)}，旧合并请求已作废；请查看新版后重新合并。`,
+      'superseded',
     );
     return;
   }
 
-  if (result.enqueued) {
-    await markOperation(database, operation.id, {
+  if (queue.isMergeQueueEnabled) {
+    if (queue.entry) {
+      await markOperation(database, operation.id, context.leaseToken, {
+        state: 'enqueued',
+        enqueuedAt: operation.enqueuedAt ?? new Date(),
+        executionLogin: operation.executionLogin ?? publisher.label,
+        message: queueMessage(queue.entry),
+        response: queue.entry,
+        lastCheckedAt: new Date(),
+      });
+      return;
+    }
+    let enqueued;
+    try {
+      enqueued = await publisher.enqueuePullRequest(
+        repository.fullName,
+        operation.prNumber,
+        operation.expectedHeadSha,
+      );
+    } catch (error) {
+      if (error instanceof GitHubPublishError && error.options.retryable) {
+        await markOperation(database, operation.id, context.leaseToken, {
+          state: 'pending',
+          message: `加入合并队列暂未确认，稍后核对：${errorMessage(error)}`,
+        });
+      } else {
+        await failOperation(database, context, `加入合并队列失败：${errorMessage(error)}`);
+      }
+      return;
+    }
+    if (!enqueued.enqueued) {
+      await failOperation(
+        database,
+        context,
+        `未能加入合并队列：${enqueued.message || 'GitHub 未返回队列条目'}`,
+      );
+      return;
+    }
+    await markOperation(database, operation.id, context.leaseToken, {
       state: 'enqueued',
       enqueuedAt: new Date(),
       executionLogin: operation.executionLogin ?? publisher.label,
-      message: result.message || '已加入合并队列，等待 GitHub 完成合并。',
-      response: result,
+      message: queueMessage(enqueued.entry),
+      response: enqueued.entry ?? enqueued,
       lastCheckedAt: new Date(),
     });
     logger.info(
@@ -1518,17 +1643,106 @@ async function verifyAndMerge(
         publicationId: publication.id,
         prNumber: operation.prNumber,
         expectedHeadSha: operation.expectedHeadSha,
+        queueEntry: enqueued.entry,
       },
-      'member-requested merge added to the merge queue',
+      'member-requested merge enqueued through GitHub merge queue',
     );
     return;
   }
 
-  await failOperation(
-    database,
-    operation.id,
-    result.message || 'GitHub 未合并该 PR；请刷新查看最新检查与分支规则。',
-  );
+  // No merge queue: squash exactly the confirmed SHA.
+  let result: GitHubMergeResult;
+  try {
+    result = await publisher.mergePullRequest(repository.fullName, operation.prNumber, {
+      sha: operation.expectedHeadSha,
+      mergeMethod: 'squash',
+    });
+  } catch (error) {
+    const githubError = error instanceof GitHubPublishError ? error : null;
+    // Re-read before deciding; the merge may have succeeded while the response
+    // was lost. Head first, then merged.
+    let after: GitHubPullRequestDetail | null = null;
+    try {
+      after = await publisher.getPullRequestDetail(repository.fullName, operation.prNumber);
+    } catch {
+      after = null;
+    }
+    if (after) {
+      if (after.headSha !== operation.expectedHeadSha) {
+        if (after.state === 'merged') {
+          await recordExternalMerge(database, publication, after);
+        }
+        await failOperation(
+          database,
+          context,
+          `PR 已更新并合入了另一版本（${after.headSha.slice(0, 7)}）；成员批准的 head ${operation.expectedHeadSha.slice(0, 7)} 未被合并。`,
+          'superseded',
+        );
+        return;
+      }
+      if (after.state === 'merged') {
+        await markMerged(database, context, after, operation.mergedSha, publisher.label);
+        return;
+      }
+    }
+    const retryable =
+      githubError === null || githubError.options.retryable || githubError.options.status === 405;
+    if (retryable && operation.attempts < MERGE_MAX_ATTEMPTS) {
+      await markOperation(database, operation.id, context.leaseToken, {
+        state: 'pending',
+        message: `GitHub 未确认合并结果，正在核对：${errorMessage(error)}`,
+      });
+    } else {
+      await failOperation(database, context, `合并未完成：${errorMessage(error)}`);
+    }
+    return;
+  }
+
+  if (!result.merged) {
+    await failOperation(
+      database,
+      context,
+      result.message || 'GitHub 未合并该 PR；请刷新查看最新检查与分支规则。',
+    );
+    return;
+  }
+
+  let after: GitHubPullRequestDetail | null = null;
+  try {
+    after = await publisher.getPullRequestDetail(repository.fullName, operation.prNumber);
+  } catch {
+    after = null;
+  }
+  const mergedPull: GitHubPullRequestDetail =
+    after && after.headSha === operation.expectedHeadSha && after.state === 'merged'
+      ? after
+      : {
+          ...pull,
+          state: 'merged',
+          mergeCommitSha: result.sha ?? pull.mergeCommitSha,
+          mergedAt: after?.mergedAt ?? new Date().toISOString(),
+          mergedByLogin: after?.mergedByLogin ?? null,
+          mergedById: after?.mergedById ?? null,
+        };
+  const marked = await markMerged(database, context, mergedPull, result.sha, publisher.label);
+  if (marked) {
+    logger.info(
+      {
+        event: 'publication.merge_completed',
+        publicationId: publication.id,
+        prNumber: operation.prNumber,
+        expectedHeadSha: operation.expectedHeadSha,
+        mergedSha: mergedPull.mergeCommitSha ?? result.sha,
+      },
+      'member-requested merge completed',
+    );
+  }
+}
+
+function queueMessage(entry: GitHubMergeQueueEntry | null): string {
+  if (!entry) return '已加入合并队列，等待 GitHub 完成合并。';
+  const position = entry.position !== null ? `，位置 ${entry.position}` : '';
+  return `已加入合并队列（${entry.state}${position}），等待 GitHub 完成合并。`;
 }
 
 async function pollEnqueued(
@@ -1536,53 +1750,130 @@ async function pollEnqueued(
   publisher: GitHubMergePublisher,
   context: ProcessContext,
 ): Promise<void> {
-  const { operation, repository } = context;
+  const { database } = dependencies;
+  const { operation, publication, repository } = context;
+  let queue: GitHubPullRequestQueueState;
   try {
-    const pull = await publisher.getPullRequestDetail(repository.fullName, operation.prNumber);
-    if (pull.state === 'merged') {
-      await markMerged(dependencies.database, context, pull, operation.mergedSha, publisher.label);
-      return;
-    }
-    if (pull.state === 'closed') {
-      await failOperation(dependencies.database, operation.id, '合并队列关闭了该 PR，未完成合并。');
-      return;
-    }
-    if (pull.headSha !== operation.expectedHeadSha) {
-      await failOperation(
-        dependencies.database,
-        operation.id,
-        'PR 在合并队列中更新了 head，旧请求已作废；请查看新版后重新合并。',
-        'superseded',
-      );
-      return;
-    }
-    await markOperation(dependencies.database, operation.id, {
-      state: 'enqueued',
-      message: operation.message ?? '已加入合并队列，等待 GitHub 完成合并。',
-      lastCheckedAt: new Date(),
-    });
+    queue = await publisher.getPullRequestQueueState(repository.fullName, operation.prNumber);
   } catch (error) {
-    await markOperation(dependencies.database, operation.id, {
+    await markOperation(database, operation.id, context.leaseToken, {
       state: 'enqueued',
       message: `合并队列状态核对失败，稍后重试：${errorMessage(error)}`,
       lastCheckedAt: new Date(),
     });
+    return;
   }
+
+  if (queue.headSha !== operation.expectedHeadSha) {
+    if (queue.state === 'merged') {
+      let detail: GitHubPullRequestDetail | null = null;
+      try {
+        detail = await publisher.getPullRequestDetail(repository.fullName, operation.prNumber);
+      } catch {
+        detail = null;
+      }
+      if (detail && detail.headSha === queue.headSha) {
+        await recordExternalMerge(database, publication, detail);
+      } else {
+        await database
+          .update(organizationPublications)
+          .set({
+            prState: 'merged',
+            prHeadSha: queue.headSha,
+            mergedSha: queue.mergeCommitSha,
+            mergedAt: queue.mergedAt ? new Date(queue.mergedAt) : new Date(),
+            updatedAt: new Date(),
+          })
+          .where(eq(organizationPublications.id, publication.id));
+      }
+    }
+    await failOperation(
+      database,
+      context,
+      `PR 已更新为 ${queue.headSha.slice(0, 7)}；成员批准的 head ${operation.expectedHeadSha.slice(0, 7)} 未被合并。`,
+      'superseded',
+    );
+    return;
+  }
+
+  if (queue.state === 'merged') {
+    let detail: GitHubPullRequestDetail | null = null;
+    try {
+      detail = await publisher.getPullRequestDetail(repository.fullName, operation.prNumber);
+    } catch {
+      detail = null;
+    }
+    const mergedPull: GitHubPullRequestDetail =
+      detail && detail.headSha === operation.expectedHeadSha && detail.state === 'merged'
+        ? detail
+        : {
+            id: publication.prId ?? 0,
+            number: operation.prNumber,
+            url: publication.prUrl ?? '',
+            state: 'merged',
+            headSha: operation.expectedHeadSha,
+            authorLogin: publication.prAuthorLogin,
+            authorId: publication.prAuthorId,
+            title: publication.issueTitle,
+            baseBranch: queue.baseBranch || publication.prBaseBranch || repository.defaultBranch,
+            baseSha: '',
+            draft: false,
+            mergeable: true,
+            mergeStateStatus: queue.mergeStateStatus,
+            createdAt: publication.createdAt.toISOString(),
+            mergedAt: queue.mergedAt,
+            mergeCommitSha: queue.mergeCommitSha,
+            mergedByLogin: null,
+            mergedById: null,
+          };
+    await markMerged(database, context, mergedPull, operation.mergedSha, publisher.label);
+    return;
+  }
+
+  if (queue.state !== 'open') {
+    await failOperation(database, context, '合并队列关闭了该 PR，未完成合并。');
+    return;
+  }
+  if (queue.isMergeQueueEnabled && queue.entry) {
+    await markOperation(database, operation.id, context.leaseToken, {
+      state: 'enqueued',
+      enqueuedAt: operation.enqueuedAt ?? new Date(),
+      executionLogin: operation.executionLogin ?? publisher.label,
+      message: queueMessage(queue.entry),
+      response: queue.entry,
+      lastCheckedAt: new Date(),
+    });
+    return;
+  }
+
+  // The PR is open but no longer has a queue entry: GitHub removed it after a
+  // queue check failed. Keep the member-visible reason and allow a new request
+  // once the live eligibility is satisfied again.
+  const reason = queue.isMergeQueueEnabled
+    ? `merge queue 状态为 ${queue.mergeStateStatus ?? '未知'}`
+    : '目标分支已不再启用 merge queue';
+  await failOperation(
+    database,
+    context,
+    `已从合并队列移出（${reason}）；请处理失败检查或分支规则后重新请求合并。`,
+    'dequeued',
+  );
 }
 
 async function claimOperation(
   database: Database,
   logger: FastifyBaseLogger,
 ): Promise<ProcessContext | null> {
-  const staleBefore = new Date(Date.now() - MERGE_RETRY_INTERVAL_MS);
-  const enqueuedBefore = new Date(Date.now() - ENQUEUE_POLL_INTERVAL_MS);
+  const now = new Date();
+  const staleBefore = new Date(now.getTime() - MERGE_RETRY_INTERVAL_MS);
+  const enqueuedBefore = new Date(now.getTime() - ENQUEUE_POLL_INTERVAL_MS);
   const candidates = await database
     .select({ operation: publicationMergeOperations })
     .from(publicationMergeOperations)
     .where(
       sql`(
         (${publicationMergeOperations.state} = 'pending' AND (${publicationMergeOperations.attempts} = 0 OR ${publicationMergeOperations.updatedAt} < ${staleBefore}))
-        OR (${publicationMergeOperations.state} = 'merging' AND ${publicationMergeOperations.updatedAt} < ${staleBefore})
+        OR (${publicationMergeOperations.state} = 'merging' AND (${publicationMergeOperations.leaseExpiresAt} IS NULL OR ${publicationMergeOperations.leaseExpiresAt} < ${now}))
         OR (${publicationMergeOperations.state} = 'enqueued' AND (${publicationMergeOperations.lastCheckedAt} IS NULL OR ${publicationMergeOperations.lastCheckedAt} < ${enqueuedBefore}))
       )`,
     )
@@ -1591,15 +1882,23 @@ async function claimOperation(
   const candidate = candidates[0]?.operation;
   if (!candidate) return null;
 
+  const leaseToken = randomUUID();
+  const leaseExpiresAt = new Date(now.getTime() + MERGE_LEASE_MS);
   const [claimed] =
     candidate.state === 'enqueued'
       ? await database
           .update(publicationMergeOperations)
-          .set({ lastCheckedAt: new Date(), updatedAt: new Date() })
+          .set({
+            lastCheckedAt: now,
+            leaseToken,
+            leaseExpiresAt,
+            updatedAt: now,
+          })
           .where(
             and(
               eq(publicationMergeOperations.id, candidate.id),
               eq(publicationMergeOperations.state, 'enqueued'),
+              sql`(${publicationMergeOperations.lastCheckedAt} IS NULL OR ${publicationMergeOperations.lastCheckedAt} < ${enqueuedBefore})`,
             ),
           )
           .returning()
@@ -1608,13 +1907,17 @@ async function claimOperation(
           .set({
             state: 'merging',
             attempts: sql`${publicationMergeOperations.attempts} + 1`,
-            updatedAt: new Date(),
+            leaseToken,
+            leaseExpiresAt,
+            updatedAt: now,
           })
           .where(
             and(
               eq(publicationMergeOperations.id, candidate.id),
-              inArray(publicationMergeOperations.state, ['pending', 'merging']),
-              sql`(${publicationMergeOperations.state} = 'merging' OR ${publicationMergeOperations.attempts} = 0 OR ${publicationMergeOperations.updatedAt} < ${staleBefore})`,
+              sql`(
+                (${publicationMergeOperations.state} = 'pending' AND (${publicationMergeOperations.attempts} = 0 OR ${publicationMergeOperations.updatedAt} < ${staleBefore}))
+                OR (${publicationMergeOperations.state} = 'merging' AND (${publicationMergeOperations.leaseExpiresAt} IS NULL OR ${publicationMergeOperations.leaseExpiresAt} < ${now}))
+              )`,
             ),
           )
           .returning();
@@ -1633,10 +1936,13 @@ async function claimOperation(
     .where(eq(repositories.id, claimed.repositoryId))
     .limit(1);
   if (!publication || !repository) {
-    await failOperation(database, claimed.id, '发布记录或目标仓库不存在；合并未执行。');
+    await markOperation(database, claimed.id, leaseToken, {
+      state: 'failed',
+      message: '发布记录或目标仓库不存在；合并未执行。',
+    });
     return null;
   }
-  return { operation: claimed, publication, repository };
+  return { operation: claimed, publication, repository, leaseToken };
 }
 
 /**
@@ -1670,7 +1976,7 @@ export async function processPublicationMergeOperations(
         },
         'merge worker iteration failed',
       );
-      await markOperation(dependencies.database, context.operation.id, {
+      await markOperation(dependencies.database, context.operation.id, context.leaseToken, {
         state: 'pending',
         message: `合并处理失败，稍后核对：${errorMessage(error)}`,
       });

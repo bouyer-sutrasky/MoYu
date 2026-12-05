@@ -20,10 +20,12 @@ CREATE TABLE "publication_merge_operations" (
 	"response" jsonb,
 	"attempts" integer DEFAULT 0 NOT NULL,
 	"last_checked_at" timestamp with time zone,
+	"lease_token" uuid,
+	"lease_expires_at" timestamp with time zone,
 	"created_at" timestamp with time zone DEFAULT now() NOT NULL,
 	"updated_at" timestamp with time zone DEFAULT now() NOT NULL,
 	CONSTRAINT "publication_merge_operations_kind_check" CHECK ("publication_merge_operations"."kind" in ('merge', 'rollback')),
-	CONSTRAINT "publication_merge_operations_state_check" CHECK ("publication_merge_operations"."state" in ('pending', 'merging', 'enqueued', 'merged', 'failed', 'superseded')),
+	CONSTRAINT "publication_merge_operations_state_check" CHECK ("publication_merge_operations"."state" in ('pending', 'merging', 'enqueued', 'dequeued', 'merged', 'failed', 'superseded')),
 	CONSTRAINT "publication_merge_operations_head_check" CHECK (length("publication_merge_operations"."expected_head_sha") between 40 and 64),
 	CONSTRAINT "publication_merge_operations_attempts_nonnegative" CHECK ("publication_merge_operations"."attempts" >= 0),
 	CONSTRAINT "publication_merge_operations_pr_positive" CHECK ("publication_merge_operations"."pr_number" > 0)

@@ -11,6 +11,7 @@ const OPERATION_LABELS: Record<MergeOperationState, string> = {
   pending: '机器人正在复核并合并…',
   merging: '机器人正在合并…',
   enqueued: '已加入合并队列，等待 GitHub 完成合并',
+  dequeued: '已从合并队列移出，请查看原因后重试',
   merged: '已合并',
   failed: '合并未完成',
   superseded: 'PR 已更新，旧请求已作废',

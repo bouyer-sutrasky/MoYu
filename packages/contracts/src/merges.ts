@@ -96,6 +96,7 @@ export const mergeOperationStateSchema = z.enum([
   'pending',
   'merging',
   'enqueued',
+  'dequeued',
   'merged',
   'failed',
   'superseded',

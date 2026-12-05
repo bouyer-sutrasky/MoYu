@@ -133,6 +133,21 @@ describe('merge eligibility', () => {
     expect(codes(result)).toContain('checks_unreported');
   });
 
+  it('does not accept a same-named legacy status when the required check names an App', () => {
+    const result = assess({
+      protection: { ...protection, requiredChecks: [{ context: 'check', appId: 1 }] },
+      checks: {
+        runs: [],
+        statuses: [
+          { context: 'check', state: 'success', targetUrl: null, description: 'legacy status' },
+        ],
+      },
+    });
+    expect(result.eligibility.eligible).toBe(false);
+    expect(result.eligibility.requiredChecks.items[0]?.state).toBe('unreported');
+    expect(codes(result)).toContain('checks_unreported');
+  });
+
   it('accepts a legacy commit status context when the required check has no App restriction', () => {
     const result = assess({
       checks: {
