@@ -1330,7 +1330,7 @@ async function markOperation(
       and(
         eq(publicationMergeOperations.id, operationId),
         eq(publicationMergeOperations.leaseToken, leaseToken),
-        sql`${publicationMergeOperations.state} not in ('merged', 'failed', 'superseded')`,
+        sql`${publicationMergeOperations.state} not in ('merged', 'failed', 'superseded', 'dequeued')`,
       ),
     )
     .returning({ id: publicationMergeOperations.id });
@@ -1403,7 +1403,7 @@ async function markMerged(
         and(
           eq(publicationMergeOperations.id, context.operation.id),
           eq(publicationMergeOperations.leaseToken, context.leaseToken),
-          sql`${publicationMergeOperations.state} not in ('merged', 'failed', 'superseded')`,
+          sql`${publicationMergeOperations.state} not in ('merged', 'failed', 'superseded', 'dequeued')`,
         ),
       )
       .returning({ id: publicationMergeOperations.id });
