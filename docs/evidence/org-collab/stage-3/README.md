@@ -116,3 +116,14 @@ deliveries: 1 行（任务首条消息已排队）
   `review2/review2-second-publish-light.png`、
   `review2/review2-discussion-first-preview-light.png`、
   `review2/review2-discussion-manual-reopen-light.png`（桌面 1440×900，浅色）。
+
+## 第三轮返修浏览器回归（2026-12-05）
+
+`scripts/stage3/verify-review3.mjs`（全部为断言，失败非零退出）：
+
+- 丢回包 → 刷新 → 按原请求 ID 查回 → 点「关闭」→ 取消面板 → 从工作台正常打开第二条需求：
+  远端恰好 2 个 Issue，`第三轮-A 丢回包需求` 与 `第三轮-B 正常第二条` 各出现一次且编号不同。
+- 讨论草稿慢响应：加载中标题/正文禁用（`review3-slow-draft-loading-light.png`）；加载完成后正文含
+  「第二轮补充」与「Superagent 讨论结论」，发布按钮可用；手改标题返回重开仍保留。
+- 截图：`review3/review3-lost-reconcile-light.png`、`review3-second-publish-light.png`、
+  `review3-slow-draft-loading-light.png`、`review3-discussion-loaded-light.png`。

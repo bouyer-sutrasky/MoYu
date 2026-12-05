@@ -105,7 +105,7 @@ export function PublicationDialog({
   const createdAtRef = useRef(usablePersisted?.createdAt ?? new Date().toISOString());
   const clientRequestId = useRef(usablePersisted?.clientRequestId ?? newRequestId());
 
-  const reportStatus = (next: PublicationSummary) => {
+  const settlePublication = (next: PublicationSummary) => {
     setPublication(next);
     onStatus?.(next);
     const record: PersistedPublicationRequest = {
@@ -138,7 +138,12 @@ export function PublicationDialog({
   // compiles all of them plus the Superagent conclusion; manual edits already in
   // the task draft always win.
   useEffect(() => {
-    if (!sourceConversationId || usablePersisted || manualDraft || explicitPublished) return;
+    if (!sourceConversationId) return;
+    if (usablePersisted || manualDraft || explicitPublished) {
+      setLoadingDraft(false);
+      return;
+    }
+    setLoadingDraft(true);
     let cancelled = false;
     api
       .publicationDraft(sourceConversationId)
@@ -195,9 +200,10 @@ export function PublicationDialog({
         if (cancelled) return;
         const found = result.publications[0] ?? null;
         if (found) {
-          setPublication(found);
+          // Same terminal handling as a live publish response: a recovered
+          // direct success must also clear its request id and draft.
+          settlePublication(found);
           setPhase(found.state === 'publishing' ? 'confirming' : 'editing');
-          onStatus?.(found);
         }
       } catch (caught) {
         if (cancelled) return;
@@ -212,6 +218,7 @@ export function PublicationDialog({
   }, [usablePersisted, repository.id, onStatus, onSessionLost]);
 
   const updateTitle = (value: string) => {
+    if (loadingDraft) return;
     setTitle(value);
     if (sourceId) {
       saveManualPublicationDraft(ownerId, repository.id, sourceId, { title: value, body });
@@ -219,6 +226,7 @@ export function PublicationDialog({
   };
 
   const updateBody = (value: string) => {
+    if (loadingDraft) return;
     setBody(value);
     if (sourceId) {
       saveManualPublicationDraft(ownerId, repository.id, sourceId, { title, body: value });
@@ -259,7 +267,7 @@ export function PublicationDialog({
       try {
         const result = await api.publication(publication.id);
         if (cancelled) return;
-        reportStatus(result.publication);
+        settlePublication(result.publication);
         if (result.publication.state === 'published') {
           setPhase('editing');
           if (submittedRef.current && !announcedRef.current) {
@@ -299,7 +307,7 @@ export function PublicationDialog({
         });
         const found = result.publications[0] ?? null;
         if (found) {
-          reportStatus(found);
+          settlePublication(found);
           if (found.state !== 'publishing') return;
           setPublication(found);
           setPhase('confirming');
@@ -345,7 +353,7 @@ export function PublicationDialog({
         sourceConversationId: sourceId,
       });
       submittedRef.current = true;
-      reportStatus(result.publication);
+      settlePublication(result.publication);
       if (result.publication.state === 'published') {
         if (!announcedRef.current) {
           announcedRef.current = true;
@@ -389,7 +397,7 @@ export function PublicationDialog({
     setError(null);
     try {
       const result = await api.retryPublication(publication.id);
-      reportStatus(result.publication);
+      settlePublication(result.publication);
       if (result.publication.state === 'publishing') {
         setPhase('confirming');
       } else if (result.publication.state === 'failed') {
@@ -526,7 +534,7 @@ export function PublicationDialog({
                 onChange={(event) => updateTitle(event.target.value)}
                 maxLength={256}
                 placeholder="Issue 标题"
-                disabled={busy}
+                disabled={busy || loadingDraft}
                 required
               />
             </label>
@@ -538,7 +546,7 @@ export function PublicationDialog({
                 onChange={(event) => updateBody(event.target.value)}
                 rows={12}
                 placeholder="确认后将作为 Issue 正文发布"
-                disabled={busy}
+                disabled={busy || loadingDraft}
                 required
               />
             </label>

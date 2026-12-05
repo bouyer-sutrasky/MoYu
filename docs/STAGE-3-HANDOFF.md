@@ -96,16 +96,25 @@ psql "$DATABASE_URL" -v ON_ERROR_STOP=1 \
 - API：配置 `GITHUB_APP_ID`、`GITHUB_APP_PRIVATE_KEY_PATH`（可选 `GITHUB_APP_SLUG`）；配置后
   组织投影 `repository.publisher.configured=true`。未配置时发布入口显示待配置并 409，无专用
   或个人账号回退。
-- Runtime：Superagent 实例的 GitHub 推送/PR 凭据必须使用同一个机器人安装身份。仓库提供
-  `scripts/stage3/github-app-credential.mjs`：把同一文件链接为 `gh` 与
-  `git-credential-moyu-app`，放在实例 `PATH` 最前；实例 `.env` 配置
-  `MOYU_GITHUB_APP_ID`、`MOYU_GITHUB_APP_PRIVATE_KEY_PATH`、`MOYU_GITHUB_REPOSITORY`，
-  以及 `GIT_CONFIG_COUNT=1` / `GIT_CONFIG_KEY_0=credential.https://github.com.helper` /
-  `GIT_CONFIG_VALUE_0=<helper>`；`gh` wrapper 用 installation token 调用真实 `gh`，
-  git credential helper 为 `git push` 提供同一 token。私钥只读挂载给实例 uid，不进入仓库。
-  这样 Issue、分支与 PR 都由同一个 `<app>[bot]` 创建。仍需停用该实例沿用个人
-  `gh-agent` 配置的路径（或把 wrapper 放在 PATH 最前并确认实际作者），这部分属于部署切换，
-  本机无 App 安装/在线测试实例，未做真实两成员闭环。
+- Runtime：签名私钥不能进入任务执行用户。把 `scripts/stage3/github-app-broker.mjs` 作为
+  **独立 uid 的可信 broker** 常驻：私钥 0400 只归 broker uid；broker 通过 Unix socket 接收
+  任务用户请求，用 `POST /app/installations/<id>/access_tokens` 的 `repositories` 与
+  `permissions` 参数只签发**绑定仓库**的短期 token（Metadata 读、Issues/Contents/Pull
+  requests 写）。broker 读取 0600 的 client-token→仓库映射文件。
+- 任务用户只拿 broker socket 与自己的 client token，不拿私钥：把
+  `scripts/stage3/github-app-credential.mjs` 链接为 `gh` 与 `git-credential-moyu-app` 放到
+  实例 `PATH` 最前，实例 `.env` 设置 `MOYU_GITHUB_BROKER_SOCKET`、
+  `MOYU_GITHUB_BROKER_TOKEN`、`MOYU_GITHUB_REPOSITORY`。helper 不读取任何 App 私钥。
+- Git 必须只走该凭据路径：设置两项 git config 环境——先 `credential.https://github.com.helper`
+  为空值清空已有 helper 列表，再指向 `git-credential-moyu-app`；远端使用
+  `https://github.com/<owner>/<repo>.git`。`gh` wrapper 使用临时空
+  `GH_CONFIG_DIR` 并只注入 `GH_TOKEN`，避免个人 `gh-agent` 配置/钥匙串抢先命中。实例 home
+  不应再复制个人 `gh-agent` 配置；这是部署切换步骤，本机无 App 安装/在线测试实例，未做
+  真实两成员闭环。
+- 已验证：broker 用假 App API 请求体断言 `repositories:["<repo>"]` 与四项 permissions；
+  broker 拒绝未绑定 client token；helper 只经 broker 取 token，即使能看到私钥路径也无法本地
+  签名；gh wrapper 使用隔离配置。仍待补验：真实 broker uid/私钥权限、任务 uid 读私钥失败、
+  两名成员的 Issue/分支/PR 同一 `<app>[bot]` 作者闭环。
 - 验证：同一测试仓库由两名成员分别发布，核对两个 Issue、两个独立任务/分支、两个 PR 的作者
   均为 `<app>[bot]`，PR 正文含各自「发起人」，团队动态两行独立。
 
@@ -150,6 +159,22 @@ psql "$DATABASE_URL" -v ON_ERROR_STOP=1 \
    App 安装/在线测试实例，真实两成员 Issue/分支/PR 作者仍未验证。
 4. 讨论预览只在当前讨论已有手改稿时使用手改稿；首次预览始终使用服务端汇总全部轮次与
    Superagent 结果的草稿。浏览器回归覆盖第二轮补充和「按刚才的方案做」，返回重开保留手改。
+
+## 第三轮复审批次（2026-12-05）
+
+1. 查回与正常发布使用同一个终态处理：`settlePublication` 在 `published` 的直接请求上清请求记录与
+   草稿，无论结果来自实时 POST、轮询还是刷新后的按 ID 查回。浏览器回归覆盖「丢回包 → 刷新 →
+   查回 → 关闭 → 取消面板 → 从工作台发布另一条」，断言恰好 2 个 Issue、标题各出现一次且编号不同。
+2. App 私钥移出任务执行用户：`scripts/stage3/github-app-broker.mjs` 由独立 uid 持有 0400 私钥，
+   通过 Unix socket 按 client token 只签发绑定仓库的短期 token，并在请求体限定
+   `repositories` 与 Metadata/Issues/Contents/Pull requests permissions；任务侧
+   `scripts/stage3/github-app-credential.mjs` 不读私钥，`gh` 与 git 都经 broker。gh wrapper 使用
+   临时空 `GH_CONFIG_DIR`，git 先清空 helper 列表再指向 broker helper。已验证 broker 请求体范围、
+   未绑定 token 拒绝、helper 无法本地签名、gh wrapper 隔离配置；真实 broker uid/私钥权限与两成员
+   作者闭环仍待 App 安装和在线 runtime。
+3. 讨论草稿加载期间标题/正文与发布按钮禁用，加载结束才可编辑；慢响应测试断言加载控件禁用、
+   加载完成后正文包含「第二轮补充」与「Superagent 讨论结论」、可发布，手改返回重开保留。
+4. 浏览器脚本的 Issue 数量、标题唯一性、草稿内容与手改保留均改为 `assert`，失败会让脚本非零退出。
 
 ## 验证记录
 
