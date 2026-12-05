@@ -1,6 +1,6 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import { createServer, type Server } from 'node:http';
-import { chmodSync, mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { chownSync, chmodSync, mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -15,8 +15,10 @@ let root: string;
 let socketPath: string;
 let broker: Server;
 const validTokens = new Set(['client-token']);
-const taskUid = process.getuid?.() === 0 ? 65_533 : (process.getuid?.() ?? 0);
-const taskGid = process.getuid?.() === 0 ? 65_533 : (process.getgid?.() ?? 0);
+const isRoot = process.getuid?.() === 0;
+const taskUid = isRoot ? 65_533 : (process.getuid?.() ?? 0);
+const taskGid = isRoot ? 65_533 : (process.getgid?.() ?? 0);
+const brokerGid = isRoot ? 65_534 : taskGid;
 
 beforeAll(async () => {
   root = mkdtempSync(join(tmpdir(), 'moyu-status-'));
@@ -32,8 +34,9 @@ beforeAll(async () => {
     response.end(JSON.stringify({ error: 'invalid token' }));
   });
   await new Promise<void>((resolve) => broker.listen(socketPath, resolve));
-  chmodSync(root, process.getuid?.() === 0 ? 0o755 : 0o700);
-  chmodSync(socketPath, process.getuid?.() === 0 ? 0o666 : 0o600);
+  chmodSync(root, isRoot ? 0o755 : 0o700);
+  if (isRoot) chownSync(socketPath, 65_534, brokerGid);
+  chmodSync(socketPath, isRoot ? 0o660 : 0o600);
 });
 
 afterAll(() => {
@@ -42,8 +45,24 @@ afterAll(() => {
 });
 
 function runtimeProcess(token: string): ChildProcess {
+  // Only the supplementary broker group grants socket access; the probe must
+  // carry the Runtime's real supplementary groups, not --clear-groups.
+  if (isRoot) {
+    return spawn(
+      '/usr/bin/setpriv',
+      [`--reuid=${taskUid}`, `--regid=${taskGid}`, `--groups=${brokerGid}`, 'sleep', '30'],
+      {
+        stdio: 'ignore',
+        env: {
+          PATH: process.env.PATH,
+          MOYU_GITHUB_BROKER_SOCKET: socketPath,
+          MOYU_GITHUB_BROKER_TOKEN: token,
+          MOYU_GITHUB_REPOSITORY: 'acme/widgets',
+        },
+      },
+    );
+  }
   return spawn('sleep', ['30'], {
-    ...(process.getuid?.() === 0 ? { uid: taskUid, gid: taskGid } : {}),
     env: {
       PATH: process.env.PATH,
       MOYU_GITHUB_BROKER_SOCKET: socketPath,

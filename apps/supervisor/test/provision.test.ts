@@ -15,7 +15,12 @@ import { join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 
 import type { SupervisorConfig } from '../src/config';
-import { instanceProcessEnvironment, prepareInstance, requestBrokerToken } from '../src/provision';
+import {
+  assertSharedRuntimeIdentity,
+  instanceProcessEnvironment,
+  prepareInstance,
+  requestBrokerToken,
+} from '../src/provision';
 
 const dynamicRepositoryId = '00000000-0000-4000-8000-000000000001';
 const secondDynamicRepositoryId = '00000000-0000-4000-8000-000000000002';
@@ -266,90 +271,135 @@ describe('runtime home provisioning', () => {
     expect(lstatSync(join(pinnedHome, 'profiles')).isSymbolicLink()).toBe(true);
   });
 
-  it('wires shared repositories to the broker and never copies personal gh config', async () => {
-    const sharedConfig = {
+  it('rejects shared runtime identities equal to the Supervisor or broker', () => {
+    const repository = {
+      organizationId: 'org',
+      fullName: 'bouyer-sutrasky/shared-one',
+    } as never;
+    const base = {
       ...config,
-      pinned: new Map([
-        [
-          'bouyer-sutrasky/shared-one',
-          {
-            profile: 'shared',
-            dshPort: 39_010,
-            bridgePort: 39_011,
-            runtimeUid: process.getuid?.() ?? 0,
-            runtimeGid: process.getgid?.() ?? 0,
-          },
-        ],
-      ]),
-      githubAppBrokerSocket: configBroker.socket,
-      githubAppBrokerTokensFile: configBroker.tokens,
-      githubAppRuntimeHelper: configBroker.helper,
+      githubAppBrokerUid: 65_534,
     } as SupervisorConfig;
-    const prepared = await prepareInstance(sharedConfig, store as never, sharedRepositoryId);
-    const home = prepared.runtimeHome!;
-    expect(prepared.githubCli).toBe(join(home, 'bin', 'gh'));
-    expect(existsSync(join(home, '.config', 'gh-agent', 'hosts.yml'))).toBe(false);
-    expect(existsSync(join(home, '.ssh'))).toBe(false);
-    expect(lstatSync(join(home, 'bin', 'gh')).isSymbolicLink()).toBe(true);
-    const env = readFileSync(prepared.envFile, 'utf8');
-    expect(env).toContain(`MOYU_GITHUB_BROKER_SOCKET=${configBroker.socket}`);
-    expect(env).toContain('MOYU_GITHUB_REPOSITORY=bouyer-sutrasky/shared-one');
-    expect(env).toContain('GIT_CONFIG_COUNT=2');
-    expect(env).toContain('GIT_CONFIG_VALUE_0=\n');
-    const tokens = JSON.parse(readFileSync(configBroker.tokens, 'utf8')) as Record<string, string>;
-    expect(
-      Object.values(tokens).filter((value) => value === 'bouyer-sutrasky/shared-one'),
-    ).toHaveLength(1);
-    expect(tokens.legacy).toBe('other/repo');
-    const token = Object.entries(tokens).find(
-      ([, value]) => value === 'bouyer-sutrasky/shared-one',
-    )![0];
-    expect(env).toContain(`MOYU_GITHUB_BROKER_TOKEN=${token}`);
-    expect(env).toContain(`GIT_CONFIG_VALUE_1=${join(home, 'bin', 'git-credential-moyu-app')}`);
-    expect(handshakes).toBeGreaterThan(0);
-    const refreshed = await requestBrokerToken(
-      configBroker.socket,
-      token,
-      'bouyer-sutrasky/shared-one',
-    );
-    expect(refreshed).toBe('scoped-bouyer-sutrasky/shared-one');
-
-    // A later prepare while the instance is online must keep the running
-    // generation's client token rather than revoking it.
-    const again = await prepareInstance(sharedConfig, store as never, sharedRepositoryId);
-    const againEnv = readFileSync(again.envFile, 'utf8');
-    expect(againEnv).toContain(`MOYU_GITHUB_BROKER_TOKEN=${token}`);
+    const supervisorUid = process.getuid?.();
+    expect(() =>
+      assertSharedRuntimeIdentity(base, repository, {
+        runtimeUid: supervisorUid,
+        runtimeGid: 65_533,
+      }),
+    ).toThrow(/Supervisor UID/);
+    expect(() =>
+      assertSharedRuntimeIdentity(base, repository, {
+        runtimeUid: 65_534,
+        runtimeGid: 65_533,
+      }),
+    ).toThrow(/broker UID/);
+    expect(() =>
+      assertSharedRuntimeIdentity(base, repository, {
+        runtimeUid: 65_533,
+        runtimeGid: 65_533,
+      }),
+    ).not.toThrow();
   });
 
-  it('rejects a regular file that is not a Unix broker socket', async () => {
-    const notSocket = join(root, 'not-a-socket');
-    writeFileSync(notSocket, '');
-    const broken = {
-      ...config,
-      pinned: new Map([
-        [
-          'bouyer-sutrasky/shared-one',
-          {
-            profile: 'shared',
-            dshPort: 39_010,
-            bridgePort: 39_011,
-            runtimeUid: process.getuid?.() ?? 0,
-            runtimeGid: process.getgid?.() ?? 0,
-          },
-        ],
-      ]),
-      githubAppBrokerSocket: notSocket,
-      githubAppBrokerTokensFile: configBroker.tokens,
-      githubAppRuntimeHelper: configBroker.helper,
-    } as SupervisorConfig;
-    await expect(prepareInstance(broken, store as never, sharedRepositoryId)).rejects.toThrow(
-      /not a socket/,
-    );
-  });
+  it.skipIf(process.getuid?.() !== 0)(
+    'wires shared repositories to the broker and never copies personal gh config',
+    async () => {
+      const sharedConfig = {
+        ...config,
+        pinned: new Map([
+          [
+            'bouyer-sutrasky/shared-one',
+            {
+              profile: 'shared',
+              dshPort: 39_010,
+              bridgePort: 39_011,
+              runtimeUid: 65_533,
+              runtimeGid: 65_533,
+            },
+          ],
+        ]),
+        githubAppBrokerUid: 65_534,
+        githubAppBrokerGid: 65_534,
+        githubAppBrokerSocket: configBroker.socket,
+        githubAppBrokerTokensFile: configBroker.tokens,
+        githubAppRuntimeHelper: configBroker.helper,
+      } as SupervisorConfig;
+      const prepared = await prepareInstance(sharedConfig, store as never, sharedRepositoryId);
+      const home = prepared.runtimeHome!;
+      expect(prepared.githubCli).toBe(join(home, 'bin', 'gh'));
+      expect(existsSync(join(home, '.config', 'gh-agent', 'hosts.yml'))).toBe(false);
+      expect(existsSync(join(home, '.ssh'))).toBe(false);
+      expect(lstatSync(join(home, 'bin', 'gh')).isSymbolicLink()).toBe(true);
+      const env = readFileSync(prepared.envFile, 'utf8');
+      expect(env).toContain(`MOYU_GITHUB_BROKER_SOCKET=${configBroker.socket}`);
+      expect(env).toContain('MOYU_GITHUB_REPOSITORY=bouyer-sutrasky/shared-one');
+      expect(env).toContain('GIT_CONFIG_COUNT=2');
+      expect(env).toContain('GIT_CONFIG_VALUE_0=\n');
+      const tokens = JSON.parse(readFileSync(configBroker.tokens, 'utf8')) as Record<
+        string,
+        string
+      >;
+      expect(
+        Object.values(tokens).filter((value) => value === 'bouyer-sutrasky/shared-one'),
+      ).toHaveLength(1);
+      expect(tokens.legacy).toBe('other/repo');
+      const token = Object.entries(tokens).find(
+        ([, value]) => value === 'bouyer-sutrasky/shared-one',
+      )![0];
+      expect(env).toContain(`MOYU_GITHUB_BROKER_TOKEN=${token}`);
+      expect(env).toContain(`GIT_CONFIG_VALUE_1=${join(home, 'bin', 'git-credential-moyu-app')}`);
+      expect(handshakes).toBeGreaterThan(0);
+      const refreshed = await requestBrokerToken(
+        configBroker.socket,
+        token,
+        'bouyer-sutrasky/shared-one',
+      );
+      expect(refreshed).toBe('scoped-bouyer-sutrasky/shared-one');
+
+      // A later prepare while the instance is online must keep the running
+      // generation's client token rather than revoking it.
+      const again = await prepareInstance(sharedConfig, store as never, sharedRepositoryId);
+      const againEnv = readFileSync(again.envFile, 'utf8');
+      expect(againEnv).toContain(`MOYU_GITHUB_BROKER_TOKEN=${token}`);
+    },
+  );
+
+  it.skipIf(process.getuid?.() !== 0)(
+    'rejects a regular file that is not a Unix broker socket',
+    async () => {
+      const notSocket = join(root, 'not-a-socket');
+      writeFileSync(notSocket, '');
+      const broken = {
+        ...config,
+        pinned: new Map([
+          [
+            'bouyer-sutrasky/shared-one',
+            {
+              profile: 'shared',
+              dshPort: 39_010,
+              bridgePort: 39_011,
+              runtimeUid: 65_533,
+              runtimeGid: 65_533,
+            },
+          ],
+        ]),
+        githubAppBrokerUid: 65_534,
+        githubAppBrokerGid: 65_534,
+        githubAppBrokerSocket: notSocket,
+        githubAppBrokerTokensFile: configBroker.tokens,
+        githubAppRuntimeHelper: configBroker.helper,
+      } as SupervisorConfig;
+      await expect(prepareInstance(broken, store as never, sharedRepositoryId)).rejects.toThrow(
+        /not a socket/,
+      );
+    },
+  );
 
   it('refuses a shared repository without a pinned runtime identity', async () => {
     const unprepared = {
       ...config,
+      githubAppBrokerUid: 65_534,
+      githubAppBrokerGid: 65_534,
       githubAppBrokerSocket: configBroker.socket,
       githubAppBrokerTokensFile: configBroker.tokens,
       githubAppRuntimeHelper: configBroker.helper,
@@ -359,29 +409,34 @@ describe('runtime home provisioning', () => {
     );
   });
 
-  it('blocks a shared repository when the broker socket is unavailable', async () => {
-    const broken = {
-      ...config,
-      pinned: new Map([
-        [
-          'bouyer-sutrasky/shared-one',
-          {
-            profile: 'shared',
-            dshPort: 39_010,
-            bridgePort: 39_011,
-            runtimeUid: process.getuid?.() ?? 0,
-            runtimeGid: process.getgid?.() ?? 0,
-          },
-        ],
-      ]),
-      githubAppBrokerSocket: join(root, 'missing-broker.sock'),
-      githubAppBrokerTokensFile: configBroker.tokens,
-      githubAppRuntimeHelper: configBroker.helper,
-    } as SupervisorConfig;
-    await expect(prepareInstance(broken, store as never, sharedRepositoryId)).rejects.toThrow(
-      /broker socket is missing/,
-    );
-  });
+  it.skipIf(process.getuid?.() !== 0)(
+    'blocks a shared repository when the broker socket is unavailable',
+    async () => {
+      const broken = {
+        ...config,
+        pinned: new Map([
+          [
+            'bouyer-sutrasky/shared-one',
+            {
+              profile: 'shared',
+              dshPort: 39_010,
+              bridgePort: 39_011,
+              runtimeUid: 65_533,
+              runtimeGid: 65_533,
+            },
+          ],
+        ]),
+        githubAppBrokerUid: 65_534,
+        githubAppBrokerGid: 65_534,
+        githubAppBrokerSocket: join(root, 'missing-broker.sock'),
+        githubAppBrokerTokensFile: configBroker.tokens,
+        githubAppRuntimeHelper: configBroker.helper,
+      } as SupervisorConfig;
+      await expect(prepareInstance(broken, store as never, sharedRepositoryId)).rejects.toThrow(
+        /broker socket is missing/,
+      );
+    },
+  );
 
   it('fails preparation with an actionable error when the supervisor has no GitHub config', async () => {
     const broken = { ...config, githubConfigDir: join(root, 'missing-gh-config') };

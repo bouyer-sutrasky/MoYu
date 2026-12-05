@@ -522,11 +522,7 @@ export async function prepareInstance(
   const { profileDir, created: profileCreated } = installProfile(config, profile, dshPort);
   const pinned = config.pinned?.get(repository.fullName);
   const shared = repository.organizationId !== null;
-  if (shared && (pinned?.runtimeUid === undefined || pinned?.runtimeGid === undefined)) {
-    throw new Error(
-      'Shared repositories require a pinned low-privilege runtimeUid/runtimeGid; refusing to start a shared runtime as the supervisor identity.',
-    );
-  }
+  assertSharedRuntimeIdentity(config, repository, pinned);
   const identity = prepareRuntimeIdentity(config, profile, profileDir, pinned, shared);
   const sharedGithub = shared
     ? await prepareSharedGithubAccess(
@@ -659,6 +655,38 @@ export function requestBrokerToken(
     req.on('error', reject);
     req.end(body);
   });
+}
+
+export function assertSharedRuntimeIdentity(
+  config: SupervisorConfig,
+  repository: RepositoryRow,
+  pinned: { runtimeUid?: number; runtimeGid?: number } | undefined,
+): void {
+  if (repository.organizationId === null) return;
+  if (pinned?.runtimeUid === undefined || pinned.runtimeGid === undefined) {
+    throw new Error(
+      'Shared repositories require a pinned low-privilege runtimeUid/runtimeGid; refusing to start a shared runtime as the supervisor identity.',
+    );
+  }
+  const supervisorUid = typeof process.getuid === 'function' ? process.getuid() : undefined;
+  if (supervisorUid !== undefined && pinned.runtimeUid === supervisorUid) {
+    throw new Error(
+      'Shared runtime UID must differ from the Supervisor UID; refusing to run shared tasks with control-plane privileges.',
+    );
+  }
+  if (pinned.runtimeUid === 0) {
+    throw new Error('Shared runtime UID must not be root');
+  }
+  if (config.githubAppBrokerUid === undefined) {
+    throw new Error(
+      'Shared repositories require GITHUB_APP_BROKER_UID so the broker signing key stays outside the runtime identity.',
+    );
+  }
+  if (pinned.runtimeUid === config.githubAppBrokerUid) {
+    throw new Error(
+      'Shared runtime UID must differ from the GitHub App broker UID; refusing to share the signing-key owner.',
+    );
+  }
 }
 
 interface SharedGithubAccess {

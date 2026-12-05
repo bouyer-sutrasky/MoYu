@@ -4,6 +4,7 @@ import {
   closeSync,
   mkdirSync,
   openSync,
+  readFileSync,
   rmSync,
   writeFileSync,
 } from 'node:fs';
@@ -845,19 +846,38 @@ req.end(body);
       typeof process.getuid === 'function' &&
       pinned.runtimeUid === process.getuid() &&
       pinned.runtimeGid === process.getgid?.();
+    // Mirror the Runtime's real primary/supplementary groups (started with
+    // --init-groups). /proc/<pid>/status Uid/Gid/Groups is world-readable.
+    let runtimeGid = pinned.runtimeGid;
+    let runtimeGroups: number[] = [];
+    try {
+      const status = readFileSync(`/proc/${instance.pid}/status`, 'utf8');
+      const gidLine = /^Gid:\s+(\d+)\s+(\d+)/m.exec(status);
+      if (gidLine) runtimeGid = Number(gidLine[2]);
+      const groupsLine = /^Groups:\s+(.+)$/m.exec(status);
+      if (groupsLine) {
+        runtimeGroups = groupsLine[1]!
+          .trim()
+          .split(/\s+/)
+          .filter(Boolean)
+          .map(Number)
+          .filter((group) => Number.isInteger(group));
+      }
+    } catch {
+      // Fall back to the pinned identity; the probe still fails closed.
+    }
+    const probeArgs = [
+      `--reuid=${pinned.runtimeUid}`,
+      `--regid=${runtimeGid}`,
+      ...(runtimeGroups.length > 0 ? [`--groups=${runtimeGroups.join(',')}`] : ['--clear-groups']),
+      process.execPath,
+      '-e',
+      script,
+      String(instance.pid),
+    ];
     const child = spawn(
       sameIdentity ? process.execPath : this.config.reviewCheckSetpriv,
-      sameIdentity
-        ? ['-e', script, String(instance.pid)]
-        : [
-            `--reuid=${pinned.runtimeUid}`,
-            `--regid=${pinned.runtimeGid}`,
-            '--clear-groups',
-            process.execPath,
-            '-e',
-            script,
-            String(instance.pid),
-          ],
+      sameIdentity ? ['-e', script, String(instance.pid)] : probeArgs,
       {
         env: { PATH: process.env.PATH, PROBE_REPOSITORY: repository.fullName },
         stdio: ['ignore', 'ignore', 'pipe'],
