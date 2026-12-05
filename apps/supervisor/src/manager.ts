@@ -841,17 +841,23 @@ req.on('timeout', () => { req.destroy(); process.exit(5); });
 req.on('error', (error) => { console.error(String(error)); process.exit(6); });
 req.end(body);
 `;
+    const sameIdentity =
+      typeof process.getuid === 'function' &&
+      pinned.runtimeUid === process.getuid() &&
+      pinned.runtimeGid === process.getgid?.();
     const child = spawn(
-      this.config.reviewCheckSetpriv,
-      [
-        `--reuid=${pinned.runtimeUid}`,
-        `--regid=${pinned.runtimeGid}`,
-        '--clear-groups',
-        process.execPath,
-        '-e',
-        script,
-        String(instance.pid),
-      ],
+      sameIdentity ? process.execPath : this.config.reviewCheckSetpriv,
+      sameIdentity
+        ? ['-e', script, String(instance.pid)]
+        : [
+            `--reuid=${pinned.runtimeUid}`,
+            `--regid=${pinned.runtimeGid}`,
+            '--clear-groups',
+            process.execPath,
+            '-e',
+            script,
+            String(instance.pid),
+          ],
       {
         env: { PATH: process.env.PATH, PROBE_REPOSITORY: repository.fullName },
         stdio: ['ignore', 'ignore', 'pipe'],
