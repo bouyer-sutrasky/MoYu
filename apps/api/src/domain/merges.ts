@@ -685,6 +685,35 @@ function fallbackPullRequest(
   return storedPullRequest(publication, repository);
 }
 
+/** A best-effort PR shape from persisted facts when GitHub cannot be read. */
+function storedDetail(
+  publication: OrganizationPublication,
+  repository: Repository,
+  pull: NonNullable<ActivityReviewData['pullRequest']>,
+): GitHubPullRequestDetail | null {
+  if (!pull.headSha) return null;
+  return {
+    id: pull.id ?? 0,
+    number: pull.number,
+    url: pull.url,
+    state: pull.state,
+    headSha: pull.headSha,
+    authorLogin: pull.authorLogin,
+    authorId: publication.prAuthorId,
+    title: pull.title,
+    baseBranch: pull.baseBranch || repository.defaultBranch,
+    baseSha: '',
+    draft: pull.draft,
+    mergeable: publication.prMergeable,
+    mergeStateStatus: publication.prMergeStateStatus,
+    createdAt: pull.createdAt,
+    mergedAt: pull.mergedAt,
+    mergeCommitSha: pull.mergeCommitSha,
+    mergedByLogin: null,
+    mergedById: null,
+  };
+}
+
 /**
  * Reads the shared review for one published row. Authorisation is organisation
  * membership only; this path never joins the private conversation/task that
@@ -771,31 +800,8 @@ export async function loadActivityReview(
 
   if (!mergePublisher) {
     const fallback = fallbackPullRequest(publication, repository);
-    const storedDetail: GitHubPullRequestDetail | null =
-      publication.prHeadSha && fallback
-        ? {
-            id: fallback.id ?? 0,
-            number: fallback.number,
-            url: fallback.url,
-            state: fallback.state,
-            headSha: fallback.headSha ?? '',
-            authorLogin: fallback.authorLogin,
-            authorId: publication.prAuthorId,
-            title: fallback.title,
-            baseBranch: fallback.baseBranch,
-            baseSha: '',
-            draft: false,
-            mergeable: publication.prMergeable,
-            mergeStateStatus: publication.prMergeStateStatus,
-            createdAt: fallback.createdAt,
-            mergedAt: fallback.mergedAt,
-            mergeCommitSha: fallback.mergeCommitSha,
-            mergedByLogin: null,
-            mergedById: null,
-          }
-        : null;
     const unavailable = assessMergeEligibility({
-      pull: storedDetail,
+      pull: fallback ? storedDetail(publication, repository, fallback) : null,
       protection: null,
       checks: null,
       reviews: null,
@@ -841,7 +847,7 @@ export async function loadActivityReview(
       error instanceof Error ? error.message.slice(0, 400) : String(error).slice(0, 400);
     const fallback = fallbackPullRequest(publication, repository);
     const unavailable = assessMergeEligibility({
-      pull: null,
+      pull: fallback ? storedDetail(publication, repository, fallback) : null,
       protection: null,
       checks: null,
       reviews: null,
