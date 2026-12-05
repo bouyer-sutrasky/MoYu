@@ -960,8 +960,22 @@ export async function loadActivityReview(
       ? operation
       : null;
   const missing = [...assessed.missing];
+  let eligibility = assessed.eligibility;
   if (filesError) {
+    // A member who cannot see the current diff has not reviewed the version;
+    // keep merging disabled until a refresh returns the files.
     missing.push('读取 PR 文件差异');
+    eligibility = {
+      ...eligibility,
+      eligible: false,
+      reasons: [
+        ...eligibility.reasons,
+        {
+          code: 'permission_missing',
+          message: '无法读取文件差异，合并保持禁用；请刷新后重试。',
+        },
+      ],
+    };
   }
   return {
     ...base,
@@ -984,7 +998,7 @@ export async function loadActivityReview(
     },
     files,
     filesTruncated,
-    eligibility: assessed.eligibility,
+    eligibility,
     reviewers: assessed.reviewers,
     timeline: buildTimeline({
       publication: updated,
@@ -998,7 +1012,7 @@ export async function loadActivityReview(
       ? operationToContract(operation, operationRequester ?? source, source)
       : null,
     permissions: { missing },
-    canRequestMerge: assessed.eligibility.eligible && activeOperation === null,
+    canRequestMerge: eligibility.eligible && activeOperation === null,
     fetchedAt,
   };
 }

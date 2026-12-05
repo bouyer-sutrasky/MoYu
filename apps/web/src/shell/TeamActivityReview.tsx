@@ -66,7 +66,6 @@ export function TeamActivityReview({
   const [error, setError] = useState<string | null>(null);
   const [requesting, setRequesting] = useState(false);
   const [mergeError, setMergeError] = useState<string | null>(null);
-  const requestIdRef = useRef<string | null>(null);
   const mountedRef = useRef(true);
   const requestRef = useRef(0);
 
@@ -128,8 +127,10 @@ export function TeamActivityReview({
     if (!pull?.headSha || requesting) return;
     setRequesting(true);
     setMergeError(null);
-    const clientRequestId = requestIdRef.current ?? crypto.randomUUID();
-    requestIdRef.current = clientRequestId;
+    // A fresh key per explicit click: the server coalesces concurrent clicks by
+    // repository/PR/head, while a key from an old head must not block the new
+    // version after a reload.
+    const clientRequestId = crypto.randomUUID();
     try {
       const result = await api.requestOrganizationMerge(organizationId, activityId, {
         clientRequestId,

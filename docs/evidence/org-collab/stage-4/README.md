@@ -44,6 +44,7 @@ TEST_DATABASE_ADMIN_URL=postgres://moyu@127.0.0.1:55432/postgres \
   E2E_VARIANT=after E2E_API_PORT=4391 node scripts/stage4/e2e.mjs
 TEST_DATABASE_ADMIN_URL=postgres://moyu@127.0.0.1:55432/postgres \
   E2E_REPO_ROOT=/tmp/moyu-stage4-before E2E_VARIANT=before E2E_API_PORT=4392 \
+  E2E_EVIDENCE_DIR=$PWD/docs/evidence/org-collab/stage-4 \
   node scripts/stage4/e2e.mjs
 ```
 
