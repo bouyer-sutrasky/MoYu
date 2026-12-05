@@ -107,9 +107,10 @@ psql "$DATABASE_URL" -v ON_ERROR_STOP=1 \
 | --- | --- |
 | `pnpm check` | 通过（lint、format、typecheck、全部 unit tests） |
 | `pnpm build` | 通过（contracts/db/web/api/dispatcher/supervisor） |
-| `TEST_DATABASE_ADMIN_URL=... pnpm test:integration`（真实 PostgreSQL） | 通过：db 21 文件/75 测试、API 25 文件/211 测试、dispatcher 22 文件/131 通过 + 1 跳过、supervisor 1 文件/4 测试 |
+| `TEST_DATABASE_ADMIN_URL=... pnpm test:integration`（真实 PostgreSQL） | 通过：db 21 文件/75 测试、API 25 文件/215 测试、dispatcher 22 文件/131 通过 + 1 跳过、supervisor 1 文件/4 测试 |
 | `pnpm --filter @moyu/api exec vitest run test/merge-eligibility.test.ts` | 16/16 通过 |
-| `pnpm --filter @moyu/api exec vitest run test/integration/merges.integration.test.ts` | 16/16 通过（含 A→B 外部合并、CI 来源、真实队列入队/合并/出队重试、双 worker 租约、租约过期接管、跨 PR 幂等键，以及原有失败 CI/缺审批/冲突/超时/权限/成员越权） |
+| `pnpm --filter @moyu/api exec vitest run test/merge-graphql-schema.test.ts` | 5/5 通过（对照官方 schema 抽取的 fixture 校验实际发送的查询与 mutation） |
+| `pnpm --filter @moyu/api exec vitest run test/integration/merges.integration.test.ts` | 20/20 通过（含 A→B 外部合并、CI 来源、真实队列入队/合并/出队重试、队列合并方式、双 worker 租约、慢响应租约、租约过期接管、跨 PR 幂等键、重试竞争、入队重试上限与丢响应核对，以及原有失败 CI/缺审批/冲突/超时/权限/成员越权） |
 | `pnpm --filter @moyu/db exec vitest run test/integration/rollback-0031.integration.test.ts` | 3/3 通过 |
 | 隔离浏览器验收 `node scripts/stage4/e2e.mjs` | 通过；结果见 `docs/evidence/org-collab/stage-4/after-e2e-result.json` |
 
@@ -130,6 +131,18 @@ psql "$DATABASE_URL" -v ON_ERROR_STOP=1 \
 - 需要在该仓库制造失败与通过的 CI、设置必需检查/审批/冲突，并实际启用或不启用 merge
   queue 各验证一次；用真实 PR 复核 GitHub 合并作者与落地 SHA。
 - 真实设备 Passkey 未在本阶段新增；沿用阶段 1 的既有验收。
+
+## 第二轮复审返修
+
+- GraphQL 查询改用官方 schema 的 `mergeCommit { oid }`，不再发送不存在的
+  `mergeCommitSha`；新增 `merge-graphql-schema.test.ts`，把客户端实际发送的 query/mutation
+  与官方 schema 抽取 fixture 对照校验。
+- 读取 `mergeQueue { configuration { mergeMethod } }`；只有 `SQUASH` 才入队，`MERGE`/`REBASE`
+  或不可读时 API/界面返回原因并禁用，worker 执行前复核。
+- 重试更新只允许从 `failed`/`superseded`/`dequeued` 原子转换，竞争失败读回当前操作，
+  不覆盖先到请求人或已被 worker 领取的租约。
+- enqueued 领取分别判断轮询间隔与有效租约，慢响应期间第二个 worker 不会替换租约。
+- 入队可重试错误受 `MERGE_MAX_ATTEMPTS` 限制；响应丢失先读取真实队列条目，已入队则收敛。
 
 ## 交接给阶段 5
 

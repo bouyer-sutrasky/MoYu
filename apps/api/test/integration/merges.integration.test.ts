@@ -99,8 +99,15 @@ class FakeMergePublisher implements GitHubMergePublisher {
   requiredCheckAppId: number | null = null;
   statusOnly = false;
   queueEnabled = false;
+  queueMergeMethod: 'SQUASH' | 'MERGE' | 'REBASE' | null = 'SQUASH';
   queueEntry: GitHubMergeQueueEntry | null = null;
   queueEnqueueCalls: string[] = [];
+  queueStateCalls = 0;
+  queueStateError: Error | null = null;
+  enqueueError: Error | null = null;
+  enqueueCalls = 0;
+  private queueStateGate: Promise<void> | null = null;
+  private releaseQueueGate: (() => void) | null = null;
   mergeShas: string[] = [];
   private mergeGate: Promise<void> | null = null;
   private releaseGate: (() => void) | null = null;
@@ -149,10 +156,16 @@ class FakeMergePublisher implements GitHubMergePublisher {
     this.requiredCheckAppId = null;
     this.statusOnly = false;
     this.queueEnabled = false;
+    this.queueMergeMethod = 'SQUASH';
     this.queueEntry = null;
     this.queueEnqueueCalls = [];
+    this.queueStateCalls = 0;
+    this.queueStateError = null;
+    this.enqueueError = null;
+    this.enqueueCalls = 0;
     this.mergeShas = [];
     this.releaseNextMerge();
+    this.releaseQueueState();
   }
 
   async createIssue(): Promise<GitHubIssue> {
@@ -217,12 +230,28 @@ class FakeMergePublisher implements GitHubMergePublisher {
     return { files: this.files, truncated: false };
   }
 
+  holdQueueState(): void {
+    this.queueStateGate = new Promise((resolve) => {
+      this.releaseQueueGate = resolve;
+    });
+  }
+
+  releaseQueueState(): void {
+    this.releaseQueueGate?.();
+    this.releaseQueueGate = null;
+    this.queueStateGate = null;
+  }
+
   async getPullRequestQueueState(): Promise<GitHubPullRequestQueueState> {
+    this.queueStateCalls += 1;
+    if (this.queueStateGate) await this.queueStateGate;
+    if (this.queueStateError) throw this.queueStateError;
     return {
       pullRequestId: 'PR_node_77',
       headSha: this.headSha,
       isInMergeQueue: this.queueEntry !== null,
       isMergeQueueEnabled: this.queueEnabled,
+      mergeMethod: this.queueMergeMethod,
       entry: this.queueEntry,
       state: this.merged ? 'merged' : 'open',
       baseBranch: 'main',
@@ -237,7 +266,9 @@ class FakeMergePublisher implements GitHubMergePublisher {
     _number: number,
     expectedHeadSha: string,
   ): Promise<GitHubEnqueueResult> {
+    this.enqueueCalls += 1;
     this.queueEnqueueCalls.push(expectedHeadSha);
+    if (this.enqueueError) throw this.enqueueError;
     if (expectedHeadSha !== this.headSha) {
       return { enqueued: false, entry: null, message: 'PR 已更新' };
     }
@@ -744,7 +775,10 @@ describe('shared PR review and merge', () => {
     const [enqueued] = await operations();
     await harness.database
       .update(publicationMergeOperations)
-      .set({ lastCheckedAt: new Date(Date.now() - 10_000) })
+      .set({
+        lastCheckedAt: new Date(Date.now() - 10_000),
+        leaseExpiresAt: new Date(Date.now() - 1_000),
+      })
       .where(eq(publicationMergeOperations.id, enqueued!.id));
     const terminal = await waitForTerminalOperation();
     expect(terminal.state).toBe('merged');
@@ -772,7 +806,10 @@ describe('shared PR review and merge', () => {
     const [enqueued] = await operations();
     await harness.database
       .update(publicationMergeOperations)
-      .set({ lastCheckedAt: new Date(Date.now() - 10_000) })
+      .set({
+        lastCheckedAt: new Date(Date.now() - 10_000),
+        leaseExpiresAt: new Date(Date.now() - 1_000),
+      })
       .where(eq(publicationMergeOperations.id, enqueued!.id));
     await waitFor(async () => {
       await processPublicationMergeOperations(
@@ -916,6 +953,201 @@ describe('shared PR review and merge', () => {
         .delete(organizationPublications)
         .where(eq(organizationPublications.id, otherPublication!.id));
     }
+  });
+
+  it('disables merge when the queue method is MERGE, REBASE or unreadable', async () => {
+    const cookie = harness.cookies.get('Rikkanary') ?? '';
+    harness.publisher.queueEnabled = true;
+    for (const method of ['MERGE', 'REBASE'] as const) {
+      harness.publisher.queueMergeMethod = method;
+      const listed = await review(cookie);
+      expect(listed.data?.eligibility.eligible).toBe(false);
+      expect(listed.data?.eligibility.reasons.map((item) => item.code)).toContain(
+        'merge_queue_method_unsupported',
+      );
+      expect((await requestMerge(cookie, { headSha: HEAD_A })).statusCode).toBe(409);
+    }
+    harness.publisher.queueMergeMethod = null;
+    const unknown = await review(cookie);
+    expect(unknown.data?.eligibility.reasons.map((item) => item.code)).toContain(
+      'merge_queue_method_unknown',
+    );
+    harness.publisher.queueStateError = new GitHubPublishError('HTTP 403', {
+      status: 403,
+      retryable: false,
+    });
+    const unreadable = await review(cookie);
+    expect(unreadable.data?.eligibility.reasons.map((item) => item.code)).toContain(
+      'merge_queue_unreadable',
+    );
+    expect((await requestMerge(cookie, { headSha: HEAD_A })).statusCode).toBe(409);
+    expect(await operations()).toHaveLength(0);
+  });
+
+  it('keeps the first retry and does not clear a lease claimed by the worker', async () => {
+    harness.publisher.holdNextMerge();
+    const cookie = harness.cookies.get('Rikkanary') ?? '';
+    expect((await requestMerge(cookie, { headSha: HEAD_A })).statusCode).toBe(202);
+    const [created] = await operations();
+    await harness.database
+      .update(publicationMergeOperations)
+      .set({ state: 'failed', message: 'first failure' })
+      .where(eq(publicationMergeOperations.id, created!.id));
+
+    // Two members retry the failed operation at the same time.
+    const [ice, okarin] = await Promise.all([
+      requestMerge(harness.cookies.get('IceLindesy666') ?? '', {
+        headSha: HEAD_A,
+        clientRequestId: 'retry-ice',
+      }),
+      requestMerge(harness.cookies.get('okarinQAQ') ?? '', {
+        headSha: HEAD_A,
+        clientRequestId: 'retry-okarin',
+      }),
+    ]);
+    expect([ice.statusCode, okarin.statusCode]).toEqual([202, 202]);
+    const [retried] = await operations();
+    expect(retried?.state).toBe('pending');
+    expect(retried?.attempts).toBe(0);
+    const retryOwner = retried?.requestedBy;
+    expect([
+      harness.owners.get('IceLindesy666')?.id,
+      harness.owners.get('okarinQAQ')?.id,
+    ]).toContain(retryOwner);
+
+    // Start the merge worker so the operation is claimed (state merging, lease).
+    const worker = processPublicationMergeOperations(
+      { config: harness.config, database: harness.database, publisher: harness.publisher },
+      logger,
+    );
+    await waitFor(() => harness.publisher.mergeCalls.length === 1);
+    const [claimed] = await operations();
+    expect(claimed?.state).toBe('merging');
+    const claimedLease = claimed?.leaseToken;
+    expect(claimedLease).not.toBeNull();
+
+    // A later retry must not clear the claimed lease or replace the requester.
+    const late = await requestMerge(harness.cookies.get('Xero-Blip') ?? '', {
+      headSha: HEAD_A,
+      clientRequestId: 'retry-late',
+    });
+    expect(late.statusCode).toBe(202);
+    const [afterLate] = await operations();
+    expect(afterLate?.leaseToken).toBe(claimedLease);
+    expect(afterLate?.requestedBy).toBe(retryOwner);
+
+    harness.publisher.releaseNextMerge();
+    await worker;
+    expect((await waitForTerminalOperation()).state).toBe('merged');
+  });
+
+  it('does not reclaim an enqueued operation while its lease is still valid', async () => {
+    harness.publisher.queueEnabled = true;
+    const cookie = harness.cookies.get('Rikkanary') ?? '';
+    expect((await requestMerge(cookie, { headSha: HEAD_A })).statusCode).toBe(202);
+    await waitFor(async () => {
+      await processPublicationMergeOperations(
+        { config: harness.config, database: harness.database, publisher: harness.publisher },
+        logger,
+      );
+      const [row] = await operations();
+      return row?.state === 'enqueued';
+    });
+    const [enqueued] = await operations();
+    // Poll interval elapsed but the 90s lease is still valid: no new worker.
+    await harness.database
+      .update(publicationMergeOperations)
+      .set({ lastCheckedAt: new Date(Date.now() - 10_000) })
+      .where(eq(publicationMergeOperations.id, enqueued!.id));
+    harness.publisher.queueStateCalls = 0;
+    await processPublicationMergeOperations(
+      { config: harness.config, database: harness.database, publisher: harness.publisher },
+      logger,
+    );
+    expect(harness.publisher.queueStateCalls).toBe(0);
+
+    // Now the lease is stale: one worker may poll, and a second worker must not
+    // replace that in-flight lease while the slow response is pending.
+    await harness.database
+      .update(publicationMergeOperations)
+      .set({ leaseExpiresAt: new Date(Date.now() - 1_000) })
+      .where(eq(publicationMergeOperations.id, enqueued!.id));
+    harness.publisher.holdQueueState();
+    const first = processPublicationMergeOperations(
+      { config: harness.config, database: harness.database, publisher: harness.publisher },
+      logger,
+    );
+    await waitFor(() => harness.publisher.queueStateCalls === 1);
+    // Simulate a slow GitHub response: the poll interval elapses while the
+    // first worker still holds its valid lease.
+    await harness.database
+      .update(publicationMergeOperations)
+      .set({ lastCheckedAt: new Date(Date.now() - 10_000) })
+      .where(eq(publicationMergeOperations.id, enqueued!.id));
+    await processPublicationMergeOperations(
+      { config: harness.config, database: harness.database, publisher: harness.publisher },
+      logger,
+    );
+    expect(harness.publisher.queueStateCalls).toBe(1);
+    harness.publisher.releaseQueueState();
+    await first;
+  });
+
+  it('bounds retryable enqueue failures and reconciles a lost enqueue response', async () => {
+    harness.publisher.queueEnabled = true;
+    const cookie = harness.cookies.get('Rikkanary') ?? '';
+    expect((await requestMerge(cookie, { headSha: HEAD_A })).statusCode).toBe(202);
+    const [created] = await operations();
+    await harness.database
+      .update(publicationMergeOperations)
+      .set({
+        state: 'pending',
+        attempts: 7,
+        leaseToken: null,
+        leaseExpiresAt: null,
+        updatedAt: new Date(Date.now() - 60_000),
+      })
+      .where(eq(publicationMergeOperations.id, created!.id));
+    harness.publisher.enqueueError = new GitHubPublishError('HTTP 429', {
+      status: 429,
+      retryable: true,
+    });
+    await waitFor(async () => {
+      await processPublicationMergeOperations(
+        { config: harness.config, database: harness.database, publisher: harness.publisher },
+        logger,
+      );
+      const [row] = await operations();
+      return row?.state === 'failed';
+    });
+    const [failed] = await operations();
+    expect(failed?.message).toContain('连续失败');
+
+    // Lost response: the mutation throws but the queue already contains the PR.
+    await harness.database
+      .delete(publicationMergeOperations)
+      .where(eq(publicationMergeOperations.publicationId, harness.publicationId));
+    harness.publisher.merged = false;
+    harness.publisher.queueEntry = {
+      id: 'queue-lost-response',
+      state: 'QUEUED',
+      position: 1,
+      enqueuedAt: '2026-12-05T10:15:00.000Z',
+      estimatedTimeToMerge: 120,
+    };
+    harness.publisher.enqueueError = new GitHubPublishError('HTTP 502', {
+      status: 502,
+      retryable: true,
+    });
+    expect((await requestMerge(cookie, { headSha: HEAD_A })).statusCode).toBe(202);
+    await waitFor(async () => {
+      await processPublicationMergeOperations(
+        { config: harness.config, database: harness.database, publisher: harness.publisher },
+        logger,
+      );
+      const [row] = await operations();
+      return row?.state === 'enqueued';
+    });
   });
 
   it('rejects a direct call for a non-member and for another organisation', async () => {

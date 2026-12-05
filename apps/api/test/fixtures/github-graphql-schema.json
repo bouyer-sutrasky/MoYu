@@ -1,0 +1,1632 @@
+{
+  "source": "GitHub GraphQL schema introspection (official api.github.com/graphql), 2026-12-05",
+  "note": "Generated via gh api graphql __type introspection; used by merge-graphql-schema.test.ts to validate the exact documents sent by the client.",
+  "types": {
+    "Query": {
+      "kind": "OBJECT",
+      "fields": {
+        "_entities": {
+          "args": ["representations"],
+          "type": "_Entity"
+        },
+        "codeOfConduct": {
+          "args": ["key"],
+          "type": "CodeOfConduct"
+        },
+        "codesOfConduct": {
+          "args": [],
+          "type": "CodeOfConduct"
+        },
+        "enterprise": {
+          "args": ["slug", "invitationToken"],
+          "type": "Enterprise"
+        },
+        "enterpriseAdministratorInvitation": {
+          "args": ["userLogin", "enterpriseSlug", "role"],
+          "type": "EnterpriseAdministratorInvitation"
+        },
+        "enterpriseAdministratorInvitationByToken": {
+          "args": ["invitationToken"],
+          "type": "EnterpriseAdministratorInvitation"
+        },
+        "enterpriseMemberInvitation": {
+          "args": ["userLogin", "enterpriseSlug"],
+          "type": "EnterpriseMemberInvitation"
+        },
+        "enterpriseMemberInvitationByToken": {
+          "args": ["invitationToken"],
+          "type": "EnterpriseMemberInvitation"
+        },
+        "id": {
+          "args": [],
+          "type": "ID"
+        },
+        "license": {
+          "args": ["key"],
+          "type": "License"
+        },
+        "licenses": {
+          "args": [],
+          "type": "License"
+        },
+        "marketplaceCategories": {
+          "args": ["includeCategories", "excludeEmpty", "excludeSubcategories"],
+          "type": null
+        },
+        "marketplaceCategory": {
+          "args": ["slug", "useTopicAliases"],
+          "type": "MarketplaceCategory"
+        },
+        "marketplaceListing": {
+          "args": ["slug"],
+          "type": "MarketplaceListing"
+        },
+        "marketplaceListings": {
+          "args": [
+            "after",
+            "before",
+            "first",
+            "last",
+            "categorySlug",
+            "useTopicAliases",
+            "viewerCanAdmin",
+            "adminId",
+            "organizationId",
+            "allStates",
+            "slugs",
+            "primaryCategoryOnly",
+            "withFreeTrialsOnly"
+          ],
+          "type": "MarketplaceListingConnection"
+        },
+        "meta": {
+          "args": [],
+          "type": "GitHubMetadata"
+        },
+        "node": {
+          "args": ["id"],
+          "type": "Node"
+        },
+        "nodes": {
+          "args": ["ids"],
+          "type": "Node"
+        },
+        "organization": {
+          "args": ["login"],
+          "type": "Organization"
+        },
+        "rateLimit": {
+          "args": ["dryRun"],
+          "type": "RateLimit"
+        },
+        "relay": {
+          "args": [],
+          "type": "Query"
+        },
+        "repository": {
+          "args": ["owner", "name", "followRenames"],
+          "type": "Repository"
+        },
+        "repositoryOwner": {
+          "args": ["login"],
+          "type": "RepositoryOwner"
+        },
+        "resource": {
+          "args": ["url"],
+          "type": "UniformResourceLocatable"
+        },
+        "search": {
+          "args": ["after", "before", "first", "last", "query", "type"],
+          "type": "SearchResultItemConnection"
+        },
+        "securityAdvisories": {
+          "args": [
+            "orderBy",
+            "identifier",
+            "publishedSince",
+            "updatedSince",
+            "classifications",
+            "epssPercentage",
+            "epssPercentile",
+            "severities",
+            "isWithdrawn",
+            "after",
+            "before",
+            "first",
+            "last"
+          ],
+          "type": "SecurityAdvisoryConnection"
+        },
+        "securityAdvisory": {
+          "args": ["ghsaId"],
+          "type": "SecurityAdvisory"
+        },
+        "securityVulnerabilities": {
+          "args": [
+            "orderBy",
+            "ecosystem",
+            "package",
+            "severities",
+            "classifications",
+            "after",
+            "before",
+            "first",
+            "last"
+          ],
+          "type": "SecurityVulnerabilityConnection"
+        },
+        "sponsorables": {
+          "args": [
+            "after",
+            "before",
+            "first",
+            "last",
+            "orderBy",
+            "onlyDependencies",
+            "orgLoginForDependencies",
+            "dependencyEcosystem",
+            "ecosystem"
+          ],
+          "type": "SponsorableItemConnection"
+        },
+        "topic": {
+          "args": ["name"],
+          "type": "Topic"
+        },
+        "user": {
+          "args": ["login"],
+          "type": "User"
+        },
+        "viewer": {
+          "args": [],
+          "type": "User"
+        }
+      }
+    },
+    "Repository": {
+      "kind": "OBJECT",
+      "fields": {
+        "allowUpdateBranch": {
+          "args": [],
+          "type": "Boolean"
+        },
+        "archivedAt": {
+          "args": [],
+          "type": "DateTime"
+        },
+        "assignableUsers": {
+          "args": ["query", "after", "before", "first", "last"],
+          "type": "UserConnection"
+        },
+        "autoMergeAllowed": {
+          "args": [],
+          "type": "Boolean"
+        },
+        "branchProtectionRules": {
+          "args": ["after", "before", "first", "last"],
+          "type": "BranchProtectionRuleConnection"
+        },
+        "codeOfConduct": {
+          "args": [],
+          "type": "CodeOfConduct"
+        },
+        "codeowners": {
+          "args": ["refName"],
+          "type": "RepositoryCodeowners"
+        },
+        "collaborators": {
+          "args": ["affiliation", "login", "query", "after", "before", "first", "last"],
+          "type": "RepositoryCollaboratorConnection"
+        },
+        "commitComments": {
+          "args": ["after", "before", "first", "last"],
+          "type": "CommitCommentConnection"
+        },
+        "contactLinks": {
+          "args": [],
+          "type": "RepositoryContactLink"
+        },
+        "contributingGuidelines": {
+          "args": [],
+          "type": "ContributingGuidelines"
+        },
+        "createdAt": {
+          "args": [],
+          "type": "DateTime"
+        },
+        "databaseId": {
+          "args": [],
+          "type": "Int"
+        },
+        "defaultBranchRef": {
+          "args": [],
+          "type": "Ref"
+        },
+        "deleteBranchOnMerge": {
+          "args": [],
+          "type": "Boolean"
+        },
+        "dependencyGraphManifests": {
+          "args": [
+            "after",
+            "before",
+            "first",
+            "last",
+            "withDependencies",
+            "dependenciesFirst",
+            "dependenciesAfter"
+          ],
+          "type": "DependencyGraphManifestConnection"
+        },
+        "deployKeys": {
+          "args": ["after", "before", "first", "last"],
+          "type": "DeployKeyConnection"
+        },
+        "deployments": {
+          "args": ["environments", "orderBy", "after", "before", "first", "last"],
+          "type": "DeploymentConnection"
+        },
+        "description": {
+          "args": [],
+          "type": "String"
+        },
+        "descriptionHTML": {
+          "args": [],
+          "type": "HTML"
+        },
+        "discussion": {
+          "args": ["number"],
+          "type": "Discussion"
+        },
+        "discussionCategories": {
+          "args": ["after", "before", "first", "last", "filterByAssignable"],
+          "type": "DiscussionCategoryConnection"
+        },
+        "discussionCategory": {
+          "args": ["slug"],
+          "type": "DiscussionCategory"
+        },
+        "discussions": {
+          "args": [
+            "after",
+            "before",
+            "first",
+            "last",
+            "categoryId",
+            "states",
+            "orderBy",
+            "answered"
+          ],
+          "type": "DiscussionConnection"
+        },
+        "diskUsage": {
+          "args": [],
+          "type": "Int"
+        },
+        "environment": {
+          "args": ["name"],
+          "type": "Environment"
+        },
+        "environments": {
+          "args": [
+            "after",
+            "before",
+            "first",
+            "last",
+            "orderBy",
+            "pinnedEnvironmentFilter",
+            "names"
+          ],
+          "type": "EnvironmentConnection"
+        },
+        "forkCount": {
+          "args": [],
+          "type": "Int"
+        },
+        "forkingAllowed": {
+          "args": [],
+          "type": "Boolean"
+        },
+        "forks": {
+          "args": [
+            "privacy",
+            "visibility",
+            "orderBy",
+            "affiliations",
+            "ownerAffiliations",
+            "isLocked",
+            "hasIssuesEnabled",
+            "after",
+            "before",
+            "first",
+            "last"
+          ],
+          "type": "RepositoryConnection"
+        },
+        "fullDatabaseId": {
+          "args": [],
+          "type": "BigInt"
+        },
+        "fundingLinks": {
+          "args": [],
+          "type": null
+        },
+        "hasDiscussionsEnabled": {
+          "args": [],
+          "type": "Boolean"
+        },
+        "hasIssuesEnabled": {
+          "args": [],
+          "type": "Boolean"
+        },
+        "hasProjectsEnabled": {
+          "args": [],
+          "type": "Boolean"
+        },
+        "hasPullRequestsEnabled": {
+          "args": [],
+          "type": "Boolean"
+        },
+        "hasSponsorshipsEnabled": {
+          "args": [],
+          "type": "Boolean"
+        },
+        "hasVulnerabilityAlertsEnabled": {
+          "args": [],
+          "type": "Boolean"
+        },
+        "hasWikiEnabled": {
+          "args": [],
+          "type": "Boolean"
+        },
+        "homepageUrl": {
+          "args": [],
+          "type": "URI"
+        },
+        "id": {
+          "args": [],
+          "type": "ID"
+        },
+        "interactionAbility": {
+          "args": [],
+          "type": "RepositoryInteractionAbility"
+        },
+        "isArchived": {
+          "args": [],
+          "type": "Boolean"
+        },
+        "isBlankIssuesEnabled": {
+          "args": [],
+          "type": "Boolean"
+        },
+        "isDisabled": {
+          "args": [],
+          "type": "Boolean"
+        },
+        "isEmpty": {
+          "args": [],
+          "type": "Boolean"
+        },
+        "isFork": {
+          "args": [],
+          "type": "Boolean"
+        },
+        "isInOrganization": {
+          "args": [],
+          "type": "Boolean"
+        },
+        "isLocked": {
+          "args": [],
+          "type": "Boolean"
+        },
+        "isMirror": {
+          "args": [],
+          "type": "Boolean"
+        },
+        "isPrivate": {
+          "args": [],
+          "type": "Boolean"
+        },
+        "isSecurityPolicyEnabled": {
+          "args": [],
+          "type": "Boolean"
+        },
+        "isTemplate": {
+          "args": [],
+          "type": "Boolean"
+        },
+        "isUserConfigurationRepository": {
+          "args": [],
+          "type": "Boolean"
+        },
+        "issue": {
+          "args": ["number"],
+          "type": "Issue"
+        },
+        "issueCreationPolicy": {
+          "args": [],
+          "type": "IssueCreationPolicy"
+        },
+        "issueFields": {
+          "args": ["after", "before", "first", "last", "orderBy"],
+          "type": "IssueFieldsConnection"
+        },
+        "issueOrPullRequest": {
+          "args": ["number"],
+          "type": "IssueOrPullRequest"
+        },
+        "issueTemplates": {
+          "args": [],
+          "type": "IssueTemplate"
+        },
+        "issueType": {
+          "args": ["name"],
+          "type": "IssueType"
+        },
+        "issueTypes": {
+          "args": ["after", "before", "first", "last", "orderBy"],
+          "type": "IssueTypeConnection"
+        },
+        "issues": {
+          "args": ["orderBy", "labels", "states", "filterBy", "after", "before", "first", "last"],
+          "type": "IssueConnection"
+        },
+        "label": {
+          "args": ["name"],
+          "type": "Label"
+        },
+        "labels": {
+          "args": ["orderBy", "after", "before", "first", "last", "query"],
+          "type": "LabelConnection"
+        },
+        "languages": {
+          "args": ["after", "before", "first", "last", "orderBy"],
+          "type": "LanguageConnection"
+        },
+        "latestRelease": {
+          "args": [],
+          "type": "Release"
+        },
+        "licenseInfo": {
+          "args": [],
+          "type": "License"
+        },
+        "lockReason": {
+          "args": [],
+          "type": "RepositoryLockReason"
+        },
+        "mentionableUsers": {
+          "args": ["query", "after", "before", "first", "last"],
+          "type": "UserConnection"
+        },
+        "mergeCommitAllowed": {
+          "args": [],
+          "type": "Boolean"
+        },
+        "mergeCommitMessage": {
+          "args": [],
+          "type": "MergeCommitMessage"
+        },
+        "mergeCommitTitle": {
+          "args": [],
+          "type": "MergeCommitTitle"
+        },
+        "mergeQueue": {
+          "args": ["branch"],
+          "type": "MergeQueue"
+        },
+        "milestone": {
+          "args": ["number"],
+          "type": "Milestone"
+        },
+        "milestones": {
+          "args": ["after", "before", "first", "last", "states", "orderBy", "query"],
+          "type": "MilestoneConnection"
+        },
+        "mirrorUrl": {
+          "args": [],
+          "type": "URI"
+        },
+        "name": {
+          "args": [],
+          "type": "String"
+        },
+        "nameWithOwner": {
+          "args": [],
+          "type": "String"
+        },
+        "object": {
+          "args": ["oid", "expression"],
+          "type": "GitObject"
+        },
+        "openGraphImageUrl": {
+          "args": [],
+          "type": "URI"
+        },
+        "owner": {
+          "args": [],
+          "type": "RepositoryOwner"
+        },
+        "packages": {
+          "args": [
+            "after",
+            "before",
+            "first",
+            "last",
+            "names",
+            "repositoryId",
+            "packageType",
+            "orderBy"
+          ],
+          "type": "PackageConnection"
+        },
+        "parent": {
+          "args": [],
+          "type": "Repository"
+        },
+        "pinnedDiscussions": {
+          "args": ["after", "before", "first", "last"],
+          "type": "PinnedDiscussionConnection"
+        },
+        "pinnedEnvironments": {
+          "args": ["after", "before", "first", "last", "orderBy"],
+          "type": "PinnedEnvironmentConnection"
+        },
+        "pinnedIssueFields": {
+          "args": ["after", "before", "first", "last", "orderBy"],
+          "type": "IssueFieldsConnection"
+        },
+        "pinnedIssues": {
+          "args": ["after", "before", "first", "last"],
+          "type": "PinnedIssueConnection"
+        },
+        "planFeatures": {
+          "args": [],
+          "type": "RepositoryPlanFeatures"
+        },
+        "planningStatuses": {
+          "args": ["after", "before", "first", "last"],
+          "type": "PlanningStatusConnection"
+        },
+        "primaryLanguage": {
+          "args": [],
+          "type": "Language"
+        },
+        "projectV2": {
+          "args": ["number"],
+          "type": "ProjectV2"
+        },
+        "projectsResourcePath": {
+          "args": [],
+          "type": "URI"
+        },
+        "projectsUrl": {
+          "args": [],
+          "type": "URI"
+        },
+        "projectsV2": {
+          "args": ["after", "before", "first", "last", "query", "orderBy", "minPermissionLevel"],
+          "type": "ProjectV2Connection"
+        },
+        "pullRequest": {
+          "args": ["number"],
+          "type": "PullRequest"
+        },
+        "pullRequestCreationCapConfig": {
+          "args": [],
+          "type": "PullRequestCreationCapConfig"
+        },
+        "pullRequestCreationPolicy": {
+          "args": [],
+          "type": "PullRequestCreationPolicy"
+        },
+        "pullRequestTemplates": {
+          "args": [],
+          "type": "PullRequestTemplate"
+        },
+        "pullRequests": {
+          "args": [
+            "states",
+            "labels",
+            "headRefName",
+            "baseRefName",
+            "orderBy",
+            "after",
+            "before",
+            "first",
+            "last"
+          ],
+          "type": "PullRequestConnection"
+        },
+        "pushedAt": {
+          "args": [],
+          "type": "DateTime"
+        },
+        "rebaseMergeAllowed": {
+          "args": [],
+          "type": "Boolean"
+        },
+        "recentProjects": {
+          "args": ["after", "before", "first", "last"],
+          "type": "ProjectV2Connection"
+        },
+        "ref": {
+          "args": ["qualifiedName"],
+          "type": "Ref"
+        },
+        "refs": {
+          "args": [
+            "query",
+            "after",
+            "before",
+            "first",
+            "last",
+            "refPrefix",
+            "direction",
+            "orderBy"
+          ],
+          "type": "RefConnection"
+        },
+        "release": {
+          "args": ["tagName"],
+          "type": "Release"
+        },
+        "releases": {
+          "args": ["after", "before", "first", "last", "orderBy"],
+          "type": "ReleaseConnection"
+        },
+        "repositoryCopilotCodeReviewSettings": {
+          "args": [],
+          "type": "RepositoryCopilotCodeReviewSettings"
+        },
+        "repositoryCustomPropertyValue": {
+          "args": ["propertyName"],
+          "type": "RepositoryCustomPropertyValue"
+        },
+        "repositoryCustomPropertyValues": {
+          "args": ["after", "before", "first", "last"],
+          "type": "RepositoryCustomPropertyValueConnection"
+        },
+        "repositoryTopics": {
+          "args": ["after", "before", "first", "last"],
+          "type": "RepositoryTopicConnection"
+        },
+        "resourcePath": {
+          "args": [],
+          "type": "URI"
+        },
+        "ruleset": {
+          "args": ["includeParents", "databaseId"],
+          "type": "RepositoryRuleset"
+        },
+        "rulesets": {
+          "args": ["after", "before", "first", "last", "includeParents", "targets"],
+          "type": "RepositoryRulesetConnection"
+        },
+        "securityPolicyUrl": {
+          "args": [],
+          "type": "URI"
+        },
+        "shortDescriptionHTML": {
+          "args": ["limit"],
+          "type": "HTML"
+        },
+        "squashMergeAllowed": {
+          "args": [],
+          "type": "Boolean"
+        },
+        "squashMergeCommitMessage": {
+          "args": [],
+          "type": "SquashMergeCommitMessage"
+        },
+        "squashMergeCommitTitle": {
+          "args": [],
+          "type": "SquashMergeCommitTitle"
+        },
+        "sshUrl": {
+          "args": [],
+          "type": "GitSSHRemote"
+        },
+        "stargazerCount": {
+          "args": [],
+          "type": "Int"
+        },
+        "stargazers": {
+          "args": ["after", "before", "first", "last", "orderBy"],
+          "type": "StargazerConnection"
+        },
+        "submodules": {
+          "args": ["after", "before", "first", "last"],
+          "type": "SubmoduleConnection"
+        },
+        "suggestedActors": {
+          "args": ["query", "loginNames", "capabilities", "after", "before", "first", "last"],
+          "type": "ActorConnection"
+        },
+        "tempCloneToken": {
+          "args": [],
+          "type": "String"
+        },
+        "templateRepository": {
+          "args": [],
+          "type": "Repository"
+        },
+        "updatedAt": {
+          "args": [],
+          "type": "DateTime"
+        },
+        "url": {
+          "args": [],
+          "type": "URI"
+        },
+        "usesCustomOpenGraphImage": {
+          "args": [],
+          "type": "Boolean"
+        },
+        "viewerCanAdminister": {
+          "args": [],
+          "type": "Boolean"
+        },
+        "viewerCanCreateIssues": {
+          "args": [],
+          "type": "Boolean"
+        },
+        "viewerCanSeeIssueFields": {
+          "args": [],
+          "type": "Boolean"
+        },
+        "viewerCanSubscribe": {
+          "args": [],
+          "type": "Boolean"
+        },
+        "viewerCanUpdateTopics": {
+          "args": [],
+          "type": "Boolean"
+        },
+        "viewerContentWarning": {
+          "args": [],
+          "type": "ContentWarning"
+        },
+        "viewerDefaultCommitEmail": {
+          "args": [],
+          "type": "String"
+        },
+        "viewerDefaultMergeMethod": {
+          "args": [],
+          "type": "PullRequestMergeMethod"
+        },
+        "viewerHasStarred": {
+          "args": [],
+          "type": "Boolean"
+        },
+        "viewerPermission": {
+          "args": [],
+          "type": "RepositoryPermission"
+        },
+        "viewerPossibleCommitEmails": {
+          "args": [],
+          "type": "String"
+        },
+        "viewerSubscription": {
+          "args": [],
+          "type": "SubscriptionState"
+        },
+        "visibility": {
+          "args": [],
+          "type": "RepositoryVisibility"
+        },
+        "vulnerabilityAlert": {
+          "args": ["number"],
+          "type": "RepositoryVulnerabilityAlert"
+        },
+        "vulnerabilityAlerts": {
+          "args": [
+            "after",
+            "before",
+            "first",
+            "last",
+            "states",
+            "dependencyScopes",
+            "classifications"
+          ],
+          "type": "RepositoryVulnerabilityAlertConnection"
+        },
+        "watchers": {
+          "args": ["after", "before", "first", "last"],
+          "type": "UserConnection"
+        },
+        "webCommitSignoffRequired": {
+          "args": [],
+          "type": "Boolean"
+        }
+      }
+    },
+    "PullRequest": {
+      "kind": "OBJECT",
+      "fields": {
+        "activeLockReason": {
+          "args": [],
+          "type": "LockReason"
+        },
+        "additions": {
+          "args": [],
+          "type": "Int"
+        },
+        "assignedActors": {
+          "args": ["after", "before", "first", "last"],
+          "type": "AssigneeConnection"
+        },
+        "assignees": {
+          "args": ["after", "before", "first", "last"],
+          "type": "UserConnection"
+        },
+        "author": {
+          "args": [],
+          "type": "Actor"
+        },
+        "authorAssociation": {
+          "args": [],
+          "type": "CommentAuthorAssociation"
+        },
+        "autoMergeRequest": {
+          "args": ["includeStack"],
+          "type": "AutoMergeRequest"
+        },
+        "baseRef": {
+          "args": [],
+          "type": "Ref"
+        },
+        "baseRefName": {
+          "args": [],
+          "type": "String"
+        },
+        "baseRefOid": {
+          "args": [],
+          "type": "GitObjectID"
+        },
+        "baseRepository": {
+          "args": [],
+          "type": "Repository"
+        },
+        "body": {
+          "args": [],
+          "type": "String"
+        },
+        "bodyHTML": {
+          "args": [],
+          "type": "HTML"
+        },
+        "bodyText": {
+          "args": [],
+          "type": "String"
+        },
+        "canBeRebased": {
+          "args": [],
+          "type": "Boolean"
+        },
+        "changedFiles": {
+          "args": [],
+          "type": "Int"
+        },
+        "checksResourcePath": {
+          "args": [],
+          "type": "URI"
+        },
+        "checksUrl": {
+          "args": [],
+          "type": "URI"
+        },
+        "closed": {
+          "args": [],
+          "type": "Boolean"
+        },
+        "closedAt": {
+          "args": [],
+          "type": "DateTime"
+        },
+        "closingIssuesReferences": {
+          "args": [
+            "userLinkedOnly",
+            "excludeUserLinked",
+            "after",
+            "before",
+            "first",
+            "last",
+            "orderBy"
+          ],
+          "type": "IssueConnection"
+        },
+        "comments": {
+          "args": ["orderBy", "after", "before", "first", "last"],
+          "type": "IssueCommentConnection"
+        },
+        "commits": {
+          "args": ["after", "before", "first", "last"],
+          "type": "PullRequestCommitConnection"
+        },
+        "createdAt": {
+          "args": [],
+          "type": "DateTime"
+        },
+        "createdViaEmail": {
+          "args": [],
+          "type": "Boolean"
+        },
+        "deletions": {
+          "args": [],
+          "type": "Int"
+        },
+        "editor": {
+          "args": [],
+          "type": "Actor"
+        },
+        "files": {
+          "args": ["after", "before", "first", "last"],
+          "type": "PullRequestChangedFileConnection"
+        },
+        "fullDatabaseId": {
+          "args": [],
+          "type": "BigInt"
+        },
+        "headRef": {
+          "args": [],
+          "type": "Ref"
+        },
+        "headRefName": {
+          "args": [],
+          "type": "String"
+        },
+        "headRefOid": {
+          "args": [],
+          "type": "GitObjectID"
+        },
+        "headRepository": {
+          "args": [],
+          "type": "Repository"
+        },
+        "headRepositoryOwner": {
+          "args": [],
+          "type": "RepositoryOwner"
+        },
+        "hovercard": {
+          "args": ["includeNotificationContexts"],
+          "type": "Hovercard"
+        },
+        "id": {
+          "args": [],
+          "type": "ID"
+        },
+        "includesCreatedEdit": {
+          "args": [],
+          "type": "Boolean"
+        },
+        "isArchived": {
+          "args": [],
+          "type": "Boolean"
+        },
+        "isCrossRepository": {
+          "args": [],
+          "type": "Boolean"
+        },
+        "isDraft": {
+          "args": [],
+          "type": "Boolean"
+        },
+        "isInMergeQueue": {
+          "args": [],
+          "type": "Boolean"
+        },
+        "isMergeQueueEnabled": {
+          "args": [],
+          "type": "Boolean"
+        },
+        "isReadByViewer": {
+          "args": [],
+          "type": "Boolean"
+        },
+        "labels": {
+          "args": ["orderBy", "after", "before", "first", "last"],
+          "type": "LabelConnection"
+        },
+        "lastEditedAt": {
+          "args": [],
+          "type": "DateTime"
+        },
+        "latestOpinionatedReviews": {
+          "args": ["after", "before", "first", "last", "writersOnly"],
+          "type": "PullRequestReviewConnection"
+        },
+        "latestReviews": {
+          "args": ["after", "before", "first", "last"],
+          "type": "PullRequestReviewConnection"
+        },
+        "locked": {
+          "args": [],
+          "type": "Boolean"
+        },
+        "maintainerCanModify": {
+          "args": [],
+          "type": "Boolean"
+        },
+        "mergeCommit": {
+          "args": [],
+          "type": "Commit"
+        },
+        "mergeQueue": {
+          "args": [],
+          "type": "MergeQueue"
+        },
+        "mergeQueueEntry": {
+          "args": [],
+          "type": "MergeQueueEntry"
+        },
+        "mergeStateStatus": {
+          "args": [],
+          "type": "MergeStateStatus"
+        },
+        "mergeable": {
+          "args": [],
+          "type": "MergeableState"
+        },
+        "merged": {
+          "args": [],
+          "type": "Boolean"
+        },
+        "mergedAt": {
+          "args": [],
+          "type": "DateTime"
+        },
+        "mergedBy": {
+          "args": [],
+          "type": "Actor"
+        },
+        "milestone": {
+          "args": [],
+          "type": "Milestone"
+        },
+        "number": {
+          "args": [],
+          "type": "Int"
+        },
+        "participants": {
+          "args": ["after", "before", "first", "last"],
+          "type": "UserConnection"
+        },
+        "permalink": {
+          "args": [],
+          "type": "URI"
+        },
+        "potentialMergeCommit": {
+          "args": [],
+          "type": "Commit"
+        },
+        "projectItems": {
+          "args": ["includeArchived", "after", "before", "first", "last"],
+          "type": "ProjectV2ItemConnection"
+        },
+        "projectV2": {
+          "args": ["number"],
+          "type": "ProjectV2"
+        },
+        "projectsV2": {
+          "args": ["query", "orderBy", "minPermissionLevel", "after", "before", "first", "last"],
+          "type": "ProjectV2Connection"
+        },
+        "publishedAt": {
+          "args": [],
+          "type": "DateTime"
+        },
+        "reactionGroups": {
+          "args": [],
+          "type": "ReactionGroup"
+        },
+        "reactions": {
+          "args": ["after", "before", "first", "last", "content", "orderBy"],
+          "type": "ReactionConnection"
+        },
+        "repository": {
+          "args": [],
+          "type": "Repository"
+        },
+        "resourcePath": {
+          "args": [],
+          "type": "URI"
+        },
+        "revertResourcePath": {
+          "args": [],
+          "type": "URI"
+        },
+        "revertUrl": {
+          "args": [],
+          "type": "URI"
+        },
+        "reviewDecision": {
+          "args": [],
+          "type": "PullRequestReviewDecision"
+        },
+        "reviewRequests": {
+          "args": ["after", "before", "first", "last"],
+          "type": "ReviewRequestConnection"
+        },
+        "reviewThreads": {
+          "args": ["after", "before", "first", "last"],
+          "type": "PullRequestReviewThreadConnection"
+        },
+        "reviews": {
+          "args": ["after", "before", "first", "last", "states", "author"],
+          "type": "PullRequestReviewConnection"
+        },
+        "stack": {
+          "args": [],
+          "type": "PullRequestStack"
+        },
+        "stackEntry": {
+          "args": [],
+          "type": "PullRequestStackEntry"
+        },
+        "state": {
+          "args": [],
+          "type": "PullRequestState"
+        },
+        "statusCheckRollup": {
+          "args": [],
+          "type": "StatusCheckRollup"
+        },
+        "suggestedActors": {
+          "args": ["query", "after", "before", "first", "last"],
+          "type": "AssigneeConnection"
+        },
+        "suggestedReviewerActors": {
+          "args": ["after", "before", "first", "last", "query"],
+          "type": "SuggestedReviewerActorConnection"
+        },
+        "suggestedReviewers": {
+          "args": [],
+          "type": "SuggestedReviewer"
+        },
+        "timelineItems": {
+          "args": ["since", "skip", "itemTypes", "after", "before", "first", "last"],
+          "type": "PullRequestTimelineItemsConnection"
+        },
+        "title": {
+          "args": [],
+          "type": "String"
+        },
+        "titleHTML": {
+          "args": [],
+          "type": "HTML"
+        },
+        "totalCommentsCount": {
+          "args": [],
+          "type": "Int"
+        },
+        "updatedAt": {
+          "args": [],
+          "type": "DateTime"
+        },
+        "url": {
+          "args": [],
+          "type": "URI"
+        },
+        "userContentEdits": {
+          "args": ["after", "before", "first", "last"],
+          "type": "UserContentEditConnection"
+        },
+        "viewerCanApplySuggestion": {
+          "args": [],
+          "type": "Boolean"
+        },
+        "viewerCanAssign": {
+          "args": [],
+          "type": "Boolean"
+        },
+        "viewerCanClose": {
+          "args": [],
+          "type": "Boolean"
+        },
+        "viewerCanDeleteHeadRef": {
+          "args": [],
+          "type": "Boolean"
+        },
+        "viewerCanDisableAutoMerge": {
+          "args": ["includeStack"],
+          "type": "Boolean"
+        },
+        "viewerCanEditFiles": {
+          "args": [],
+          "type": "Boolean"
+        },
+        "viewerCanEnableAutoMerge": {
+          "args": ["includeStack"],
+          "type": "Boolean"
+        },
+        "viewerCanLabel": {
+          "args": [],
+          "type": "Boolean"
+        },
+        "viewerCanMergeAsAdmin": {
+          "args": [],
+          "type": "Boolean"
+        },
+        "viewerCanReact": {
+          "args": [],
+          "type": "Boolean"
+        },
+        "viewerCanReopen": {
+          "args": [],
+          "type": "Boolean"
+        },
+        "viewerCanSubscribe": {
+          "args": [],
+          "type": "Boolean"
+        },
+        "viewerCanUpdate": {
+          "args": [],
+          "type": "Boolean"
+        },
+        "viewerCanUpdateBranch": {
+          "args": [],
+          "type": "Boolean"
+        },
+        "viewerCannotUpdateReasons": {
+          "args": [],
+          "type": null
+        },
+        "viewerDidAuthor": {
+          "args": [],
+          "type": "Boolean"
+        },
+        "viewerLatestReview": {
+          "args": [],
+          "type": "PullRequestReview"
+        },
+        "viewerLatestReviewRequest": {
+          "args": [],
+          "type": "ReviewRequest"
+        },
+        "viewerMergeBodyText": {
+          "args": ["mergeType"],
+          "type": "String"
+        },
+        "viewerMergeHeadlineText": {
+          "args": ["mergeType"],
+          "type": "String"
+        },
+        "viewerSubscription": {
+          "args": [],
+          "type": "SubscriptionState"
+        }
+      }
+    },
+    "Commit": {
+      "kind": "OBJECT",
+      "fields": {
+        "abbreviatedOid": {
+          "args": [],
+          "type": "String"
+        },
+        "additions": {
+          "args": [],
+          "type": "Int"
+        },
+        "associatedPullRequests": {
+          "args": ["after", "before", "first", "last", "orderBy"],
+          "type": "PullRequestConnection"
+        },
+        "author": {
+          "args": [],
+          "type": "GitActor"
+        },
+        "authoredByCommitter": {
+          "args": [],
+          "type": "Boolean"
+        },
+        "authoredDate": {
+          "args": [],
+          "type": "DateTime"
+        },
+        "authors": {
+          "args": ["after", "before", "first", "last"],
+          "type": "GitActorConnection"
+        },
+        "blame": {
+          "args": ["path"],
+          "type": "Blame"
+        },
+        "changedFilesIfAvailable": {
+          "args": [],
+          "type": "Int"
+        },
+        "checkSuites": {
+          "args": ["after", "before", "first", "last", "filterBy"],
+          "type": "CheckSuiteConnection"
+        },
+        "comments": {
+          "args": ["after", "before", "first", "last"],
+          "type": "CommitCommentConnection"
+        },
+        "commitResourcePath": {
+          "args": [],
+          "type": "URI"
+        },
+        "commitUrl": {
+          "args": [],
+          "type": "URI"
+        },
+        "committedDate": {
+          "args": [],
+          "type": "DateTime"
+        },
+        "committedViaWeb": {
+          "args": [],
+          "type": "Boolean"
+        },
+        "committer": {
+          "args": [],
+          "type": "GitActor"
+        },
+        "deletions": {
+          "args": [],
+          "type": "Int"
+        },
+        "deployments": {
+          "args": ["environments", "orderBy", "after", "before", "first", "last"],
+          "type": "DeploymentConnection"
+        },
+        "file": {
+          "args": ["path"],
+          "type": "TreeEntry"
+        },
+        "history": {
+          "args": ["after", "before", "first", "last", "path", "author", "since", "until"],
+          "type": "CommitHistoryConnection"
+        },
+        "id": {
+          "args": [],
+          "type": "ID"
+        },
+        "message": {
+          "args": [],
+          "type": "String"
+        },
+        "messageBody": {
+          "args": [],
+          "type": "String"
+        },
+        "messageBodyHTML": {
+          "args": [],
+          "type": "HTML"
+        },
+        "messageHeadline": {
+          "args": [],
+          "type": "String"
+        },
+        "messageHeadlineHTML": {
+          "args": [],
+          "type": "HTML"
+        },
+        "oid": {
+          "args": [],
+          "type": "GitObjectID"
+        },
+        "onBehalfOf": {
+          "args": [],
+          "type": "Organization"
+        },
+        "parents": {
+          "args": ["after", "before", "first", "last"],
+          "type": "CommitConnection"
+        },
+        "repository": {
+          "args": [],
+          "type": "Repository"
+        },
+        "resourcePath": {
+          "args": [],
+          "type": "URI"
+        },
+        "signature": {
+          "args": [],
+          "type": "GitSignature"
+        },
+        "status": {
+          "args": [],
+          "type": "Status"
+        },
+        "statusCheckRollup": {
+          "args": [],
+          "type": "StatusCheckRollup"
+        },
+        "submodules": {
+          "args": ["after", "before", "first", "last"],
+          "type": "SubmoduleConnection"
+        },
+        "tarballUrl": {
+          "args": [],
+          "type": "URI"
+        },
+        "tree": {
+          "args": [],
+          "type": "Tree"
+        },
+        "treeResourcePath": {
+          "args": [],
+          "type": "URI"
+        },
+        "treeUrl": {
+          "args": [],
+          "type": "URI"
+        },
+        "url": {
+          "args": [],
+          "type": "URI"
+        },
+        "viewerCanSubscribe": {
+          "args": [],
+          "type": "Boolean"
+        },
+        "viewerSubscription": {
+          "args": [],
+          "type": "SubscriptionState"
+        },
+        "zipballUrl": {
+          "args": [],
+          "type": "URI"
+        }
+      }
+    },
+    "MergeQueue": {
+      "kind": "OBJECT",
+      "fields": {
+        "configuration": {
+          "args": [],
+          "type": "MergeQueueConfiguration"
+        },
+        "entries": {
+          "args": ["after", "before", "first", "last"],
+          "type": "MergeQueueEntryConnection"
+        },
+        "id": {
+          "args": [],
+          "type": "ID"
+        },
+        "nextEntryEstimatedTimeToMerge": {
+          "args": [],
+          "type": "Int"
+        },
+        "repository": {
+          "args": [],
+          "type": "Repository"
+        },
+        "resourcePath": {
+          "args": [],
+          "type": "URI"
+        },
+        "url": {
+          "args": [],
+          "type": "URI"
+        }
+      }
+    },
+    "MergeQueueConfiguration": {
+      "kind": "OBJECT",
+      "fields": {
+        "checkResponseTimeout": {
+          "args": [],
+          "type": "Int"
+        },
+        "maximumEntriesToBuild": {
+          "args": [],
+          "type": "Int"
+        },
+        "maximumEntriesToMerge": {
+          "args": [],
+          "type": "Int"
+        },
+        "mergeMethod": {
+          "args": [],
+          "type": "PullRequestMergeMethod"
+        },
+        "mergingStrategy": {
+          "args": [],
+          "type": "MergeQueueMergingStrategy"
+        },
+        "minimumEntriesToMerge": {
+          "args": [],
+          "type": "Int"
+        },
+        "minimumEntriesToMergeWaitTime": {
+          "args": [],
+          "type": "Int"
+        }
+      }
+    },
+    "MergeQueueEntry": {
+      "kind": "OBJECT",
+      "fields": {
+        "baseCommit": {
+          "args": [],
+          "type": "Commit"
+        },
+        "enqueuedAt": {
+          "args": [],
+          "type": "DateTime"
+        },
+        "enqueuer": {
+          "args": [],
+          "type": "Actor"
+        },
+        "estimatedTimeToMerge": {
+          "args": [],
+          "type": "Int"
+        },
+        "headCommit": {
+          "args": [],
+          "type": "Commit"
+        },
+        "id": {
+          "args": [],
+          "type": "ID"
+        },
+        "jump": {
+          "args": [],
+          "type": "Boolean"
+        },
+        "mergeQueue": {
+          "args": [],
+          "type": "MergeQueue"
+        },
+        "position": {
+          "args": [],
+          "type": "Int"
+        },
+        "pullRequest": {
+          "args": [],
+          "type": "PullRequest"
+        },
+        "solo": {
+          "args": [],
+          "type": "Boolean"
+        },
+        "state": {
+          "args": [],
+          "type": "MergeQueueEntryState"
+        }
+      }
+    },
+    "EnqueuePullRequestInput": {
+      "kind": "INPUT_OBJECT",
+      "fields": {
+        "clientMutationId": {
+          "args": [],
+          "type": "String"
+        },
+        "pullRequestId": {
+          "args": [],
+          "type": "ID"
+        },
+        "jump": {
+          "args": [],
+          "type": "Boolean"
+        },
+        "expectedHeadOid": {
+          "args": [],
+          "type": "GitObjectID"
+        }
+      }
+    },
+    "EnqueuePullRequestPayload": {
+      "kind": "OBJECT",
+      "fields": {
+        "clientMutationId": {
+          "args": [],
+          "type": "String"
+        },
+        "mergeQueueEntry": {
+          "args": [],
+          "type": "MergeQueueEntry"
+        }
+      }
+    }
+  }
+}

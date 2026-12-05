@@ -135,11 +135,15 @@ export interface GitHubMergeQueueEntry {
  * uses a merge queue at all; `entry` is the real queue entry, not a guess from
  * a synchronous merge response.
  */
+export type GitHubMergeMethod = 'SQUASH' | 'MERGE' | 'REBASE';
+
 export interface GitHubPullRequestQueueState {
   pullRequestId: string;
   headSha: string;
   isInMergeQueue: boolean;
   isMergeQueueEnabled: boolean;
+  /** The queue's configured merge method; null when unreadable or unset. */
+  mergeMethod: GitHubMergeMethod | null;
   entry: GitHubMergeQueueEntry | null;
   state: 'open' | 'merged' | 'closed';
   baseBranch: string;
@@ -543,6 +547,41 @@ function parseMergeQueueEntry(value: unknown): GitHubMergeQueueEntry | null {
     estimatedTimeToMerge: nullableNumber(entry.estimatedTimeToMerge),
   };
 }
+
+function parseMergeMethod(value: unknown): GitHubMergeMethod | null {
+  return value === 'SQUASH' || value === 'MERGE' || value === 'REBASE' ? value : null;
+}
+
+/**
+ * The queue/merge-method read. These strings are exported so a schema test can
+ * validate exactly what the client sends against the official GitHub schema.
+ * `PullRequest` has no `mergeCommitSha` field: the squash commit is
+ * `mergeCommit { oid }`.
+ */
+export const PULL_REQUEST_QUEUE_STATE_QUERY = `query($owner: String!, $name: String!, $number: Int!) {
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $number) {
+      id
+      headRefOid
+      isInMergeQueue
+      isMergeQueueEnabled
+      state
+      merged
+      mergedAt
+      mergeCommit { oid }
+      mergeStateStatus
+      baseRefName
+      mergeQueueEntry { id state position enqueuedAt estimatedTimeToMerge }
+      mergeQueue { configuration { mergeMethod } }
+    }
+  }
+}`;
+
+export const ENQUEUE_PULL_REQUEST_MUTATION = `mutation($input: EnqueuePullRequestInput!) {
+  enqueuePullRequest(input: $input) {
+    mergeQueueEntry { id state position enqueuedAt estimatedTimeToMerge }
+  }
+}`;
 
 function base64url(value: string | Buffer): string {
   return Buffer.from(value).toString('base64url');
@@ -957,33 +996,14 @@ class AppGitHubPublisher implements GitHubMergePublisher {
           state?: unknown;
           merged?: unknown;
           mergedAt?: unknown;
-          mergeCommitSha?: unknown;
+          mergeCommit?: { oid?: unknown } | null;
           mergeStateStatus?: unknown;
           baseRefName?: unknown;
           mergeQueueEntry?: unknown;
+          mergeQueue?: { configuration?: { mergeMethod?: unknown } | null } | null;
         } | null;
       } | null;
-    }>(
-      `query($owner: String!, $name: String!, $number: Int!) {
-        repository(owner: $owner, name: $name) {
-          pullRequest(number: $number) {
-            id
-            headRefOid
-            isInMergeQueue
-            isMergeQueueEnabled
-            state
-            merged
-            mergedAt
-            mergeCommitSha
-            mergeStateStatus
-            baseRefName
-            mergeQueueEntry { id state position enqueuedAt estimatedTimeToMerge }
-          }
-        }
-      }`,
-      { owner, name, number },
-      token,
-    );
+    }>(PULL_REQUEST_QUEUE_STATE_QUERY, { owner, name, number }, token);
     const pull = data.repository?.pullRequest;
     if (!pull || typeof pull.id !== 'string' || typeof pull.headRefOid !== 'string') {
       throw new GitHubPublishError('GitHub returned no pull request for the queue state', {
@@ -996,13 +1016,14 @@ class AppGitHubPublisher implements GitHubMergePublisher {
       pullRequestId: pull.id,
       headSha: pull.headRefOid,
       isInMergeQueue: pull.isInMergeQueue === true,
-      isMergeQueueEnabled: pull.isMergeQueueEnabled === true,
       entry: parseMergeQueueEntry(pull.mergeQueueEntry),
       state: merged ? 'merged' : pull.state === 'OPEN' ? 'open' : 'closed',
       baseBranch: typeof pull.baseRefName === 'string' ? pull.baseRefName : '',
       mergeStateStatus: nullableString(pull.mergeStateStatus),
       mergedAt: nullableString(pull.mergedAt),
-      mergeCommitSha: nullableString(pull.mergeCommitSha),
+      mergeCommitSha: nullableString(pull.mergeCommit?.oid),
+      mergeMethod: parseMergeMethod(pull.mergeQueue?.configuration?.mergeMethod),
+      isMergeQueueEnabled: pull.isMergeQueueEnabled === true,
     };
   }
 
@@ -1030,16 +1051,24 @@ class AppGitHubPublisher implements GitHubMergePublisher {
         message: '目标分支未启用 merge queue。',
       };
     }
+    if (state.mergeMethod !== 'SQUASH') {
+      return {
+        enqueued: false,
+        entry: null,
+        message:
+          state.mergeMethod === null
+            ? '无法读取合并队列的合并方式；不能保证 squash 合并。'
+            : `合并队列使用 ${state.mergeMethod}，与工单要求的 squash 不一致。`,
+      };
+    }
     const token = await this.installationToken(fullName);
     const data = await this.graphqlRequest<{
       enqueuePullRequest?: { mergeQueueEntry?: unknown } | null;
     }>(
-      `mutation($input: EnqueuePullRequestInput!) {
-        enqueuePullRequest(input: $input) {
-          mergeQueueEntry { id state position enqueuedAt estimatedTimeToMerge }
-        }
-      }`,
-      { input: { pullRequestId: state.pullRequestId, expectedHeadOid: expectedHeadSha } },
+      ENQUEUE_PULL_REQUEST_MUTATION,
+      {
+        input: { pullRequestId: state.pullRequestId, expectedHeadOid: expectedHeadSha },
+      },
       token,
     );
     const entry = parseMergeQueueEntry(data.enqueuePullRequest?.mergeQueueEntry);

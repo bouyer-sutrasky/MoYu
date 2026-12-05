@@ -25,6 +25,9 @@ export const mergeReasonCodeSchema = z.enum([
   'branch_rules_unreadable',
   'branch_rules_unavailable',
   'merge_blocked',
+  'merge_queue_unreadable',
+  'merge_queue_method_unknown',
+  'merge_queue_method_unsupported',
   'permission_missing',
 ]);
 
@@ -224,6 +227,14 @@ export const activityReviewDataSchema = z.object({
     .nullable(),
   files: z.array(pullRequestFileSchema),
   filesTruncated: z.boolean(),
+  mergeQueue: z
+    .object({
+      enabled: z.boolean(),
+      mergeMethod: z.enum(['SQUASH', 'MERGE', 'REBASE']).nullable(),
+      entryState: z.string().nullable(),
+      position: z.number().int().nullable(),
+    })
+    .nullable(),
   eligibility: mergeEligibilitySchema,
   reviewers: z.array(mergeReviewerSchema),
   timeline: z.array(mergeTimelineEntrySchema),

@@ -71,9 +71,11 @@ interface MergeFacts {
   protection: GitHubBranchProtection | null;
   checks: GitHubCommitChecks | null;
   reviews: GitHubPullRequestReview[] | null;
+  queue: GitHubPullRequestQueueState | null;
   branchRulesError: FactReadError | null;
   checksError: FactReadError | null;
   reviewsError: FactReadError | null;
+  queueError: FactReadError | null;
 }
 
 function reason(code: MergeReason['code'], message: string): MergeReason {
@@ -222,6 +224,8 @@ export function assessMergeEligibility(input: {
   branchRulesError: FactReadError | null;
   checksError: FactReadError | null;
   reviewsError: FactReadError | null;
+  queue?: GitHubPullRequestQueueState | null;
+  queueError?: FactReadError | null;
   expectedHeadSha?: string | null;
 }): {
   eligibility: MergeEligibility;
@@ -396,6 +400,32 @@ export function assessMergeEligibility(input: {
     }
   }
 
+  if (input.queueError) {
+    reasons.push(
+      reason(
+        'merge_queue_unreadable',
+        '缺少读取合并队列与合并方式的权限；无法确认 squash 合并，合并保持禁用。',
+      ),
+    );
+    missing.push('读取合并队列与合并方式（App 需要 Pull requests: read）');
+  } else if (input.queue?.isMergeQueueEnabled) {
+    if (input.queue.mergeMethod === null) {
+      reasons.push(
+        reason(
+          'merge_queue_method_unknown',
+          '目标分支启用了合并队列，但无法确认队列的合并方式；不能保证 squash，合并保持禁用。',
+        ),
+      );
+    } else if (input.queue.mergeMethod !== 'SQUASH') {
+      reasons.push(
+        reason(
+          'merge_queue_method_unsupported',
+          `目标合并队列使用 ${input.queue.mergeMethod}，工单要求 squash；不能合并，请调整队列设置。`,
+        ),
+      );
+    }
+  }
+
   if (pull.mergeStateStatus === 'blocked' && reasons.length === 0) {
     reasons.push(reason('merge_blocked', '分支规则尚未满足，请检查必需审批、对话与检查。'));
   }
@@ -432,11 +462,14 @@ async function readMergeFacts(
   let checksError: FactReadError | null = null;
   let reviews: GitHubPullRequestReview[] | null = null;
   let reviewsError: FactReadError | null = null;
+  let queue: GitHubPullRequestQueueState | null = null;
+  let queueError: FactReadError | null = null;
 
-  const [protectionResult, checksResult, reviewsResult] = await Promise.allSettled([
+  const [protectionResult, checksResult, reviewsResult, queueResult] = await Promise.allSettled([
     publisher.getBranchProtection(repository.fullName, pull.baseBranch || repository.defaultBranch),
     publisher.getCommitChecks(repository.fullName, expectedHeadSha ?? pull.headSha),
     publisher.listPullRequestReviews(repository.fullName, prNumber),
+    publisher.getPullRequestQueueState(repository.fullName, prNumber),
   ]);
 
   if (protectionResult.status === 'fulfilled') {
@@ -477,7 +510,28 @@ async function readMergeFacts(
       missing: '读取 PR 审批（App 需要 Pull requests: read）',
     };
   }
-  return { pull, protection, checks, reviews, branchRulesError, checksError, reviewsError };
+  if (queueResult.status === 'fulfilled') {
+    queue = queueResult.value;
+  } else {
+    queueError = {
+      message:
+        queueResult.reason instanceof Error
+          ? queueResult.reason.message.slice(0, 400)
+          : String(queueResult.reason),
+      missing: '读取合并队列与合并方式（需要 Pull requests: read）',
+    };
+  }
+  return {
+    pull,
+    protection,
+    checks,
+    reviews,
+    queue,
+    branchRulesError,
+    checksError,
+    reviewsError,
+    queueError,
+  };
 }
 
 async function ownerAccount(
@@ -800,6 +854,7 @@ export async function loadActivityReview(
       pullRequest: null,
       files: [],
       filesTruncated: false,
+      mergeQueue: null,
       eligibility: noPull.eligibility,
       reviewers: [],
       timeline: buildTimeline({
@@ -837,6 +892,7 @@ export async function loadActivityReview(
       pullRequest: fallback,
       files: [],
       filesTruncated: false,
+      mergeQueue: null,
       eligibility: unavailable.eligibility,
       reviewers: [],
       timeline: buildTimeline({
@@ -880,6 +936,7 @@ export async function loadActivityReview(
       pullRequest: fallback,
       files: [],
       filesTruncated: false,
+      mergeQueue: null,
       eligibility: unavailable.eligibility,
       reviewers: [],
       timeline: buildTimeline({
@@ -961,6 +1018,8 @@ export async function loadActivityReview(
     branchRulesError: facts.branchRulesError,
     checksError: facts.checksError,
     reviewsError: facts.reviewsError,
+    queue: facts.queue,
+    queueError: facts.queueError,
   });
 
   const updated = await updatePublicationFacts(
@@ -1018,6 +1077,14 @@ export async function loadActivityReview(
     },
     files,
     filesTruncated,
+    mergeQueue: facts.queue
+      ? {
+          enabled: facts.queue.isMergeQueueEnabled,
+          mergeMethod: facts.queue.mergeMethod,
+          entryState: facts.queue.entry?.state ?? null,
+          position: facts.queue.entry?.position ?? null,
+        }
+      : null,
     eligibility,
     reviewers: assessed.reviewers,
     timeline: buildTimeline({
@@ -1103,9 +1170,22 @@ async function insertOrReuseOperation(
           leaseExpiresAt: null,
           updatedAt: new Date(),
         })
-        .where(eq(publicationMergeOperations.id, existingByRequest[0].id))
+        .where(
+          and(
+            eq(publicationMergeOperations.id, existingByRequest[0].id),
+            sql`${publicationMergeOperations.state} in ('failed', 'superseded', 'dequeued')`,
+          ),
+        )
         .returning();
-      return retried ?? existingByRequest[0];
+      if (retried) return retried;
+      // Another member or the worker changed the terminal row first. Return the
+      // row that actually won instead of overwriting its requester/lease.
+      const [current] = await database
+        .select()
+        .from(publicationMergeOperations)
+        .where(eq(publicationMergeOperations.id, existingByRequest[0].id))
+        .limit(1);
+      return current ?? existingByRequest[0];
     }
     return existingByRequest[0];
   }
@@ -1197,9 +1277,22 @@ async function insertOrReuseOperation(
         leaseExpiresAt: null,
         updatedAt: new Date(),
       })
-      .where(eq(publicationMergeOperations.id, coalesced.id))
+      .where(
+        and(
+          eq(publicationMergeOperations.id, coalesced.id),
+          sql`${publicationMergeOperations.state} in ('failed', 'superseded', 'dequeued')`,
+        ),
+      )
       .returning();
-    return retried ?? coalesced;
+    if (retried) return retried;
+    // A concurrent retry or the worker claimed the row between our read and
+    // update; keep the current operation rather than clobbering its lease.
+    const [current] = await database
+      .select()
+      .from(publicationMergeOperations)
+      .where(eq(publicationMergeOperations.id, coalesced.id))
+      .limit(1);
+    return current ?? coalesced;
   }
   return coalesced;
 }
@@ -1269,6 +1362,8 @@ export async function requestPublicationMerge(
     branchRulesError: facts.branchRulesError,
     checksError: facts.checksError,
     reviewsError: facts.reviewsError,
+    queue: facts.queue,
+    queueError: facts.queueError,
     expectedHeadSha: input.headSha,
   });
   if (!assessed.eligibility.eligible) {
@@ -1535,6 +1630,8 @@ async function verifyAndMerge(
     branchRulesError: facts.branchRulesError,
     checksError: facts.checksError,
     reviewsError: facts.reviewsError,
+    queue: facts.queue,
+    queueError: facts.queueError,
     expectedHeadSha: operation.expectedHeadSha,
   });
   if (!assessed.eligibility.eligible) {
@@ -1554,22 +1651,9 @@ async function verifyAndMerge(
     return;
   }
 
-  let queue: GitHubPullRequestQueueState | null = null;
-  try {
-    queue = await publisher.getPullRequestQueueState(repository.fullName, operation.prNumber);
-  } catch (error) {
-    if (operation.attempts >= MERGE_MAX_ATTEMPTS) {
-      await failOperation(
-        database,
-        context,
-        `无法读取目标分支的 merge queue 状态：${errorMessage(error)}`,
-      );
-    } else {
-      await markOperation(database, operation.id, context.leaseToken, {
-        state: 'pending',
-        message: `读取 merge queue 状态失败，稍后核对：${errorMessage(error)}`,
-      });
-    }
+  const queue = facts.queue;
+  if (!queue) {
+    await failOperation(database, context, '无法读取目标分支的 merge queue 状态；未执行合并。');
     return;
   }
   if (queue.headSha !== operation.expectedHeadSha) {
@@ -1592,6 +1676,17 @@ async function verifyAndMerge(
   }
 
   if (queue.isMergeQueueEnabled) {
+    if (queue.mergeMethod !== 'SQUASH') {
+      await failOperation(
+        database,
+        context,
+        queue.mergeMethod === null
+          ? '无法确认合并队列使用 squash；成员要求的是 squash 合并，未入队。'
+          : `合并队列使用 ${queue.mergeMethod}，成员要求的是 squash；未入队。`,
+        'failed',
+      );
+      return;
+    }
     if (queue.entry) {
       await markOperation(database, operation.id, context.leaseToken, {
         state: 'enqueued',
@@ -1612,10 +1707,40 @@ async function verifyAndMerge(
       );
     } catch (error) {
       if (error instanceof GitHubPublishError && error.options.retryable) {
-        await markOperation(database, operation.id, context.leaseToken, {
-          state: 'pending',
-          message: `加入合并队列暂未确认，稍后核对：${errorMessage(error)}`,
-        });
+        // A lost enqueue response may still have enqueued the PR: read the real
+        // queue entry before retrying, then bound the attempts.
+        let confirmed: GitHubPullRequestQueueState | null = null;
+        try {
+          confirmed = await publisher.getPullRequestQueueState(
+            repository.fullName,
+            operation.prNumber,
+          );
+        } catch {
+          confirmed = null;
+        }
+        if (confirmed?.entry && confirmed.headSha === operation.expectedHeadSha) {
+          await markOperation(database, operation.id, context.leaseToken, {
+            state: 'enqueued',
+            enqueuedAt: new Date(),
+            executionLogin: operation.executionLogin ?? publisher.label,
+            message: queueMessage(confirmed.entry),
+            response: confirmed.entry,
+            lastCheckedAt: new Date(),
+          });
+          return;
+        }
+        if (operation.attempts >= MERGE_MAX_ATTEMPTS) {
+          await failOperation(
+            database,
+            context,
+            `加入合并队列连续失败 ${operation.attempts} 次：${errorMessage(error)}`,
+          );
+        } else {
+          await markOperation(database, operation.id, context.leaseToken, {
+            state: 'pending',
+            message: `加入合并队列暂未确认（第 ${operation.attempts} 次），稍后核对：${errorMessage(error)}`,
+          });
+        }
       } else {
         await failOperation(database, context, `加入合并队列失败：${errorMessage(error)}`);
       }
@@ -1874,7 +1999,9 @@ async function claimOperation(
       sql`(
         (${publicationMergeOperations.state} = 'pending' AND (${publicationMergeOperations.attempts} = 0 OR ${publicationMergeOperations.updatedAt} < ${staleBefore}))
         OR (${publicationMergeOperations.state} = 'merging' AND (${publicationMergeOperations.leaseExpiresAt} IS NULL OR ${publicationMergeOperations.leaseExpiresAt} < ${now}))
-        OR (${publicationMergeOperations.state} = 'enqueued' AND (${publicationMergeOperations.lastCheckedAt} IS NULL OR ${publicationMergeOperations.lastCheckedAt} < ${enqueuedBefore}))
+        OR (${publicationMergeOperations.state} = 'enqueued'
+            AND (${publicationMergeOperations.lastCheckedAt} IS NULL OR ${publicationMergeOperations.lastCheckedAt} < ${enqueuedBefore})
+            AND (${publicationMergeOperations.leaseExpiresAt} IS NULL OR ${publicationMergeOperations.leaseExpiresAt} < ${now}))
       )`,
     )
     .orderBy(publicationMergeOperations.updatedAt, publicationMergeOperations.id)
@@ -1898,7 +2025,8 @@ async function claimOperation(
             and(
               eq(publicationMergeOperations.id, candidate.id),
               eq(publicationMergeOperations.state, 'enqueued'),
-              sql`(${publicationMergeOperations.lastCheckedAt} IS NULL OR ${publicationMergeOperations.lastCheckedAt} < ${enqueuedBefore})`,
+              sql`(${publicationMergeOperations.lastCheckedAt} IS NULL OR ${publicationMergeOperations.lastCheckedAt} < ${enqueuedBefore})
+                  AND (${publicationMergeOperations.leaseExpiresAt} IS NULL OR ${publicationMergeOperations.leaseExpiresAt} < ${now})`,
             ),
           )
           .returning()

@@ -264,6 +264,15 @@ export function TeamActivityReview({
               >
                 可合并状态：{eligibility.mergeStateStatus ?? '未知'}
               </span>
+              {review.mergeQueue?.enabled ? (
+                <span
+                  className={styles.badge}
+                  data-tone={review.mergeQueue.mergeMethod === 'SQUASH' ? 'success' : 'danger'}
+                >
+                  队列合并方式：
+                  {review.mergeQueue.mergeMethod ?? '不可读'}
+                </span>
+              ) : null}
             </div>
             {eligibility.requiredChecks.items.length > 0 ? (
               <ul className={styles.checkList}>

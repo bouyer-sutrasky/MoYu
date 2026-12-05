@@ -120,19 +120,27 @@ Web 缓存的隔离：草稿、附件草稿、通知去重与活动已读标记�
 `superseded` 且 `merged_sha` 为空；B 的外部合并事实只写入发布投影，绝不成为 A 的回滚依据。
 head 未变化时以完整 SHA 请求 `merge_method=squash`。
 
-仓库实际启用 merge queue 时（GraphQL `isMergeQueueEnabled`），客户端调用支持的
+仓库实际启用 merge queue 时（GraphQL `isMergeQueueEnabled`），客户端先读取队列配置
+`mergeQueue { configuration { mergeMethod } }`，只有 `SQUASH` 才调用
 `enqueuePullRequest(input:{pullRequestId, expectedHeadOid})` 入队，并用 `mergeQueueEntry`
-读取真实状态，不再从同步合并响应猜测。操作状态为
+读取真实状态，不再从同步合并响应猜测；`MERGE`/`REBASE` 或方式不可读时按钮禁用、直接 API
+409 并返回 `merge_queue_method_unsupported`/`merge_queue_method_unknown`，worker 执行前
+再次复核。GraphQL 查询使用官方 schema 的 `mergeCommit { oid }`（`PullRequest` 没有
+`mergeCommitSha`），实际发送的查询与 mutation 由 `apps/api/test/merge-graphql-schema.test.ts`
+对照官方 schema 抽取的 fixture 校验。操作状态为
 `pending`/`merging`/`enqueued`/`dequeued`/`merged`/`failed`/`superseded`；队列检查失败把
 同一 head 移出但 PR 仍开放时标记 `dequeued` 并保存原因，成员修复后可用新请求重试。
-只有真实 `merged` 才显示成功。合并超时先回读 PR，若远端已合并则按 `merge_commit_sha` 收敛，
+只有真实 `merged` 才显示成功。入队可重试错误受次数上限约束，且响应丢失时先读取真实队列
+条目，避免重复入队或无限重试。合并超时先回读 PR，若远端已合并则按 `merge_commit_sha` 收敛，
 避免重复合并。阶段 5 的回滚 PR 复用同一资格判断、操作表（`kind='rollback'`）和执行路径。
 
 执行使用数据库租约：领取时原子写入 `lease_token`/`lease_expires_at`，只有租约仍有效的
 worker 能推进操作；租约过期被接管后，旧 worker 的迟到回写不能覆盖 `merged`/`failed`/
-`superseded` 终态。并发点击按 `(repository, pr, head)` 合并为一项操作并保留首个有效请求
+`superseded`/`dequeued` 终态；enqueued 轮询分别判断轮询间隔与进行中的租约。并发点击按 `(repository, pr, head)` 合并为一项操作并保留首个有效请求
 账号；`client_request_id` 幂等键同时绑定发起账号、仓库、发布记录和 PR，重用同一键请求另一条
-PR 返回 409，且不会改变第一条 PR 的已有（含失败）操作。
+PR 返回 409，且不会改变第一条 PR 的已有（含失败）操作。重试更新只允许从
+`failed`/`superseded`/`dequeued` 原子转换，竞争失败时读回当前操作，不覆盖已被 worker
+领取的请求人或租约。
 
 审计字段：`source_owner_id`（任务发起账号）、`requested_by`（首个有效请求合并账号）、
 `execution_login`/`execution_id`（GitHub 执行身份）、`expected_head_sha`（批准的 head）、
