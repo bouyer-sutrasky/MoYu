@@ -33,6 +33,127 @@ export interface GitHubPullRequest {
   authorId: number | null;
 }
 
+/**
+ * Everything the merge gate needs from the PR itself. `mergeable` is null while
+ * GitHub is still computing it and must not be treated as "mergeable".
+ */
+export interface GitHubPullRequestDetail extends GitHubPullRequest {
+  title: string;
+  baseBranch: string;
+  baseSha: string;
+  draft: boolean;
+  mergeable: boolean | null;
+  mergeStateStatus: string | null;
+  createdAt: string | null;
+  mergedAt: string | null;
+  mergeCommitSha: string | null;
+  mergedByLogin: string | null;
+  mergedById: number | null;
+}
+
+export interface GitHubRequiredCheck {
+  context: string;
+  appId: number | null;
+}
+
+/**
+ * The subset of branch protection that decides merge eligibility. GitHub
+ * refuses the read without repository administration permission; that refusal
+ * is reported as a missing capability and keeps merging disabled.
+ */
+export interface GitHubBranchProtection {
+  requiredChecks: GitHubRequiredCheck[];
+  requiredApprovingReviews: number;
+  dismissStaleReviews: boolean;
+  requireConversationResolution: boolean;
+  requiresStatusChecks: boolean;
+}
+
+export interface GitHubCheckRun {
+  name: string;
+  status: string;
+  conclusion: string | null;
+  appId: number | null;
+  detailsUrl: string | null;
+  startedAt: string | null;
+  completedAt: string | null;
+}
+
+export interface GitHubStatusContext {
+  context: string;
+  state: string;
+  targetUrl: string | null;
+  description: string | null;
+}
+
+export interface GitHubCommitChecks {
+  runs: GitHubCheckRun[];
+  statuses: GitHubStatusContext[];
+}
+
+export interface GitHubPullRequestReview {
+  id: number;
+  login: string | null;
+  userId: number | null;
+  state: string;
+  submittedAt: string | null;
+  /** Commit the review applied to; used to discard stale approvals. */
+  commitId: string | null;
+}
+
+export interface GitHubPullRequestFile {
+  filename: string;
+  previousFilename: string | null;
+  status: string;
+  additions: number;
+  deletions: number;
+  changes: number;
+  patch: string | null;
+}
+
+export interface GitHubMergeResult {
+  merged: boolean;
+  sha: string | null;
+  message: string;
+  /** True when GitHub added the PR to the target branch's merge queue. */
+  enqueued: boolean;
+  status: number;
+}
+
+/** One entry in GitHub's merge queue, read from the supported GraphQL API. */
+export interface GitHubMergeQueueEntry {
+  id: string;
+  /** QUEUED | AWAITING_CHECKS | MERGEABLE | UNMERGEABLE | LOCKED. */
+  state: string;
+  position: number | null;
+  enqueuedAt: string | null;
+  estimatedTimeToMerge: number | null;
+}
+
+/**
+ * The PR's queue state. `isMergeQueueEnabled` says whether the target branch
+ * uses a merge queue at all; `entry` is the real queue entry, not a guess from
+ * a synchronous merge response.
+ */
+export interface GitHubPullRequestQueueState {
+  pullRequestId: string;
+  headSha: string;
+  isInMergeQueue: boolean;
+  isMergeQueueEnabled: boolean;
+  entry: GitHubMergeQueueEntry | null;
+  state: 'open' | 'merged' | 'closed';
+  baseBranch: string;
+  mergeStateStatus: string | null;
+  mergedAt: string | null;
+  mergeCommitSha: string | null;
+}
+
+export interface GitHubEnqueueResult {
+  enqueued: boolean;
+  entry: GitHubMergeQueueEntry | null;
+  message: string;
+}
+
 export interface CreateIssueInput {
   fullName: string;
   title: string;
@@ -62,6 +183,67 @@ export interface GitHubPublisher {
     options: { notBefore: string },
   ): Promise<GitHubIssue | null>;
   getPullRequest(fullName: string, number: number): Promise<GitHubPullRequest>;
+  /**
+   * Merge-gate reads. They are optional on the interface so stage-3 publishing
+   * tests can keep a minimal fake; production App mode always implements them,
+   * and the merge domain refuses to proceed when they are absent.
+   */
+  getPullRequestDetail?(fullName: string, number: number): Promise<GitHubPullRequestDetail>;
+  getBranchProtection?(fullName: string, branch: string): Promise<GitHubBranchProtection | null>;
+  getCommitChecks?(fullName: string, ref: string): Promise<GitHubCommitChecks>;
+  listPullRequestReviews?(fullName: string, number: number): Promise<GitHubPullRequestReview[]>;
+  listPullRequestFiles?(
+    fullName: string,
+    number: number,
+  ): Promise<{ files: GitHubPullRequestFile[]; truncated: boolean }>;
+  mergePullRequest?(
+    fullName: string,
+    number: number,
+    input: { sha: string; mergeMethod: 'squash' },
+  ): Promise<GitHubMergeResult>;
+  getPullRequestQueueState?(fullName: string, number: number): Promise<GitHubPullRequestQueueState>;
+  enqueuePullRequest?(
+    fullName: string,
+    number: number,
+    expectedHeadSha: string,
+  ): Promise<GitHubEnqueueResult>;
+}
+
+/** The merge gate requires every read below; production App mode provides them. */
+export interface GitHubMergePublisher extends GitHubPublisher {
+  getPullRequestDetail(fullName: string, number: number): Promise<GitHubPullRequestDetail>;
+  getBranchProtection(fullName: string, branch: string): Promise<GitHubBranchProtection | null>;
+  getCommitChecks(fullName: string, ref: string): Promise<GitHubCommitChecks>;
+  listPullRequestReviews(fullName: string, number: number): Promise<GitHubPullRequestReview[]>;
+  listPullRequestFiles(
+    fullName: string,
+    number: number,
+  ): Promise<{ files: GitHubPullRequestFile[]; truncated: boolean }>;
+  mergePullRequest(
+    fullName: string,
+    number: number,
+    input: { sha: string; mergeMethod: 'squash' },
+  ): Promise<GitHubMergeResult>;
+  getPullRequestQueueState(fullName: string, number: number): Promise<GitHubPullRequestQueueState>;
+  enqueuePullRequest(
+    fullName: string,
+    number: number,
+    expectedHeadSha: string,
+  ): Promise<GitHubEnqueueResult>;
+}
+
+/** Narrows a publisher to the merge-capable variant without casting in callers. */
+export function asMergePublisher(publisher: GitHubPublisher): GitHubMergePublisher | null {
+  return typeof publisher.getPullRequestDetail === 'function' &&
+    typeof publisher.getBranchProtection === 'function' &&
+    typeof publisher.getCommitChecks === 'function' &&
+    typeof publisher.listPullRequestReviews === 'function' &&
+    typeof publisher.listPullRequestFiles === 'function' &&
+    typeof publisher.mergePullRequest === 'function' &&
+    typeof publisher.getPullRequestQueueState === 'function' &&
+    typeof publisher.enqueuePullRequest === 'function'
+    ? (publisher as GitHubMergePublisher)
+    : null;
 }
 
 export class GitHubPublishError extends Error {
@@ -126,12 +308,248 @@ function parsePullRequest(row: Record<string, unknown>): GitHubPullRequest {
   };
 }
 
+function nullableString(value: unknown): string | null {
+  return typeof value === 'string' && value.length > 0 ? value : null;
+}
+
+function nullableNumber(value: unknown): number | null {
+  const parsed = Number(value);
+  return Number.isSafeInteger(parsed) ? parsed : null;
+}
+
+function parsePullRequestDetail(row: Record<string, unknown>): GitHubPullRequestDetail {
+  const basic = parsePullRequest(row);
+  const base = row.base as { ref?: unknown; sha?: unknown } | undefined;
+  const mergedBy = row.merged_by as { login?: unknown; id?: unknown } | undefined;
+  const mergeable = typeof row.mergeable === 'boolean' ? row.mergeable : null;
+  return {
+    ...basic,
+    title: typeof row.title === 'string' ? row.title : '',
+    baseBranch: typeof base?.ref === 'string' ? base.ref : '',
+    baseSha: typeof base?.sha === 'string' ? base.sha : '',
+    draft: row.draft === true,
+    mergeable,
+    mergeStateStatus: nullableString(row.mergeable_state),
+    createdAt: nullableString(row.created_at),
+    mergedAt: nullableString(row.merged_at),
+    mergeCommitSha: nullableString(row.merge_commit_sha),
+    mergedByLogin: nullableString(mergedBy?.login),
+    mergedById: nullableNumber(mergedBy?.id),
+  };
+}
+
+function parseBranchProtection(row: Record<string, unknown>): GitHubBranchProtection {
+  const required = row.required_status_checks as
+    | { checks?: unknown; contexts?: unknown }
+    | null
+    | undefined;
+  const checks: GitHubRequiredCheck[] = [];
+  if (Array.isArray(required?.checks)) {
+    for (const item of required.checks) {
+      if (typeof item !== 'object' || item === null) continue;
+      const record = item as { context?: unknown; app_id?: unknown };
+      if (typeof record.context === 'string' && record.context.length > 0) {
+        checks.push({ context: record.context, appId: nullableNumber(record.app_id) });
+      }
+    }
+  }
+  if (Array.isArray(required?.contexts)) {
+    for (const context of required.contexts) {
+      if (typeof context !== 'string' || context.length === 0) continue;
+      if (!checks.some((item) => item.context === context)) {
+        checks.push({ context, appId: null });
+      }
+    }
+  }
+  const reviews = row.required_pull_request_reviews as
+    | { required_approving_review_count?: unknown; dismiss_stale_reviews?: unknown }
+    | null
+    | undefined;
+  const conversation = row.required_conversation_resolution as
+    | boolean
+    | { enabled?: unknown }
+    | null
+    | undefined;
+  return {
+    requiredChecks: checks,
+    requiredApprovingReviews: Math.max(
+      0,
+      nullableNumber(reviews?.required_approving_review_count) ?? 0,
+    ),
+    dismissStaleReviews: reviews?.dismiss_stale_reviews === true,
+    requireConversationResolution:
+      conversation === true ||
+      (typeof conversation === 'object' && conversation !== null && conversation.enabled === true),
+    requiresStatusChecks: required != null,
+  };
+}
+
+function parseCheckRuns(row: Record<string, unknown>): GitHubCheckRun[] {
+  const rows = Array.isArray(row.check_runs) ? row.check_runs : [];
+  const runs: GitHubCheckRun[] = [];
+  for (const item of rows) {
+    if (typeof item !== 'object' || item === null) continue;
+    const record = item as Record<string, unknown>;
+    if (typeof record.name !== 'string') continue;
+    const app = record.app as { id?: unknown } | undefined;
+    runs.push({
+      name: record.name,
+      status: typeof record.status === 'string' ? record.status : 'queued',
+      conclusion: nullableString(record.conclusion),
+      appId: nullableNumber(app?.id),
+      detailsUrl: nullableString(record.details_url),
+      startedAt: nullableString(record.started_at),
+      completedAt: nullableString(record.completed_at),
+    });
+  }
+  return runs;
+}
+
+function parseStatuses(row: Record<string, unknown>): GitHubStatusContext[] {
+  const rows = Array.isArray(row.statuses) ? row.statuses : [];
+  const statuses: GitHubStatusContext[] = [];
+  for (const item of rows) {
+    if (typeof item !== 'object' || item === null) continue;
+    const record = item as Record<string, unknown>;
+    if (typeof record.context !== 'string') continue;
+    statuses.push({
+      context: record.context,
+      state: typeof record.state === 'string' ? record.state : 'pending',
+      targetUrl: nullableString(record.target_url),
+      description: nullableString(record.description),
+    });
+  }
+  return statuses;
+}
+
+function parseReviews(row: unknown): GitHubPullRequestReview[] {
+  if (!Array.isArray(row)) return [];
+  const reviews: GitHubPullRequestReview[] = [];
+  for (const item of row) {
+    if (typeof item !== 'object' || item === null) continue;
+    const record = item as Record<string, unknown>;
+    const user = record.user as { login?: unknown; id?: unknown } | undefined;
+    reviews.push({
+      id: Number(record.id),
+      login: nullableString(user?.login),
+      userId: nullableNumber(user?.id),
+      state: typeof record.state === 'string' ? record.state : 'PENDING',
+      submittedAt: nullableString(record.submitted_at),
+      commitId: nullableString(record.commit_id),
+    });
+  }
+  return reviews;
+}
+
+function parseFiles(row: unknown): GitHubPullRequestFile[] {
+  if (!Array.isArray(row)) return [];
+  const files: GitHubPullRequestFile[] = [];
+  for (const item of row) {
+    if (typeof item !== 'object' || item === null) continue;
+    const record = item as Record<string, unknown>;
+    if (typeof record.filename !== 'string') continue;
+    files.push({
+      filename: record.filename,
+      previousFilename: nullableString(record.previous_filename),
+      status: typeof record.status === 'string' ? record.status : 'modified',
+      additions: nullableNumber(record.additions) ?? 0,
+      deletions: nullableNumber(record.deletions) ?? 0,
+      changes: nullableNumber(record.changes) ?? 0,
+      patch: nullableString(record.patch),
+    });
+  }
+  return files;
+}
+
+/**
+ * Repository rulesets are readable with ordinary repository access, unlike
+ * classic branch protection which requires repository administration. The gate
+ * prefers classic protection, then falls back to these rules so a correctly
+ * permissioned App can still verify CI and approvals.
+ */
+function parseBranchRules(row: unknown): GitHubBranchProtection | null {
+  if (!Array.isArray(row)) return null;
+  let requiresStatusChecks = false;
+  const requiredChecks: GitHubRequiredCheck[] = [];
+  let requiredApprovingReviews = 0;
+  let dismissStaleReviews = false;
+  let requireConversationResolution = false;
+  for (const item of row) {
+    if (typeof item !== 'object' || item === null) continue;
+    const rule = item as { type?: unknown; parameters?: unknown };
+    const parameters =
+      typeof rule.parameters === 'object' && rule.parameters !== null
+        ? (rule.parameters as Record<string, unknown>)
+        : {};
+    if (rule.type === 'required_status_checks') {
+      requiresStatusChecks = true;
+      const contexts = Array.isArray(parameters.required_status_checks)
+        ? parameters.required_status_checks
+        : [];
+      for (const context of contexts) {
+        if (typeof context !== 'object' || context === null) continue;
+        const entry = context as { context?: unknown; integration_id?: unknown };
+        if (typeof entry.context === 'string' && entry.context.length > 0) {
+          requiredChecks.push({
+            context: entry.context,
+            appId: nullableNumber(entry.integration_id),
+          });
+        }
+      }
+    }
+    if (rule.type === 'pull_request') {
+      requiredApprovingReviews = Math.max(
+        0,
+        nullableNumber(parameters.required_approving_review_count) ?? 0,
+      );
+      dismissStaleReviews = parameters.dismiss_stale_reviews_on_push === true;
+      requireConversationResolution =
+        parameters.required_review_thread_resolution === true ||
+        parameters.require_last_push_approval === true;
+    }
+  }
+  if (
+    !requiresStatusChecks &&
+    requiredChecks.length === 0 &&
+    requiredApprovingReviews === 0 &&
+    !requireConversationResolution
+  ) {
+    return null;
+  }
+  return {
+    requiredChecks,
+    requiredApprovingReviews,
+    dismissStaleReviews,
+    requireConversationResolution,
+    requiresStatusChecks,
+  };
+}
+
+function parseMergeQueueEntry(value: unknown): GitHubMergeQueueEntry | null {
+  if (typeof value !== 'object' || value === null) return null;
+  const entry = value as {
+    id?: unknown;
+    state?: unknown;
+    position?: unknown;
+    enqueuedAt?: unknown;
+    estimatedTimeToMerge?: unknown;
+  };
+  if (typeof entry.id !== 'string' || entry.id.length === 0) return null;
+  return {
+    id: entry.id,
+    state: typeof entry.state === 'string' ? entry.state : 'QUEUED',
+    position: nullableNumber(entry.position),
+    enqueuedAt: nullableString(entry.enqueuedAt),
+    estimatedTimeToMerge: nullableNumber(entry.estimatedTimeToMerge),
+  };
+}
+
 function base64url(value: string | Buffer): string {
   return Buffer.from(value).toString('base64url');
 }
 
 /** Mints GitHub App JWTs and per-repository installation tokens. */
-class AppGitHubPublisher implements GitHubPublisher {
+class AppGitHubPublisher implements GitHubMergePublisher {
   readonly kind = 'app' as const;
   readonly label: string;
   private privateKey: string | null = null;
@@ -172,7 +590,7 @@ class AppGitHubPublisher implements GitHubPublisher {
   private async request<T>(
     path: string,
     init: { method?: string; token: string; body?: unknown },
-  ): Promise<{ data: T; headers: Headers }> {
+  ): Promise<{ data: T; headers: Headers; status: number }> {
     let response: Response;
     try {
       response = await fetch(`${this.config.githubApiBaseUrl}${path}`, {
@@ -195,19 +613,97 @@ class AppGitHubPublisher implements GitHubPublisher {
     const text = await response.text();
     if (!response.ok) {
       const retryable = response.status === 429 || response.status >= 500;
+      let detail = '';
+      try {
+        const parsed = text ? (JSON.parse(text) as { message?: unknown }) : null;
+        if (parsed && typeof parsed.message === 'string') {
+          detail = `: ${parsed.message.slice(0, 240)}`;
+        }
+      } catch {
+        // GitHub returned a non-JSON error page; the status is still useful.
+      }
       throw new GitHubPublishError(
-        `GitHub publish failed with HTTP ${response.status}${retryable ? ' (retryable)' : ''}`,
+        `GitHub request failed with HTTP ${response.status}${detail}${retryable ? ' (retryable)' : ''}`,
         { status: response.status, retryable },
       );
     }
     try {
-      return { data: (text ? JSON.parse(text) : null) as T, headers: response.headers };
+      return {
+        data: (text ? JSON.parse(text) : null) as T,
+        headers: response.headers,
+        status: response.status,
+      };
     } catch {
       throw new GitHubPublishError('GitHub returned unreadable JSON', {
         status: response.status,
         retryable: false,
       });
     }
+  }
+
+  private async graphqlRequest<T>(
+    query: string,
+    variables: Record<string, unknown>,
+    token: string,
+  ): Promise<T> {
+    const endpoint = `${this.config.githubApiBaseUrl.replace(/\/$/, '')}/graphql`;
+    let response: Response;
+    try {
+      response = await fetch(endpoint, {
+        method: 'POST',
+        headers: {
+          authorization: `Bearer ${token}`,
+          accept: 'application/vnd.github+json',
+          'x-github-api-version': '2022-11-28',
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify({ query, variables }),
+        signal: AbortSignal.timeout(this.config.githubPublishTimeoutMs),
+      });
+    } catch {
+      throw new GitHubPublishError(
+        'GitHub GraphQL did not answer in time; the result is unconfirmed',
+        {
+          status: null,
+          retryable: true,
+        },
+      );
+    }
+    const text = await response.text();
+    if (!response.ok) {
+      const retryable = response.status === 429 || response.status >= 500;
+      throw new GitHubPublishError(
+        `GitHub GraphQL failed with HTTP ${response.status}${retryable ? ' (retryable)' : ''}`,
+        { status: response.status, retryable },
+      );
+    }
+    let parsed: { data?: T; errors?: Array<{ message?: unknown; type?: unknown }> } | null = null;
+    try {
+      parsed = text ? JSON.parse(text) : null;
+    } catch {
+      throw new GitHubPublishError('GitHub GraphQL returned unreadable JSON', {
+        status: response.status,
+        retryable: false,
+      });
+    }
+    if (parsed?.errors && parsed.errors.length > 0) {
+      const message = parsed.errors
+        .map((error) => (typeof error.message === 'string' ? error.message : String(error)))
+        .join('; ')
+        .slice(0, 500);
+      const type = parsed.errors[0]?.type;
+      throw new GitHubPublishError(
+        `GitHub GraphQL rejected the request: ${message}${typeof type === 'string' ? ` (${type})` : ''}`,
+        { status: response.status, retryable: false },
+      );
+    }
+    if (!parsed || parsed.data === undefined) {
+      throw new GitHubPublishError('GitHub GraphQL returned no data', {
+        status: response.status,
+        retryable: false,
+      });
+    }
+    return parsed.data;
   }
 
   private async installationToken(fullName: string): Promise<string> {
@@ -294,6 +790,264 @@ class AppGitHubPublisher implements GitHubPublisher {
       { token },
     );
     return parsePullRequest(result.data);
+  }
+
+  async getPullRequestDetail(fullName: string, number: number): Promise<GitHubPullRequestDetail> {
+    const token = await this.installationToken(fullName);
+    const result = await this.request<Record<string, unknown>>(
+      `/repos/${fullName}/pulls/${number}`,
+      { token },
+    );
+    return parsePullRequestDetail(result.data);
+  }
+
+  /**
+   * The target branch's merge rules. Classic branch protection is preferred;
+   * when it is absent (404) or unreadable (403, because it needs repository
+   * administration), repository rulesets are read instead. If neither can be
+   * read the caller keeps merging disabled and reports the missing capability.
+   */
+  async getBranchProtection(
+    fullName: string,
+    branch: string,
+  ): Promise<GitHubBranchProtection | null> {
+    const token = await this.installationToken(fullName);
+    let protectionError: unknown = null;
+    try {
+      const result = await this.request<Record<string, unknown>>(
+        `/repos/${fullName}/branches/${encodeURIComponent(branch)}/protection`,
+        { token },
+      );
+      return parseBranchProtection(result.data);
+    } catch (error) {
+      protectionError = error;
+    }
+    try {
+      const rules = await this.request<unknown>(
+        `/repos/${fullName}/rules/branches/${encodeURIComponent(branch)}`,
+        { token },
+      );
+      return parseBranchRules(rules.data);
+    } catch (rulesError) {
+      if (
+        protectionError instanceof GitHubPublishError &&
+        protectionError.options.status === 404 &&
+        rulesError instanceof GitHubPublishError &&
+        rulesError.options.status === 404
+      ) {
+        return null;
+      }
+      // Report the original classic-protection refusal: it names the missing
+      // administration capability and keeps the merge gate closed.
+      if (protectionError instanceof GitHubPublishError && protectionError.options.status !== 404) {
+        throw protectionError;
+      }
+      throw rulesError;
+    }
+  }
+
+  async getCommitChecks(fullName: string, ref: string): Promise<GitHubCommitChecks> {
+    const token = await this.installationToken(fullName);
+    // Both APIs matter: branch protection may require either a Check Run or a
+    // legacy commit status with the same context name.
+    const [runs, statuses] = await Promise.all([
+      this.request<Record<string, unknown>>(
+        `/repos/${fullName}/commits/${ref}/check-runs?per_page=100&filter=all`,
+        { token },
+      ),
+      this.request<Record<string, unknown>>(`/repos/${fullName}/commits/${ref}/status`, { token }),
+    ]);
+    return { runs: parseCheckRuns(runs.data), statuses: parseStatuses(statuses.data) };
+  }
+
+  async listPullRequestReviews(
+    fullName: string,
+    number: number,
+  ): Promise<GitHubPullRequestReview[]> {
+    const token = await this.installationToken(fullName);
+    const result = await this.request<unknown>(
+      `/repos/${fullName}/pulls/${number}/reviews?per_page=100`,
+      { token },
+    );
+    return parseReviews(result.data);
+  }
+
+  async listPullRequestFiles(
+    fullName: string,
+    number: number,
+  ): Promise<{ files: GitHubPullRequestFile[]; truncated: boolean }> {
+    const token = await this.installationToken(fullName);
+    const files: GitHubPullRequestFile[] = [];
+    let path: string | null = `/repos/${fullName}/pulls/${number}/files?per_page=100&page=1`;
+    let pages = 0;
+    let truncated = false;
+    while (path && pages < 3) {
+      const result: { data: unknown; headers: Headers } = await this.request<unknown>(path, {
+        token,
+      });
+      files.push(...parseFiles(result.data));
+      pages += 1;
+      const link = result.headers.get('link') ?? '';
+      const next = /<([^>]+)>;\s*rel="next"/.exec(link);
+      path = next?.[1] ? next[1].replace(this.config.githubApiBaseUrl, '') : null;
+      if (path && pages === 3) {
+        truncated = true;
+      }
+    }
+    return { files, truncated };
+  }
+
+  /**
+   * Squash-merges exactly the SHA the member reviewed. GitHub refuses the call
+   * when the branch moved, which is the last line of defence against merging a
+   * version the member did not see. A merge-queue repository answers with an
+   * enqueued result instead of `merged=true`; the worker keeps polling until the
+   * real merge lands.
+   */
+  async mergePullRequest(
+    fullName: string,
+    number: number,
+    input: { sha: string; mergeMethod: 'squash' },
+  ): Promise<GitHubMergeResult> {
+    const token = await this.installationToken(fullName);
+    const result = await this.request<Record<string, unknown>>(
+      `/repos/${fullName}/pulls/${number}/merge`,
+      {
+        method: 'PUT',
+        token,
+        body: { sha: input.sha, merge_method: input.mergeMethod },
+      },
+    );
+    const message = typeof result.data?.message === 'string' ? result.data.message : '';
+    const merged = result.data?.merged === true;
+    const sha = nullableString(result.data?.sha);
+    return {
+      merged,
+      sha,
+      message,
+      enqueued: !merged && (result.status === 202 || /queue/i.test(message)),
+      status: result.status,
+    };
+  }
+
+  /**
+   * Reads the PR's real merge-queue state with GitHub's supported GraphQL API.
+   * `isMergeQueueEnabled` is authoritative for choosing the enqueue path; a
+   * synchronous merge response is never used to guess whether a queue exists.
+   */
+  async getPullRequestQueueState(
+    fullName: string,
+    number: number,
+  ): Promise<GitHubPullRequestQueueState> {
+    const token = await this.installationToken(fullName);
+    const [owner, name] = fullName.split('/');
+    if (!owner || !name) {
+      throw new GitHubPublishError('repository must be owner/name', {
+        status: null,
+        retryable: false,
+      });
+    }
+    const data = await this.graphqlRequest<{
+      repository?: {
+        pullRequest?: {
+          id?: unknown;
+          headRefOid?: unknown;
+          isInMergeQueue?: unknown;
+          isMergeQueueEnabled?: unknown;
+          state?: unknown;
+          merged?: unknown;
+          mergedAt?: unknown;
+          mergeCommitSha?: unknown;
+          mergeStateStatus?: unknown;
+          baseRefName?: unknown;
+          mergeQueueEntry?: unknown;
+        } | null;
+      } | null;
+    }>(
+      `query($owner: String!, $name: String!, $number: Int!) {
+        repository(owner: $owner, name: $name) {
+          pullRequest(number: $number) {
+            id
+            headRefOid
+            isInMergeQueue
+            isMergeQueueEnabled
+            state
+            merged
+            mergedAt
+            mergeCommitSha
+            mergeStateStatus
+            baseRefName
+            mergeQueueEntry { id state position enqueuedAt estimatedTimeToMerge }
+          }
+        }
+      }`,
+      { owner, name, number },
+      token,
+    );
+    const pull = data.repository?.pullRequest;
+    if (!pull || typeof pull.id !== 'string' || typeof pull.headRefOid !== 'string') {
+      throw new GitHubPublishError('GitHub returned no pull request for the queue state', {
+        status: null,
+        retryable: false,
+      });
+    }
+    const merged = pull.merged === true || pull.state === 'MERGED';
+    return {
+      pullRequestId: pull.id,
+      headSha: pull.headRefOid,
+      isInMergeQueue: pull.isInMergeQueue === true,
+      isMergeQueueEnabled: pull.isMergeQueueEnabled === true,
+      entry: parseMergeQueueEntry(pull.mergeQueueEntry),
+      state: merged ? 'merged' : pull.state === 'OPEN' ? 'open' : 'closed',
+      baseBranch: typeof pull.baseRefName === 'string' ? pull.baseRefName : '',
+      mergeStateStatus: nullableString(pull.mergeStateStatus),
+      mergedAt: nullableString(pull.mergedAt),
+      mergeCommitSha: nullableString(pull.mergeCommitSha),
+    };
+  }
+
+  /**
+   * Adds the PR to the merge queue with the expected head SHA. GitHub rejects
+   * the mutation when the branch moved or the queue is unavailable; the error
+   * is propagated so the operation is invalidated rather than silently merged.
+   */
+  async enqueuePullRequest(
+    fullName: string,
+    number: number,
+    expectedHeadSha: string,
+  ): Promise<GitHubEnqueueResult> {
+    const state = await this.getPullRequestQueueState(fullName, number);
+    if (state.headSha !== expectedHeadSha) {
+      return { enqueued: false, entry: null, message: 'PR 已更新，旧 head 不能入队。' };
+    }
+    if (state.entry) {
+      return { enqueued: true, entry: state.entry, message: 'PR 已在合并队列中。' };
+    }
+    if (!state.isMergeQueueEnabled) {
+      return {
+        enqueued: false,
+        entry: null,
+        message: '目标分支未启用 merge queue。',
+      };
+    }
+    const token = await this.installationToken(fullName);
+    const data = await this.graphqlRequest<{
+      enqueuePullRequest?: { mergeQueueEntry?: unknown } | null;
+    }>(
+      `mutation($input: EnqueuePullRequestInput!) {
+        enqueuePullRequest(input: $input) {
+          mergeQueueEntry { id state position enqueuedAt estimatedTimeToMerge }
+        }
+      }`,
+      { input: { pullRequestId: state.pullRequestId, expectedHeadOid: expectedHeadSha } },
+      token,
+    );
+    const entry = parseMergeQueueEntry(data.enqueuePullRequest?.mergeQueueEntry);
+    return {
+      enqueued: true,
+      entry,
+      message: entry ? '已加入合并队列。' : 'GitHub 已接受入队请求，等待队列条目。',
+    };
   }
 }
 

@@ -1,0 +1,165 @@
+import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { readFile } from 'node:fs/promises';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+import { eq } from 'drizzle-orm';
+import { afterEach, beforeAll, describe, expect, it } from 'vitest';
+
+import { migrateDatabase } from '../../src/migrate';
+import {
+  organizationPublications,
+  organizations,
+  owners,
+  publicationMergeOperations,
+  repositories,
+} from '../../src/schema';
+import { createTestDatabase, type TestDatabase } from './helpers';
+
+const ROOT = fileURLToPath(new URL('../../../../', import.meta.url));
+const ROLLBACK_0031 = path.join(
+  ROOT,
+  'packages/db/migrations/rollback/0031_worried_morph.down.sql',
+);
+const FORWARD_0031 = path.join(ROOT, 'packages/db/migrations/0031_worried_morph.sql');
+
+let hash0031 = '';
+const databases: TestDatabase[] = [];
+
+function runScript(database: TestDatabase) {
+  return spawnSync(
+    'psql',
+    [database.url, '-v', 'ON_ERROR_STOP=1', '-v', `hash=${hash0031}`, '-f', ROLLBACK_0031],
+    { encoding: 'utf8' },
+  );
+}
+
+async function stageFourState(database: TestDatabase): Promise<{
+  table: boolean;
+  columns: string[];
+}> {
+  const table = await database.pool.query<{ table_name: string }>(
+    `select table_name from information_schema.tables
+      where table_schema = 'public' and table_name = 'publication_merge_operations'`,
+  );
+  const columns = await database.pool.query<{ column_name: string }>(
+    `select column_name from information_schema.columns
+      where table_schema = 'public' and table_name = 'organization_publications'
+        and column_name in ('pr_base_branch', 'merged_sha', 'merged_at')
+      order by column_name`,
+  );
+  return { table: (table.rowCount ?? 0) > 0, columns: columns.rows.map((row) => row.column_name) };
+}
+
+async function seedScope(database: TestDatabase) {
+  const [owner] = await database.db
+    .insert(owners)
+    .values({ displayName: 'Stage Four Owner', loginName: 'Xero-Blip' })
+    .returning();
+  const [organization] = await database.db
+    .insert(organizations)
+    .values({ displayName: 'back in panheadGG' })
+    .returning();
+  const [repository] = await database.db
+    .insert(repositories)
+    .values({
+      ownerId: owner!.id,
+      organizationId: organization!.id,
+      fullName: 'acme/widgets',
+      githubRepositoryId: 900,
+      status: 'active',
+    })
+    .returning();
+  const [publication] = await database.db
+    .insert(organizationPublications)
+    .values({
+      organizationId: organization!.id,
+      repositoryId: repository!.id,
+      issueNumber: 42,
+      issueUrl: 'https://github.com/acme/widgets/issues/42',
+      issueTitle: 'Login focus',
+      sourceOwnerId: owner!.id,
+      prNumber: 77,
+      prId: 8001,
+      prUrl: 'https://github.com/acme/widgets/pull/77',
+      prHeadSha: 'a'.repeat(40),
+      prState: 'open',
+    })
+    .returning();
+  return {
+    owner: owner!,
+    organization: organization!,
+    repository: repository!,
+    publication: publication!,
+  };
+}
+
+afterEach(async () => {
+  while (databases.length > 0) await databases.pop()?.drop();
+});
+
+describe('0031 rollback guards the merge audit', () => {
+  beforeAll(async () => {
+    hash0031 = createHash('sha256')
+      .update(await readFile(FORWARD_0031))
+      .digest('hex');
+  });
+
+  it('refuses while any merge operation exists', async () => {
+    const database = await createTestDatabase();
+    databases.push(database);
+    const scope = await seedScope(database);
+    await database.db.insert(publicationMergeOperations).values({
+      organizationId: scope.organization.id,
+      repositoryId: scope.repository.id,
+      publicationId: scope.publication.id,
+      prNumber: 77,
+      prId: 8001,
+      sourceOwnerId: scope.owner.id,
+      requestedBy: scope.owner.id,
+      clientRequestId: 'merge-request',
+      expectedHeadSha: 'a'.repeat(40),
+      state: 'merged',
+      mergedSha: 'e'.repeat(40),
+      mergedAt: new Date(),
+    });
+
+    const down = runScript(database);
+    expect(down.status).not.toBe(0);
+    expect(down.stderr).toContain('merge operation(s) exist');
+    const state = await stageFourState(database);
+    expect(state.table).toBe(true);
+    expect(state.columns).toEqual(['merged_at', 'merged_sha', 'pr_base_branch']);
+  });
+
+  it('refuses while a publication row records a landed merge SHA', async () => {
+    const database = await createTestDatabase();
+    databases.push(database);
+    const scope = await seedScope(database);
+    await database.db
+      .update(organizationPublications)
+      .set({ prState: 'merged', mergedSha: 'e'.repeat(40), mergedAt: new Date() })
+      .where(eq(organizationPublications.id, scope.publication.id));
+
+    const down = runScript(database);
+    expect(down.status).not.toBe(0);
+    expect(down.stderr).toContain('landed merge SHA');
+    expect((await stageFourState(database)).table).toBe(true);
+  });
+
+  it('reverses cleanly and can be re-applied', async () => {
+    const database = await createTestDatabase();
+    databases.push(database);
+
+    const down = runScript(database);
+    expect(down.stderr).toBe('');
+    expect(down.status).toBe(0);
+    expect(await stageFourState(database)).toEqual({ table: false, columns: [] });
+
+    await migrateDatabase(database.db);
+    const reapplied = await stageFourState(database);
+    expect(reapplied.table).toBe(true);
+    expect(reapplied.columns).toEqual(['merged_at', 'merged_sha', 'pr_base_branch']);
+  });
+});

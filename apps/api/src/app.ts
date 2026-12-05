@@ -31,11 +31,13 @@ import { registerAuthRoutes } from './routes/auth';
 import { registerConversationRoutes } from './routes/conversations';
 import { registerEventRoutes } from './routes/events';
 import { registerHistoryRoutes } from './routes/history';
+import { registerMergeRoutes } from './routes/merges';
 import { registerOrganizationRoutes } from './routes/organizations';
 import { registerPublicationRoutes } from './routes/publications';
 import { registerPreferenceRoutes } from './routes/preferences';
 import { registerRuntimeRoutes } from './routes/runtime';
 import { processPublishingOperations, reconcilePublishedPullRequests } from './domain/publications';
+import { processPublicationMergeOperations } from './domain/merges';
 import { createGitHubPublisher, type GitHubPublisher } from './github/publish';
 import { registerRepositoryRoutes } from './routes/repositories';
 import { registerSuperagentSettingsRoutes } from './routes/superagent-settings';
@@ -50,6 +52,11 @@ export interface BuildAppOptions {
   eventBus?: AppEventBus;
   /** Test seam: replace GitHub Issue/PR access without changing production config. */
   publisher?: GitHubPublisher;
+  /**
+   * Test seam for deterministic lifecycle tests: leave the periodic publication
+   * and merge workers stopped so the test drives each tick explicitly.
+   */
+  backgroundWorkers?: boolean;
 }
 
 const SECURITY_HEADERS: Record<string, string> = {
@@ -66,6 +73,7 @@ export function buildApp({
   database,
   eventBus: injectedEventBus,
   publisher: injectedPublisher,
+  backgroundWorkers = true,
 }: BuildAppOptions): FastifyInstance {
   const app = Fastify({
     logger: createLoggerOptions(config),
@@ -84,6 +92,7 @@ export function buildApp({
   let historyPurgeTimer: NodeJS.Timeout | undefined;
   let publicationTimer: NodeJS.Timeout | undefined;
   let publicationReconcileTimer: NodeJS.Timeout | undefined;
+  let mergeTimer: NodeJS.Timeout | undefined;
   if (database) {
     // A removal is a supervisor call plus two durable writes. A service restart
     // between them must not leave the repository permanently "deleting": mark it
@@ -117,6 +126,7 @@ export function buildApp({
     if (historyPurgeTimer) clearInterval(historyPurgeTimer);
     if (publicationTimer) clearInterval(publicationTimer);
     if (publicationReconcileTimer) clearInterval(publicationReconcileTimer);
+    if (mergeTimer) clearInterval(mergeTimer);
     if (ownsEventBus) {
       eventBus.close();
     }
@@ -220,13 +230,38 @@ export function buildApp({
       authenticate,
       publisher,
       kick: () => {
-        void runPublicationCycle();
+        if (backgroundWorkers) void runPublicationCycle();
+      },
+    });
+    let merging = false;
+    const runMergeCycle = async () => {
+      if (merging) return;
+      merging = true;
+      try {
+        await processPublicationMergeOperations(publicationDependencies, app.log);
+      } catch (error) {
+        app.log.warn(
+          { err: error, event: 'publication.merge_worker_failed' },
+          'merge worker iteration failed',
+        );
+      } finally {
+        merging = false;
+      }
+    };
+    registerMergeRoutes(app, {
+      config,
+      database,
+      authenticate,
+      publisher,
+      kick: () => {
+        if (backgroundWorkers) void runMergeCycle();
       },
     });
     // Resume interrupted publication attempts after a restart and keep
     // refreshing open published PRs from GitHub. Both are bounded ticks; the
     // request path only queues work and never waits for GitHub.
     app.addHook('onReady', async () => {
+      if (!backgroundWorkers) return;
       publicationTimer = setInterval(() => {
         void runPublicationCycle();
       }, 2_000);
@@ -235,6 +270,10 @@ export function buildApp({
         void reconcilePublishedPullRequests(publicationDependencies, app.log);
       }, 10_000);
       publicationReconcileTimer.unref();
+      mergeTimer = setInterval(() => {
+        void runMergeCycle();
+      }, 2_000);
+      mergeTimer.unref();
       await runPublicationCycle();
     });
     registerPreferenceRoutes(app, { config, database, authenticate });

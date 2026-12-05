@@ -1,0 +1,39 @@
+{
+  "variant": "before",
+  "baseUrl": "http://127.0.0.1:4392",
+  "checkedAt": "2026-12-05T13:07:45.637Z",
+  "checks": {
+    "apiHealthy": true,
+    "beforeLacksExpand": true
+  },
+  "mock": {
+    "headSha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "checkMode": "failed",
+    "mergeable": true,
+    "mergeStateStatus": "clean",
+    "merged": false,
+    "mergedSha": null,
+    "mergedAt": null,
+    "queue": false,
+    "mergeMode": "normal",
+    "enqueued": false,
+    "reviews": [
+      {
+        "id": 1,
+        "user": {
+          "login": "Rikkanary",
+          "id": 10
+        },
+        "state": "APPROVED",
+        "submitted_at": "2026-12-05T10:10:00.000Z",
+        "commit_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      }
+    ],
+    "calls": []
+  },
+  "publication": {
+    "pr_state": "open",
+    "pr_head_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "note": "GitHub is a local controllable API double; the App token path, API, worker and browser are real. Real GitHub App installation and merge identity remain to be verified on the owner test repository."
+}
