@@ -4,20 +4,34 @@ import type {
   ConversationSummary,
   ModelOption,
   ModelSelection,
+  PublicationSummary,
   RepositoryPreferencesData,
   RepositorySummary,
 } from '@moyu/contracts';
 
 import { api, ApiClientError } from '../lib/api';
 import { describeApiError } from '../lib/errors';
+import { loadTaskDraft, saveTaskDraft } from '../lib/taskDrafts';
 import { Icon } from '../components/Icon';
 import { ResponsiveSelect } from '../components/ResponsiveSelect';
+import { PublicationDialog } from './PublicationDialog';
 import styles from './WorkspaceShell.module.css';
 
 interface NewTaskPanelProps {
   repository: RepositorySummary;
+  ownerId: string;
+  /** The bound organisation target, or null for a personal repository. */
+  organization: {
+    id: string;
+    displayName: string;
+    publisher: { configured: boolean; login: string | null };
+  } | null;
+  initialEntry: 'publish' | 'discuss' | 'execute';
+  /** A still-unconfirmed publication of this account/repository, if any. */
+  pendingPublication: PublicationSummary | null;
   onCancel: () => void;
   onCreated: (conversation: ConversationSummary) => void;
+  onPublished: (publication: PublicationSummary) => void;
   onSessionLost: () => void;
 }
 
@@ -46,10 +60,26 @@ function keyOfSelection(model: ModelSelection | null): string {
  */
 export function NewTaskPanel({
   repository,
+  ownerId,
+  organization,
+  initialEntry,
+  pendingPublication,
   onCancel,
   onCreated,
+  onPublished,
   onSessionLost,
 }: NewTaskPanelProps) {
+  const shared = organization !== null;
+  const savedDraft = loadTaskDraft(ownerId, repository.id);
+  const [entry, setEntry] = useState<'publish' | 'discuss'>(
+    initialEntry === 'discuss' ? 'discuss' : 'publish',
+  );
+  const [title, setTitle] = useState(savedDraft?.title ?? '');
+  const [body, setBody] = useState(savedDraft?.body ?? '');
+  const [publishOpen, setPublishOpen] = useState(false);
+  const [resumePublication, setResumePublication] = useState<PublicationSummary | null>(
+    pendingPublication,
+  );
   const [baseBranch, setBaseBranch] = useState(repository.defaultBranch);
   const [missingSavedBranch, setMissingSavedBranch] = useState<string | null>(null);
   const [branches, setBranches] = useState<string[]>([]);
@@ -63,6 +93,11 @@ export function NewTaskPanel({
   const [modelKeyValue, setModelKeyValue] = useState('');
   const [reasoningEffort, setReasoningEffort] = useState('');
   const [executionMode, setExecutionMode] = useState<'execute' | 'discuss'>('execute');
+  const effectiveMode: 'execute' | 'discuss' = shared
+    ? entry === 'discuss'
+      ? 'discuss'
+      : 'execute'
+    : executionMode;
   const [preferences, setPreferences] = useState<RepositoryPreferencesData | null>(null);
   const [preferencesStatus, setPreferencesStatus] = useState<PreferencesStatus>('loading');
   const [preferencesError, setPreferencesError] = useState<string | null>(null);
@@ -72,6 +107,7 @@ export function NewTaskPanel({
   const [defaultsError, setDefaultsError] = useState<string | null>(null);
   const [creating, setCreating] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [sendingFirstMessage, setSendingFirstMessage] = useState(false);
   const requestRef = useRef<PendingRequest | null>(null);
   const initialisedRef = useRef(false);
   const touchedRef = useRef(false);
@@ -95,10 +131,19 @@ export function NewTaskPanel({
     setDefaultsNotice(null);
     setDefaultsError(null);
     setRememberDefaults(true);
+    const fresh = loadTaskDraft(ownerId, repository.id);
+    setTitle(fresh?.title ?? '');
+    setBody(fresh?.body ?? '');
+    setEntry(initialEntry === 'discuss' ? 'discuss' : 'publish');
+    setPublishOpen(false);
     requestRef.current = null;
     initialisedRef.current = false;
     touchedRef.current = false;
-  }, [repository.id, repository.defaultBranch]);
+  }, [repository.id, repository.defaultBranch, ownerId, initialEntry]);
+
+  useEffect(() => {
+    setResumePublication(pendingPublication);
+  }, [pendingPublication]);
 
   useEffect(() => {
     let cancelled = false;
@@ -196,6 +241,15 @@ export function NewTaskPanel({
     };
   }, [repository.id, branchesAttempt, onSessionLost]);
 
+  useEffect(() => {
+    if (!shared) return;
+    saveTaskDraft(ownerId, repository.id, {
+      title,
+      body,
+      entry,
+    });
+  }, [shared, ownerId, repository.id, title, body, entry]);
+
   const selectedModel = models.find((model) => modelKey(model) === modelKeyValue) ?? null;
   const reasoningEfforts = selectedModel?.reasoningEfforts ?? [];
   const branchValue = baseBranch.trim();
@@ -245,7 +299,20 @@ export function NewTaskPanel({
     }
   }, [branches, branchesStatus, models, modelsStatus, preferences, preferencesStatus]);
 
-  const blockedReason =
+  const entryBlockedReason = shared
+    ? entry === 'publish'
+      ? organization && !organization.publisher.configured
+        ? '等待管理员配置机器人安装身份后才能发布。'
+        : title.trim().length === 0
+          ? '请填写要发布的 Issue 标题。'
+          : body.trim().length === 0
+            ? '请填写要发布的 Issue 正文。'
+            : null
+      : body.trim().length === 0
+        ? '请填写要讨论的需求。'
+        : null
+    : null;
+  const configBlockedReason =
     modelsStatus === 'loading'
       ? '正在读取运行时模型目录…'
       : modelsStatus === 'error'
@@ -260,9 +327,16 @@ export function NewTaskPanel({
                 ? `已保存的分支 ${missingSavedBranch} 已不存在，请选择有效分支。`
                 : branchValue.length === 0
                   ? '请填写起点分支。'
-                  : creating
+                  : creating || sendingFirstMessage
                     ? '正在创建任务…'
                     : null;
+  const blockedReason =
+    entryBlockedReason ??
+    (shared && entry === 'publish'
+      ? branchValue.length === 0
+        ? '请填写起点分支。'
+        : null
+      : configBlockedReason);
   const canCreate = blockedReason === null;
 
   const preferenceSource = preferences?.preferences ? '已保存偏好' : '仓库默认';
@@ -283,7 +357,13 @@ export function NewTaskPanel({
       ? `已保存：${selectedKeyParts.join('/')}（${modelsStatus === 'ready' ? '当前不可用' : '当前目录未确认'}）`
       : '实例默认模型';
   const actualReasoning = reasoningEffort || (selectedModel ? '模型默认' : '实例默认');
-  const actualMode = executionMode === 'discuss' ? '先讨论' : '直接执行';
+  const actualMode = shared
+    ? entry === 'publish'
+      ? '发布 Issue 后执行'
+      : '先讨论'
+    : effectiveMode === 'discuss'
+      ? '先讨论'
+      : '直接执行';
 
   function buildModelSelection(): ModelSelection | null {
     if (!selectedModel) {
@@ -334,7 +414,7 @@ export function NewTaskPanel({
     }
     try {
       const saved = await api.savePreferences(repository.id, {
-        executionMode,
+        executionMode: effectiveMode,
         baseBranch: branchValue,
         model,
       });
@@ -366,11 +446,22 @@ export function NewTaskPanel({
     if (!canCreate) {
       return;
     }
+    if (shared && entry === 'publish') {
+      // Nothing is sent to GitHub here: the preview is the confirmation step.
+      saveTaskDraft(ownerId, repository.id, { title, body, entry });
+      setPublishOpen(true);
+      return;
+    }
     const model = buildModelSelection();
+    const mode: 'execute' | 'discuss' = shared
+      ? entry === 'discuss'
+        ? 'discuss'
+        : 'execute'
+      : executionMode;
     const payload = {
       repositoryId: repository.id,
       mode: 'work' as const,
-      executionMode,
+      executionMode: mode,
       baseBranch: branchValue,
       model,
     };
@@ -389,6 +480,18 @@ export function NewTaskPanel({
       if (rememberDefaults) {
         void saveDefaults(true);
       }
+      if (shared && mode === 'discuss' && body.trim().length > 0) {
+        // The discussion task receives the person's requirement as its first
+        // private message. A send failure does not discard the task: the draft
+        // remains and the composer can retry it.
+        setSendingFirstMessage(true);
+        await api
+          .sendMessage(result.conversation.id, {
+            clientMessageId: `discuss-start:${result.conversation.id}`,
+            text: body.trim().slice(0, 20_000),
+          })
+          .catch(() => undefined);
+      }
       onCreated(result.conversation);
     } catch (caught) {
       if (caught instanceof ApiClientError && caught.status === 401) {
@@ -402,6 +505,7 @@ export function NewTaskPanel({
       );
     } finally {
       setCreating(false);
+      setSendingFirstMessage(false);
     }
   }
 
@@ -409,18 +513,104 @@ export function NewTaskPanel({
     <section className={styles.newTaskPanel} aria-labelledby="new-task-heading">
       <header className={styles.newTaskHeader}>
         <div>
-          <p className={styles.heroEyebrow}>Work · 新建任务</p>
+          <p className={styles.heroEyebrow}>Work · {shared ? '发布 Issue 或先讨论' : '新建任务'}</p>
           <h1 id="new-task-heading" className={styles.newTaskTitle}>
             在 {repository.fullName} 开始任务
           </h1>
           <p className={styles.newTaskLead}>
-            会话创建后会先进入待接单；发送第一条消息后才会投递给执行器。仓库、起点分支、模型与执行方式会随会话冻结。
+            {shared
+              ? '「提 Issue 并开始」和「先讨论」共用本账号在该仓库的私人草稿，不会自动发布任何 GitHub 对象。'
+              : '会话创建后会先进入待接单；发送第一条消息后才会投递给执行器。仓库、起点分支、模型与执行方式会随会话冻结。'}
           </p>
         </div>
         <button type="button" className={styles.ghostButton} onClick={onCancel}>
           取消
         </button>
       </header>
+
+      {shared ? (
+        <section className={styles.entrySwitch} aria-label="新建入口">
+          <div className={styles.entryTabs} role="tablist">
+            <button
+              type="button"
+              role="tab"
+              aria-selected={entry === 'publish'}
+              className={entry === 'publish' ? styles.entryTabActive : styles.entryTab}
+              onClick={() => setEntry('publish')}
+            >
+              提 Issue 并开始
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={entry === 'discuss'}
+              className={entry === 'discuss' ? styles.entryTabActive : styles.entryTab}
+              onClick={() => setEntry('discuss')}
+            >
+              先讨论
+            </button>
+          </div>
+          <p className={styles.entryHint}>
+            {entry === 'publish'
+              ? organization?.publisher.configured
+                ? `将发布到 ${organization.displayName} · ${repository.fullName}，确认标题和正文后才创建 Issue。`
+                : '等待管理员配置机器人安装身份后才能发布；不会改用个人账号。'
+              : '先建立私人讨论任务，讨论期间 GitHub 不会新增 Issue 或 PR；确认后再发布。'}
+          </p>
+          <div className={styles.draftFields}>
+            <label className={styles.field}>
+              <span className={styles.fieldLabel}>
+                需求标题{entry === 'discuss' ? '（可选）' : ''}
+              </span>
+              <input
+                className={styles.textInput}
+                value={title}
+                onChange={(event) => setTitle(event.target.value)}
+                maxLength={256}
+                placeholder={entry === 'publish' ? '将作为 Issue 标题' : '给这次讨论一个标题'}
+              />
+            </label>
+            <label className={styles.field}>
+              <span className={styles.fieldLabel}>需求正文</span>
+              <textarea
+                className={styles.draftTextarea}
+                value={body}
+                onChange={(event) => setBody(event.target.value)}
+                rows={7}
+                placeholder={
+                  entry === 'publish'
+                    ? '将作为 Issue 正文；确认预览时可逐字修改'
+                    : '先写清需求，讨论后可在发布预览中修改'
+                }
+              />
+            </label>
+          </div>
+          {resumePublication &&
+          (resumePublication.state === 'publishing' || resumePublication.state === 'failed') ? (
+            <div className={styles.publicationBanner} data-state={resumePublication.state}>
+              <div>
+                <strong>
+                  {resumePublication.state === 'publishing'
+                    ? '正在确认发布结果'
+                    : '发布尚未确认成功'}
+                </strong>
+                <p>
+                  {resumePublication.state === 'publishing'
+                    ? '已提交发布请求，正在核对 GitHub 上的 Issue；刷新后仍会继续核对。'
+                    : (resumePublication.error ?? '确认失败后才能重试发布。')}
+                </p>
+              </div>
+              <button
+                type="button"
+                className={styles.secondaryButton}
+                onClick={() => setPublishOpen(true)}
+              >
+                {resumePublication.state === 'publishing' ? '查看进度' : '查看并重试'}
+              </button>
+            </div>
+          ) : null}
+        </section>
+      ) : null}
 
       <form
         className={styles.newTaskForm}
@@ -563,49 +753,55 @@ export function NewTaskPanel({
             </div>
           ) : null}
 
-          <fieldset className={styles.modeGroup}>
-            <legend className={styles.fieldLabel}>执行方式</legend>
-            <div className={styles.modeOptions}>
-              <label
-                className={
-                  executionMode === 'execute' ? styles.modeOptionActive : styles.modeOptionDisabled
-                }
-              >
-                <input
-                  type="radio"
-                  name="execution-mode"
-                  checked={executionMode === 'execute'}
-                  onChange={() => {
-                    touchedRef.current = true;
-                    setExecutionMode('execute');
-                  }}
-                />
-                <span>
-                  <strong>直接执行</strong>
-                  <em>创建后可发送任务并投递，执行器可修改工作目录并创建 PR。</em>
-                </span>
-              </label>
-              <label
-                className={
-                  executionMode === 'discuss' ? styles.modeOptionActive : styles.modeOptionDisabled
-                }
-              >
-                <input
-                  type="radio"
-                  name="execution-mode"
-                  checked={executionMode === 'discuss'}
-                  onChange={() => {
-                    touchedRef.current = true;
-                    setExecutionMode('discuss');
-                  }}
-                />
-                <span>
-                  <strong>先讨论</strong>
-                  <em>只读讨论：没有写工具、shell 或写凭据；确认方案后才转执行。</em>
-                </span>
-              </label>
-            </div>
-          </fieldset>
+          {!shared ? (
+            <fieldset className={styles.modeGroup}>
+              <legend className={styles.fieldLabel}>执行方式</legend>
+              <div className={styles.modeOptions}>
+                <label
+                  className={
+                    executionMode === 'execute'
+                      ? styles.modeOptionActive
+                      : styles.modeOptionDisabled
+                  }
+                >
+                  <input
+                    type="radio"
+                    name="execution-mode"
+                    checked={executionMode === 'execute'}
+                    onChange={() => {
+                      touchedRef.current = true;
+                      setExecutionMode('execute');
+                    }}
+                  />
+                  <span>
+                    <strong>直接执行</strong>
+                    <em>创建后可发送任务并投递，执行器可修改工作目录并创建 PR。</em>
+                  </span>
+                </label>
+                <label
+                  className={
+                    executionMode === 'discuss'
+                      ? styles.modeOptionActive
+                      : styles.modeOptionDisabled
+                  }
+                >
+                  <input
+                    type="radio"
+                    name="execution-mode"
+                    checked={executionMode === 'discuss'}
+                    onChange={() => {
+                      touchedRef.current = true;
+                      setExecutionMode('discuss');
+                    }}
+                  />
+                  <span>
+                    <strong>先讨论</strong>
+                    <em>只读讨论：没有写工具、shell 或写凭据；确认方案后才转执行。</em>
+                  </span>
+                </label>
+              </div>
+            </fieldset>
+          ) : null}
         </div>
 
         <div className={styles.configSummary} aria-live="polite" data-field="config-summary">
@@ -684,9 +880,13 @@ export function NewTaskPanel({
             <Icon name="work" size={14} />
             <span>
               {blockedReason ??
-                (executionMode === 'discuss'
-                  ? '讨论态由运行时权限约束为只读；发送方案后点“按此方案开始执行”才转执行态。'
-                  : '创建后进入待接单，发送第一条消息后由执行器接收。创建请求使用稳定幂等键重试。')}
+                (shared
+                  ? entry === 'publish'
+                    ? '下一步是发布预览：目标仓库、可编辑的标题和正文。只有点击「发布到 GitHub 并开始」才会创建 Issue。'
+                    : '先创建私人讨论任务；讨论期间不会创建 GitHub 对象，确认方案后再发布 Issue 并执行。'
+                  : effectiveMode === 'discuss'
+                    ? '讨论态由运行时权限约束为只读；发送方案后点“按此方案开始执行”才转执行态。'
+                    : '创建后进入待接单，发送第一条消息后由执行器接收。创建请求使用稳定幂等键重试。')}
             </span>
           </div>
           <div className={styles.formActionsButtons}>
@@ -705,11 +905,38 @@ export function NewTaskPanel({
               disabled={!canCreate}
               title={blockedReason ?? undefined}
             >
-              {creating ? '正在创建…' : '创建任务'}
+              {creating || sendingFirstMessage
+                ? '正在创建…'
+                : shared
+                  ? entry === 'publish'
+                    ? '预览并发布'
+                    : '创建讨论任务'
+                  : '创建任务'}
             </button>
           </div>
         </div>
       </form>
+
+      {publishOpen && shared && organization ? (
+        <PublicationDialog
+          organization={organization}
+          repository={repository}
+          ownerId={ownerId}
+          sourceConversationId={null}
+          initialTitle={title}
+          initialBody={body}
+          baseBranch={branchValue}
+          model={buildModelSelection()}
+          existing={resumePublication}
+          onClose={() => setPublishOpen(false)}
+          onStatus={(next) => setResumePublication(next)}
+          onPublished={(publication) => {
+            setPublishOpen(false);
+            onPublished(publication);
+          }}
+          onSessionLost={onSessionLost}
+        />
+      ) : null}
     </section>
   );
 }

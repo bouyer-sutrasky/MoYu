@@ -1,5 +1,6 @@
 import { sql } from 'drizzle-orm';
 import {
+  bigint,
   check,
   index,
   integer,
@@ -34,6 +35,8 @@ export const organizationPublications = pgTable(
       .notNull()
       .references(() => repositories.id, { onDelete: 'cascade' }),
     issueNumber: integer('issue_number').notNull(),
+    /** GitHub's numeric Issue database id; stable across renames and transfers. */
+    issueId: bigint('issue_id', { mode: 'number' }),
     issueUrl: text('issue_url').notNull(),
     issueTitle: text('issue_title').notNull(),
     /** Account that initiated the published task, shown publicly. */
@@ -41,10 +44,23 @@ export const organizationPublications = pgTable(
       .notNull()
       .references(() => owners.id, { onDelete: 'restrict' }),
     prNumber: integer('pr_number'),
+    prId: bigint('pr_id', { mode: 'number' }),
     prUrl: text('pr_url'),
     prHeadSha: text('pr_head_sha'),
-    /** `open` is what the UI shows as awaiting review; merged/closed are terminal. */
-    prState: text('pr_state').notNull().default('open'),
+    /** `published` means the Issue exists but no PR is reported yet. */
+    prState: text('pr_state').notNull().default('published'),
+    /** GitHub identity that authored the PR (the runtime's robot account). */
+    prAuthorLogin: text('pr_author_login'),
+    prAuthorId: bigint('pr_author_id', { mode: 'number' }),
+    /**
+     * When the API last polled GitHub for this open PR. It is independent from
+     * `updatedAt` (which orders team activity), so every open PR gets its turn
+     * even when the first ten pages of the feed do not change.
+     */
+    prPolledAt: timestamp('pr_polled_at', { withTimezone: true }),
+    /** GitHub identity that created the Issue through the repository's installation. */
+    botLogin: text('bot_login'),
+    botId: bigint('bot_id', { mode: 'number' }),
     /** Latest known required-check outcome; `unknown` is shown as not reported. */
     checksState: text('checks_state').notNull().default('unknown'),
     requestedMergeBy: uuid('requested_merge_by').references(() => owners.id, {
@@ -69,7 +85,7 @@ export const organizationPublications = pgTable(
     ),
     check(
       'organization_publications_pr_state_check',
-      sql`${table.prState} in ('open', 'merged', 'closed')`,
+      sql`${table.prState} in ('published', 'open', 'merged', 'closed')`,
     ),
     check(
       'organization_publications_checks_state_check',

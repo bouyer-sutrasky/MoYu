@@ -13,6 +13,8 @@ export * from './messages';
 export * from './organization-publications';
 export * from './organizations';
 export * from './owners';
+export * from './publication-operations';
+export * from './published-task-links';
 export * from './repositories';
 export * from './repository-audit-events';
 export * from './repository-instances';

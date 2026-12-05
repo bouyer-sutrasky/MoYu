@@ -3626,3 +3626,117 @@
     transition: none;
   }
 }
+
+/* Stage 3: the two Work entry points share one private task draft. */
+.entrySwitch {
+  display: grid;
+  gap: 12px;
+  padding: 16px 18px;
+  border: 1px solid var(--dsw-alias-border-l2);
+  border-radius: 12px;
+  background: var(--dsw-alias-bg-layer-1);
+}
+.entryTabs {
+  display: flex;
+  gap: 6px;
+}
+.entryTab,
+.entryTabActive {
+  padding: 7px 14px;
+  border: 1px solid var(--dsw-alias-border-l2);
+  border-radius: 999px;
+  background: transparent;
+  color: var(--dsw-alias-label-secondary);
+  font: inherit;
+  cursor: pointer;
+}
+.entryTab:hover {
+  background: var(--dsw-alias-bg-layer-2);
+}
+.entryTabActive {
+  border-color: var(--dsw-alias-state-business-primary);
+  background: color-mix(in srgb, var(--dsw-alias-state-business-primary) 12%, transparent);
+  color: var(--dsw-alias-label-primary);
+  font-weight: 600;
+}
+.entryHint {
+  margin: 0;
+  color: var(--dsw-alias-label-secondary);
+  font-size: 13px;
+}
+.draftFields {
+  display: grid;
+  gap: 12px;
+}
+.draftTextarea,
+.publicationBodyInput {
+  width: 100%;
+  min-height: 96px;
+  padding: 9px 10px;
+  border: 1px solid var(--dsw-alias-border-l2);
+  border-radius: 8px;
+  background: var(--dsw-alias-bg-primary);
+  color: var(--dsw-alias-label-primary);
+  font: inherit;
+  line-height: 1.5;
+  resize: vertical;
+}
+.draftTextarea:focus,
+.publicationBodyInput:focus {
+  border-color: var(--dsw-alias-state-business-primary);
+  outline: 2px solid color-mix(in srgb, var(--dsw-alias-state-business-primary) 35%, transparent);
+  outline-offset: 1px;
+}
+.publicationBannerList {
+  display: grid;
+  gap: 8px;
+}
+.publicationBanner {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 14px;
+  padding: 11px 14px;
+  border: 1px solid color-mix(in srgb, var(--dsw-alias-state-business-primary) 35%, transparent);
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--dsw-alias-state-business-primary) 8%, transparent);
+}
+.publicationBanner[data-state='failed'] {
+  border-color: color-mix(in srgb, #c2410c 40%, transparent);
+  background: color-mix(in srgb, #c2410c 9%, transparent);
+}
+.publicationBanner strong {
+  font-size: 14px;
+}
+.publicationBanner p {
+  margin: 3px 0 0;
+  color: var(--dsw-alias-label-secondary);
+  font-size: 12px;
+}
+.publicationTarget {
+  margin: 4px 0 0;
+  color: var(--dsw-alias-label-secondary);
+  font-size: 13px;
+}
+.publicationForm {
+  display: grid;
+  gap: 12px;
+  margin-top: 8px;
+}
+.publicationResult {
+  display: grid;
+  gap: 9px;
+  margin-top: 8px;
+}
+.publicationResult p {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+.publicationConfirming {
+  font-weight: 600;
+}
+.publicationHint {
+  margin: 0;
+  color: var(--dsw-alias-label-secondary);
+  font-size: 12px;
+}

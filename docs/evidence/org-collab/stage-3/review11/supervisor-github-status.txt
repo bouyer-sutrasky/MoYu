@@ -1,0 +1,23 @@
+Review 11 supervisor credential probe evidence
+2026-12-05T12:30:57Z
+
+uid: uid=0(root) gid=0(root) groups=0(root)
+node: v24.22.2
+setpriv: setpriv from util-linux 2.39.3
+
+$ pnpm --filter @moyu/supervisor exec vitest run test/github-status.test.ts
+
+ RUN  v3.2.7 /root/src/probe-start-failure-c62603c6b055/apps/supervisor
+
+ ✓ test/github-status.test.ts > github credential generation status > requires the running process credential, not only the prepared env 420ms
+ ✓ test/github-status.test.ts > github credential generation status > reports not ready and keeps serving when the probe cannot start 221ms
+ ✓ test/github-status.test.ts > runtime group parsing > does not read numeric status fields after an empty Groups line 0ms
+ ✓ test/github-status.test.ts > runtime group parsing > reads every supplementary group from the Groups line 0ms
+
+ Test Files  1 passed (1)
+      Tests  4 passed (4)
+   Start at  20:30:58
+   Duration  1.55s (transform 383ms, setup 0ms, collect 635ms, tests 646ms, environment 0ms, prepare 79ms)
+
+
+NOTE: this run is as root. The cross-UID branch ran for real: runtime uid/gid 65533, broker socket 0660 owned by 65534, probe granted only supplementary group 65534. CI runners are non-root, so there the same-UID probe branch runs instead; the forced setpriv-start failure and Groups parsing cases run in both environments.

@@ -32,8 +32,11 @@ import { registerConversationRoutes } from './routes/conversations';
 import { registerEventRoutes } from './routes/events';
 import { registerHistoryRoutes } from './routes/history';
 import { registerOrganizationRoutes } from './routes/organizations';
+import { registerPublicationRoutes } from './routes/publications';
 import { registerPreferenceRoutes } from './routes/preferences';
 import { registerRuntimeRoutes } from './routes/runtime';
+import { processPublishingOperations, reconcilePublishedPullRequests } from './domain/publications';
+import { createGitHubPublisher, type GitHubPublisher } from './github/publish';
 import { registerRepositoryRoutes } from './routes/repositories';
 import { registerSuperagentSettingsRoutes } from './routes/superagent-settings';
 import { registerReviewRoutes } from './routes/review';
@@ -45,6 +48,8 @@ export interface BuildAppOptions {
   database?: Database;
   /** Test seam: inject the in-process wakeup bus while durable events still come from PostgreSQL. */
   eventBus?: AppEventBus;
+  /** Test seam: replace GitHub Issue/PR access without changing production config. */
+  publisher?: GitHubPublisher;
 }
 
 const SECURITY_HEADERS: Record<string, string> = {
@@ -60,6 +65,7 @@ export function buildApp({
   config,
   database,
   eventBus: injectedEventBus,
+  publisher: injectedPublisher,
 }: BuildAppOptions): FastifyInstance {
   const app = Fastify({
     logger: createLoggerOptions(config),
@@ -76,6 +82,8 @@ export function buildApp({
   });
 
   let historyPurgeTimer: NodeJS.Timeout | undefined;
+  let publicationTimer: NodeJS.Timeout | undefined;
+  let publicationReconcileTimer: NodeJS.Timeout | undefined;
   if (database) {
     // A removal is a supervisor call plus two durable writes. A service restart
     // between them must not leave the repository permanently "deleting": mark it
@@ -107,6 +115,8 @@ export function buildApp({
   const ownsEventBus = injectedEventBus === undefined;
   app.addHook('onClose', async () => {
     if (historyPurgeTimer) clearInterval(historyPurgeTimer);
+    if (publicationTimer) clearInterval(publicationTimer);
+    if (publicationReconcileTimer) clearInterval(publicationReconcileTimer);
     if (ownsEventBus) {
       eventBus.close();
     }
@@ -186,6 +196,46 @@ export function buildApp({
       database,
       authenticate,
       authenticateAdmin,
+    });
+    const publisher = injectedPublisher ?? createGitHubPublisher(config);
+    const publicationDependencies = { config, database, publisher };
+    let publishing = false;
+    const runPublicationCycle = async () => {
+      if (publishing) return;
+      publishing = true;
+      try {
+        await processPublishingOperations(publicationDependencies, app.log);
+      } catch (error) {
+        app.log.warn(
+          { err: error, event: 'publication.worker_failed' },
+          'publication worker iteration failed',
+        );
+      } finally {
+        publishing = false;
+      }
+    };
+    registerPublicationRoutes(app, {
+      config,
+      database,
+      authenticate,
+      publisher,
+      kick: () => {
+        void runPublicationCycle();
+      },
+    });
+    // Resume interrupted publication attempts after a restart and keep
+    // refreshing open published PRs from GitHub. Both are bounded ticks; the
+    // request path only queues work and never waits for GitHub.
+    app.addHook('onReady', async () => {
+      publicationTimer = setInterval(() => {
+        void runPublicationCycle();
+      }, 2_000);
+      publicationTimer.unref();
+      publicationReconcileTimer = setInterval(() => {
+        void reconcilePublishedPullRequests(publicationDependencies, app.log);
+      }, 10_000);
+      publicationReconcileTimer.unref();
+      await runPublicationCycle();
     });
     registerPreferenceRoutes(app, { config, database, authenticate });
     registerEventRoutes(app, {

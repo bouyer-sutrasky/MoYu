@@ -23,7 +23,7 @@ import { dirname, join } from 'node:path';
 
 import type { SupervisorConfig } from './config';
 import type { SupervisorLogger } from './logger';
-import { chownTree, pathExists } from './provision';
+import { chownTree, parseEnvFile, pathExists } from './provision';
 import type { InstanceRow, RepositoryRow, SupervisorStore } from './store';
 
 /** Machine-readable preparation phases; the platform maps them to Chinese. */
@@ -54,6 +54,11 @@ export function gitCachePath(worktreeRoot: string, profile: string): string {
 /** The managed clone URL. Tests replace it with a local bare repository. */
 export function githubCloneUrl(fullName: string): string {
   return `ssh://git@ssh.github.com:443/${fullName}.git`;
+}
+
+/** Shared repositories use HTTPS so the broker credential helper applies. */
+export function githubHttpsUrl(fullName: string): string {
+  return `https://github.com/${fullName}.git`;
 }
 
 interface GitCacheOptions {
@@ -538,8 +543,43 @@ export class RepositoryGitCache {
             setpriv: this.config.reviewCheckSetpriv,
           }
         : undefined;
+    const brokerEnv: Record<string, string> = {};
+    if (repository.organizationId !== null && this.config.githubAppRuntimeHelper) {
+      const envFile = join(this.config.instanceEnvDir, `${repository.id}.env`);
+      if (pathExists(envFile)) {
+        const prepared = parseEnvFile(envFile);
+        for (const key of [
+          'MOYU_GITHUB_BROKER_SOCKET',
+          'MOYU_GITHUB_BROKER_TOKEN',
+          'MOYU_GITHUB_REPOSITORY',
+        ]) {
+          if (prepared[key]) brokerEnv[key] = prepared[key];
+        }
+        if (brokerEnv.MOYU_GITHUB_BROKER_SOCKET) {
+          const profile = (await this.store.getInstance(repository.id))?.profile;
+          const pinnedHome = this.config.pinned.get(repository.fullName)?.runtimeHome;
+          const instanceHelper = profile
+            ? join(
+                pinnedHome ?? join(this.config.dshHome, 'homes', profile),
+                'bin',
+                'git-credential-moyu-app',
+              )
+            : null;
+          const helper =
+            instanceHelper && pathExists(instanceHelper)
+              ? instanceHelper
+              : `${this.config.githubAppRuntimeHelper} --git-credential`;
+          brokerEnv.GIT_CONFIG_COUNT = '2';
+          brokerEnv.GIT_CONFIG_KEY_0 = 'credential.https://github.com.helper';
+          brokerEnv.GIT_CONFIG_VALUE_0 = '';
+          brokerEnv.GIT_CONFIG_KEY_1 = 'credential.https://github.com.helper';
+          brokerEnv.GIT_CONFIG_VALUE_1 = helper;
+        }
+      }
+    }
     const env: NodeJS.ProcessEnv = {
       ...baseEnvironment(),
+      ...brokerEnv,
       ...(pinned?.runtimeHome ? { HOME: pinned.runtimeHome } : {}),
       ...(identity ? { USER: String(identity.uid), LOGNAME: String(identity.uid) } : {}),
       // Progress must be parseable and Git must never wait for a credential.

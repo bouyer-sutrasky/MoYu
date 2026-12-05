@@ -24,6 +24,15 @@ export const organizationRepositorySummarySchema = z.object({
   githubRepositoryId: z.number().int().nullable(),
   defaultBranch: z.string().min(1),
   status: repositoryStatusSchema,
+  /**
+   * The repository-bound publishing identity. Without a configured GitHub App
+   * installation the workbench shows "waiting for administrator" and never
+   * falls back to a personal/dedicated account for Issue creation.
+   */
+  publisher: z.object({
+    configured: z.boolean(),
+    login: z.string().nullable(),
+  }),
 });
 
 export type OrganizationRepositorySummary = z.infer<typeof organizationRepositorySummarySchema>;
@@ -94,6 +103,8 @@ export type TeamActivityQuery = z.infer<typeof teamActivityQuerySchema>;
 export const teamActivityItemSchema = z.object({
   id: uuidSchema,
   issue: z.object({
+    /** GitHub's numeric Issue id, persisted when the Issue was published. */
+    id: z.number().int().positive().nullable().optional(),
     number: z.number().int().positive(),
     url: z.string().url(),
     title: z.string().min(1),
@@ -104,6 +115,8 @@ export const teamActivityItemSchema = z.object({
   }),
   pullRequest: z
     .object({
+      /** GitHub's numeric Pull Request id, persisted when the runtime reports it. */
+      id: z.number().int().positive().nullable().optional(),
       number: z.number().int().positive(),
       url: z.string().url(),
       state: z.enum(['open', 'merged', 'closed']),

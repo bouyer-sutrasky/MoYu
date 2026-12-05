@@ -4,6 +4,7 @@ import {
   closeSync,
   mkdirSync,
   openSync,
+  readFileSync,
   rmSync,
   writeFileSync,
 } from 'node:fs';
@@ -38,13 +39,15 @@ import {
   type StopProcessResult,
   type StoredOwnership,
 } from './process';
-import { githubCloneUrl, gitCachePath, RepositoryGitCache } from './git-cache';
+import { githubCloneUrl, githubHttpsUrl, gitCachePath, RepositoryGitCache } from './git-cache';
 import { removeRepositoryPaths, repositoryRemovalPaths } from './removal';
 import {
   instanceLogPath,
   instanceProcessEnvironment,
+  parseEnvFile,
   pathExists,
   prepareInstance,
+  requestBrokerToken,
   type PreparedInstance,
 } from './provision';
 import {
@@ -58,7 +61,7 @@ import {
   selfCgroupPath,
   type AdmissionDecision,
 } from './resources';
-import type { InstanceRow, SupervisorStore } from './store';
+import type { InstanceRow, RepositoryRow, SupervisorStore } from './store';
 
 /**
  * The exact prepare command the supervisor writes into a new instance. It is
@@ -127,6 +130,17 @@ export interface SleepResult {
   accepted: boolean;
   duplicate: boolean;
   instance: InstanceRow;
+}
+
+export interface GithubCredentialStatus {
+  mode: 'broker' | 'personal' | 'unconfigured';
+  /** Credentials are on disk and the broker answered a handshake. */
+  prepared: boolean;
+  /** The currently running process (same pid/generation) is broker-backed. */
+  current: boolean;
+  brokerReady: boolean;
+  online: boolean;
+  error?: string;
 }
 
 export interface WakeResult {
@@ -200,6 +214,20 @@ export function mergeQueuedWake(
         ? existing.wakeRequestedAt
         : incoming.at,
   };
+}
+
+/**
+ * Parses the supplementary groups of the `Groups:` line in
+ * `/proc/<pid>/status`. The value must come from that single line: an empty
+ * `Groups:` is followed by other status fields whose numbers are not GIDs.
+ */
+export function parseRuntimeGroups(status: string): number[] {
+  const match = /^Groups:[ \t]*(.*)$/m.exec(status);
+  if (!match) return [];
+  return match[1]!
+    .split(/[ \t]+/)
+    .filter((value) => /^\d+$/.test(value))
+    .map(Number);
 }
 
 interface RuntimeHandle {
@@ -279,7 +307,12 @@ export class InstanceManager {
     private readonly store: SupervisorStore,
     private readonly logger: SupervisorLogger,
   ) {
-    this.gitCache = new RepositoryGitCache(config, store, logger);
+    this.gitCache = new RepositoryGitCache(config, store, logger, {
+      remoteUrl: (repository) =>
+        repository.organizationId !== null
+          ? githubHttpsUrl(repository.fullName)
+          : githubCloneUrl(repository.fullName),
+    });
   }
 
   private async withLock<T>(work: () => Promise<T>): Promise<T> {
@@ -512,6 +545,12 @@ export class InstanceManager {
    * process group and the saved boundary object are checked, and a stop that
    * cannot prove an empty boundary stays `stopping`.
    */
+  /** Reconstructs the in-memory handle for a runtime that survived a restart. */
+  adoptRuntimeHandle(row: InstanceRow): void {
+    if (!row.pid || !pidAlive(row.pid)) return;
+    this.handles.set(row.repositoryId, { pid: row.pid, generation: ++this.generation });
+  }
+
   private async reconcileRestart(row: InstanceRow): Promise<void> {
     let stored = storedOwnership(row);
     let snapshot = collectOwnership(row.pid ?? 0, stored);
@@ -558,6 +597,7 @@ export class InstanceManager {
               : 'This runtime was adopted while running; descendants created before the adoption cannot be proven, and a stop proves the boundary from this generation on'
             : 'The runtime process survived the supervisor restart but its Bridge did not answer the first health check',
         });
+        this.adoptRuntimeHandle(row);
         if (promote) await this.store.syncRepositoryStatus(row.repositoryId, 'online');
         return;
       }
@@ -577,6 +617,7 @@ export class InstanceManager {
 
     if (row.state === 'online') {
       if (rootAlive) {
+        this.adoptRuntimeHandle(row);
         const bridgeUp = row.bridgePort ? await portOpen(row.bridgePort) : false;
         await this.store.updateInstance(row.repositoryId, {
           lastHealthAt: bridgeUp ? new Date() : row.lastHealthAt,
@@ -611,6 +652,7 @@ export class InstanceManager {
     if (row.state === 'starting') {
       const bridgeUp = row.bridgePort ? await portOpen(row.bridgePort) : false;
       if (rootAlive && bridgeUp && row.desiredState === 'online') {
+        this.adoptRuntimeHandle(row);
         await this.store.updateInstance(row.repositoryId, {
           state: 'online',
           lastHealthAt: new Date(),
@@ -719,6 +761,214 @@ export class InstanceManager {
       if (!instance) throw new Error('Instance row was not created');
       return instance;
     });
+  }
+
+  /**
+   * Reconciles an online personal instance with a repository that just became
+   * shared. The process is stopped, the runtime home is re-provisioned with the
+   * broker CLI/env, and a fresh start is queued. Publishing stays closed until
+   * githubCredentialStatus confirms the broker handshake.
+   */
+  async switchGithubCredentials(repositoryId: string): Promise<InstanceRow> {
+    return this.withLock(async () => {
+      const repository = await this.store.getRepository(repositoryId);
+      if (!repository) throw Object.assign(new Error('Repository not found'), { statusCode: 404 });
+      if (repository.organizationId === null) {
+        throw Object.assign(new Error('该仓库不是组织共享仓库'), { statusCode: 409 });
+      }
+      const instance = await this.store.getInstance(repositoryId);
+      if (instance && ['online', 'starting', 'stopping'].includes(instance.state)) {
+        const stopped = await this.stopInstance(instance, 'github_credentials_changed', null);
+        if (!stopped) {
+          throw Object.assign(new Error('实例尚未完全停止；稍后重试共享模式切换'), {
+            statusCode: 409,
+          });
+        }
+      }
+      await prepareInstance(this.config, this.store, repositoryId);
+      const now = new Date();
+      await this.store.updateInstance(repositoryId, {
+        desiredState: 'online',
+        wakeRequestedAt: now,
+        activationRequestedAt: now,
+        reasonCode: 'wake_queued',
+        reasonDetail: null,
+        waitingFor: 'capacity',
+        errorCode: null,
+        errorDetail: null,
+      });
+      void this.tick().catch(() => undefined);
+      const next = await this.store.getInstance(repositoryId);
+      if (!next) throw new Error('Instance row was not created');
+      return next;
+    });
+  }
+
+  /**
+   * Runs a probe as the Runtime uid. Same-uid processes may read
+   * /proc/<pid>/environ without CAP_SYS_PTRACE; the supervisor only needs its
+   * existing CAP_SETUID/CAP_SETGID, so independent-uid runtimes stay supported.
+   */
+  private async runtimeCredentialProbe(
+    instance: InstanceRow,
+    repository: RepositoryRow,
+  ): Promise<{ current: boolean; error?: string }> {
+    if (instance.state !== 'online' || !instance.pid) return { current: false };
+    const pinned = this.config.pinned.get(repository.fullName);
+    if (pinned?.runtimeUid === undefined || pinned.runtimeGid === undefined) {
+      return { current: false, error: 'shared runtime has no pinned low-privilege identity' };
+    }
+    const handle = this.handles.get(repository.id);
+    if (handle?.pid !== instance.pid) {
+      return { current: false, error: 'current pid has no launch handle' };
+    }
+    const script = `
+const fs = require('fs');
+const http = require('http');
+const pid = process.argv[1];
+const repository = process.env.PROBE_REPOSITORY;
+let entries;
+try { entries = fs.readFileSync('/proc/' + pid + '/environ', 'utf8').split('\\0'); }
+catch (error) { console.error(String(error)); process.exit(2); }
+const values = new Map();
+for (const entry of entries) {
+  if (!entry) continue;
+  const index = entry.indexOf('=');
+  values.set(entry.slice(0, index), entry.slice(index + 1));
+}
+const socket = values.get('MOYU_GITHUB_BROKER_SOCKET');
+const token = values.get('MOYU_GITHUB_BROKER_TOKEN');
+const bound = values.get('MOYU_GITHUB_REPOSITORY');
+if (!socket || !token || bound !== repository) { console.error('missing broker env'); process.exit(3); }
+const body = JSON.stringify({ repository });
+const req = http.request({ socketPath: socket, path: '/token', method: 'POST', headers: {
+  authorization: 'Bearer ' + token, 'content-type': 'application/json',
+  'content-length': Buffer.byteLength(body) },
+  timeout: 5000 }, (res) => {
+  let data = ''; res.on('data', (chunk) => (data += chunk));
+  res.on('end', () => {
+    if (res.statusCode === 200 && data.includes('token')) process.exit(0);
+    console.error('broker status ' + res.statusCode);
+    process.exit(4);
+  });
+});
+req.on('timeout', () => { req.destroy(); process.exit(5); });
+req.on('error', (error) => { console.error(String(error)); process.exit(6); });
+req.end(body);
+`;
+    const sameIdentity =
+      typeof process.getuid === 'function' &&
+      pinned.runtimeUid === process.getuid() &&
+      pinned.runtimeGid === process.getgid?.();
+    // Mirror the Runtime's real primary/supplementary groups (started with
+    // --init-groups). /proc/<pid>/status Uid/Gid/Groups is world-readable.
+    let runtimeGid = pinned.runtimeGid;
+    let runtimeGroups: number[] = [];
+    try {
+      const status = readFileSync(`/proc/${instance.pid}/status`, 'utf8');
+      const gidLine = /^Gid:[ \t]+(\d+)[ \t]+(\d+)/m.exec(status);
+      if (gidLine) runtimeGid = Number(gidLine[2]);
+      runtimeGroups = parseRuntimeGroups(status);
+    } catch {
+      // Fall back to the pinned identity; the probe still fails closed.
+    }
+    const probeArgs = [
+      `--reuid=${pinned.runtimeUid}`,
+      `--regid=${runtimeGid}`,
+      ...(runtimeGroups.length > 0 ? [`--groups=${runtimeGroups.join(',')}`] : ['--clear-groups']),
+      process.execPath,
+      '-e',
+      script,
+      String(instance.pid),
+    ];
+    const child = spawn(
+      sameIdentity ? process.execPath : this.config.reviewCheckSetpriv,
+      sameIdentity ? ['-e', script, String(instance.pid)] : probeArgs,
+      {
+        env: { PATH: process.env.PATH, PROBE_REPOSITORY: repository.fullName },
+        stdio: ['ignore', 'ignore', 'pipe'],
+      },
+    );
+    let stderr = '';
+    child.stderr.on('data', (chunk) => (stderr += chunk));
+    // A failed spawn (missing/non-executable setpriv, resource exhaustion) emits
+    // 'error' and 'close' but never 'exit'. Settle on whichever arrives first so
+    // one bad probe reports "not ready" instead of hanging or crashing the
+    // Supervisor and every other repository it manages.
+    const outcome = await new Promise<{ code: number | null; error?: Error }>((resolve) => {
+      let settled = false;
+      const settle = (value: { code: number | null; error?: Error }) => {
+        if (settled) return;
+        settled = true;
+        resolve(value);
+      };
+      child.once('error', (error) => settle({ code: null, error }));
+      // 'close' follows both a normal exit (after stderr is drained) and a
+      // failed spawn, so it settles the probe exactly once in either case.
+      child.once('close', (code) => settle({ code }));
+    });
+    if (outcome.error) {
+      return { current: false, error: outcome.error.message.slice(0, 300) };
+    }
+    return outcome.code === 0
+      ? { current: true }
+      : { current: false, error: stderr.trim().slice(0, 300) || `probe exited ${outcome.code}` };
+  }
+
+  /** Reads the instance env and performs a real broker handshake. */
+  async githubCredentialStatus(repositoryId: string): Promise<GithubCredentialStatus> {
+    const repository = await this.store.getRepository(repositoryId);
+    if (!repository) throw Object.assign(new Error('Repository not found'), { statusCode: 404 });
+    const instance = await this.store.getInstance(repositoryId);
+    const online = instance?.state === 'online';
+    if (repository.organizationId === null) {
+      return { mode: 'personal', prepared: false, current: false, brokerReady: false, online };
+    }
+    const envFile = join(this.config.instanceEnvDir, `${repositoryId}.env`);
+    if (!pathExists(envFile)) {
+      return { mode: 'unconfigured', prepared: false, current: false, brokerReady: false, online };
+    }
+    let env: Record<string, string>;
+    try {
+      env = parseEnvFile(envFile);
+    } catch (error) {
+      return {
+        mode: 'unconfigured',
+        prepared: false,
+        current: false,
+        brokerReady: false,
+        online,
+        error: error instanceof Error ? error.message.slice(0, 300) : String(error),
+      };
+    }
+    const socket = env.MOYU_GITHUB_BROKER_SOCKET;
+    const token = env.MOYU_GITHUB_BROKER_TOKEN;
+    if (!socket || !token) {
+      return { mode: 'personal', prepared: false, current: false, brokerReady: false, online };
+    }
+    let prepared = false;
+    try {
+      await requestBrokerToken(socket, token, repository.fullName);
+      prepared = true;
+    } catch {
+      prepared = false;
+    }
+    let current = false;
+    let runtimeError: string | undefined;
+    if (prepared && instance) {
+      const probe = await this.runtimeCredentialProbe(instance, repository);
+      current = probe.current;
+      runtimeError = probe.error;
+    }
+    return {
+      mode: 'broker',
+      prepared,
+      current,
+      brokerReady: current,
+      online,
+      ...(prepared ? {} : { error: 'broker handshake failed for prepared credentials' }),
+      ...(runtimeError ? { error: runtimeError } : {}),
+    };
   }
 
   async wake(repositoryId: string, input: WakeInput): Promise<WakeResult> {
@@ -1953,6 +2203,9 @@ export class InstanceManager {
       githubAccount: this.config.githubAccount,
       githubCommitEmail: this.config.githubCommitEmail,
       cacheDir: gitCachePath(this.config.worktreeRoot, prepared.profile),
+      ...(prepared.repository.organizationId !== null
+        ? { remoteUrl: githubHttpsUrl(prepared.repository.fullName) }
+        : {}),
     });
     const worktreeDir = join(this.config.worktreeRoot, prepared.profile);
     // The worktree root is group-shared with the review check identity. A fresh
@@ -2003,7 +2256,7 @@ export class InstanceManager {
         repository: prepared.repository.fullName,
         ownerId,
         githubAllowedUsers: this.config.githubAllowedUsers,
-        githubCli: this.config.githubCli,
+        githubCli: prepared.githubCli,
         model: {
           ...model,
           ...(this.config.executorReasoningEffort

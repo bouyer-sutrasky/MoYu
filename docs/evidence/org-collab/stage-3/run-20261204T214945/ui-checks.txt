@@ -1,0 +1,8 @@
+capture: after (configured GitHub App identity)
+viewport: 1440x900 light / 390x844 light / 1440x900 dark
+workbench entry buttons: 提 Issue 并开始 / 先讨论
+draft fields: 需求标题 / 需求正文 (shared by both entries)
+preview: organization + repository target, publisher identity, editable title/body
+published: Issue #501, task queued, author moyu-publisher[bot]
+discuss: multi-round draft compiled by server; publish button visible; issue count unchanged before preview
+unconfigured: banner count 1, publish disabled true, hint count 1

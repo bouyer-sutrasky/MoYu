@@ -66,6 +66,31 @@ Cookie：https origin 使用 `__Host-moyu_session` 与 `__Host-moyu_bootstrap`�
 
 Web 缓存的隔离：草稿、附件草稿、通知去重与活动已读标记都以 owner id 分区/存储；换号会登出并重新加载页面，旧 SSE 连接随会话撤销关闭。普通成员仍可在 Work 使用「先讨论」，讨论数据仍按 owner 隔离。
 
+## 阶段 3 发布 Issue、独立任务与独立 PR
+
+阶段 3 在 `0029_panoramic_dakota_north` 增加私有的 `publication_operations`（发起账号、仓库、确认快照、请求 ID、远端 Issue 身份、本地会话/任务、状态与错误）和内部的 `published_task_links`（仓库/Issue/PR 数字 ID、链接、PR head SHA、作者与任务/会话对应关系），并给 `organization_publications` 增加 Issue/PR 数字 ID、PR 作者和机器人身份字段。发布状态 `published` 表示 Issue 已存在但还没有 PR；团队动态按 Issue 聚合，PR 未出现时 `status='published'`。
+
+| 接口 | 请求 | 响应/约束 |
+| --- | --- | --- |
+| POST /api/v1/organizations/:id/publications | `{repositoryId,clientRequestId,title,body,baseBranch,model?,sourceConversationId?}` | 组织成员可发布自己的快照；`repositoryId` 必须是该组织已绑定的共享仓库。没有配置 GitHub App installation 身份时直接 409「等待管理员配置机器人安装身份」，不会回退到专用或个人账号。`clientRequestId` 是幂等键：相同 payload 返回同一行，不同 payload 409。事务先保存发起账号、仓库、标题/正文快照、请求 ID；随后用绑定仓库的机器人安装身份创建 Issue，保存远端数字 ID/编号/链接后，**在同一事务**创建私人会话、任务、首条消息和 `deliveries` 行，再沿 dispatcher → Bridge → Superagent 执行。返回 202 的 `publication` 可能仍是 `publishing`，表示远端结果未确认。 |
+| GET /api/v1/publications/:id | 无 | 仅发起账号可读；其他账号 404。`state=publishing` 表示正在核对（断线/刷新后继续核对），`failed` 才是确认失败并开放重试；返回 Issue 编号/URL/数字 ID、私人会话与任务 id。 |
+| GET /api/v1/publications?repositoryId=&clientRequestId=&limit= | 无 | 当前账号的发布请求。`clientRequestId` 用于浏览器刷新后按原请求 ID 核对；解析结果包含 `publicationId`（已知时）、Issue 身份与任务 id。 |
+| GET /api/v1/conversations/:id/publish-draft | 无 | 仅会话 owner。把该讨论任务的**全部**需求消息与最新 Superagent 结果编译成可编辑的标题/正文，供「发布到 GitHub 并开始」预览；不读取附件，不创建 GitHub 对象。多轮讨论中最后一轮只说「按刚才的方案做」也不会丢失前面已确认的需求。 |
+| POST /api/v1/publications/:id/retry | 无 | 仅发起账号。`failed` 或 `publishing` 都可立即重新核对；`published` 幂等返回。重试**保留已尝试次数**，因此下一次 worker 领取后先按 Issue 正文的发布标记查重，确认失败/无标记后才允许创建。标记查询失败（权限/网络）时保持 `publishing`，不会盲建第二条 Issue。 |
+| GET /api/v1/organizations/:id/activity | 同阶段 2 | 只读已发布投影；新增 `issue.id`、`pullRequest.id` 与 `status='published'`（Issue 已发布、PR 尚未上报）。不 join 私人会话、任务、消息或附件。 |
+
+发布语义：
+
+- 两个入口（「提 Issue 并开始」「先讨论」）共用当前账号在同一仓库的私人任务草稿（浏览器按 owner+repository 分区）；只有点击「发布到 GitHub 并开始」才把编辑后的标题/正文作为确认快照提交。讨论预览优先使用「本次讨论」的手改稿；从未手改时始终读取服务端按全部讨论轮次编译的草稿，而不是新任务入口保存的初始正文。讨论期间不创建任何 GitHub 对象，私人消息和附件留在原讨论任务。
+- 机器人身份：必须设置 `GITHUB_APP_ID` + `GITHUB_APP_PRIVATE_KEY_PATH`（可选 `GITHUB_APP_SLUG`），通过目标仓库的 App installation token 创建 Issue 并记录 App 身份。未配置时组织投影 `repository.publisher.configured=false`，Workbench 与预览显示待配置，发布接口 409；不存在专用或个人账号回退。Runtime 推分支/开 PR 也必须使用同一个机器人安装身份（部署侧配置，平台不代为推送）。
+- PR 由执行 runtime 的单一入口创建；平台在 `artifact.created` 到达时写入 PR 映射并把编号/链接投影到团队动态，随后用 GitHub API 回填 PR 数字 ID、完整 head SHA 和作者。平台自己不推任务分支、不重复开 PR。
+- 共享仓库的 `ticket.imported` 先按 `(repository, kind, remote number)` 查 `published_task_links`；命中已知发布对象时只关联到该任务，不按仓库 owner 或 PR 正文署名新建第二个人任务。未命中的共享导入继续保持阶段 2 的跳过策略；个人仓库保留原单 owner 导入语义。
+- 远端创建成功但本地写回中断：Issue 正文末尾有不可见的 `moyu-publish:<operationId>` 标记；下一次核对先按该标记查找已有 Issue，再补齐本地任务/投递，不会重复创建。App 模式会持续分页直到**整页都早于请求秒（含 5 秒时钟偏差余量）**；页尾与请求同秒时继续下一页，分页无法证明覆盖或标记查询失败时保持 `publishing`，不创建新 Issue。浏览器在首次发送前把请求 ID 与确认快照保存到 owner+仓库+讨论分区；刷新后按同一 ID 查询服务端结果，找不到才允许用同一快照重新提交。**已完成（published）的直接请求不再恢复**：无论终态来自实时响应、轮询还是刷新后按请求 ID 查回，都统一清除直接请求与草稿；下一次直接预览生成新 ID。未确认（submitting/publishing）与确认失败（failed）才继续沿用原 ID。讨论草稿加载期间标题/正文与发布按钮禁用，避免慢响应时用手改稿取消加载。网络超时/5xx 保持 `publishing`，只有明确的 4xx 才进入 `failed`。
+- Supervisor 对组织共享仓库强制 broker：prepare 时缺可握手的 Unix socket/helper/token 文件即拒绝启动；映射文件 0640 原子替换并用 broker uid/gid 保持可读；实例 profile 的 `cli` 指向实例 `bin/gh` broker wrapper，实例 home 不复制个人 `gh-agent` 或 `.ssh`，env 只注入 broker client token 与清空旧 helper 的 Git 配置。绑定入口对已在线个人实例调用 `github/switch` 停止旧进程并轮询 `github/status`，要求 `current`（当前在线 pid/世代）才返回；状态同时返回 `prepared` 与 `current`。共享发布对在线实例要求 `current`，休眠实例允许 `prepared` 排队。共享工作树与缓存远端使用绑定仓库 HTTPS 地址并注入 broker Git 凭据；缓存 helper 使用实例 `bin/git-credential-moyu-app` 或脚本显式 `--git-credential` 模式。在线 prepare 复用仍有效的 client token，避免撤销运行代凭据；`current` 由 Runtime uid 的同 UID 探针（setpriv）读取 `/proc/<pid>/environ` 中运行代 token 做 broker 握手，探针复制 Runtime 的实际 Gid/附加组，无需 CAP_SYS_PTRACE。共享仓库必须固定低权限 runtimeUid/runtimeGid，且不得等于 Supervisor 或 broker UID；未配置或冲突时拒绝启动。Supervisor 重启接管在线 Runtime 时重建当前 pid 句柄并重新确认 `current`；未配置 Supervisor 的共享发布 fail closed 409。个人仓库保留 SSH。
+- Runtime 侧私钥不落地到任务用户：`scripts/stage3/github-app-broker.mjs` 以独立 uid 持有 App 私钥，按 client token 只签发绑定仓库、限定 permissions 的短期 installation token；`scripts/stage3/github-app-credential.mjs` 链接为 `gh` 与 `git-credential-moyu-app` 放在实例 PATH 最前，通过 broker socket 取 token。git 先清空 helper 列表再指向该 helper，`gh` wrapper 使用空 `GH_CONFIG_DIR`，避免个人凭据抢先命中。
+- PR 轮询使用独立的 `pr_polled_at` 游标（`0030_far_edwin_jarvis`），不复用团队动态的 `updated_at`；每轮轮询会推进游标，因此第 11 条开放 PR 不会被前十条饿死，同时活动排序仍只在真实状态/head/作者变化时更新。
+- 凭据留在受控服务：App 私钥路径与 installation token 只在 API 进程内使用，浏览器只提交标题/正文等快照字段。
+
 ## 仓库、任务与消息
 
 | 接口 | 主要字段与语义 |

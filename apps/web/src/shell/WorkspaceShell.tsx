@@ -8,6 +8,8 @@ import {
   type AuthStateData,
   type ConversationSummary,
   type Message,
+  type OrganizationSummary,
+  type PublicationSummary,
   type RepositorySummary,
   type RepositoryRuntimeData,
   type TaskReview,
@@ -28,6 +30,8 @@ import {
   stopOwnerNotifications,
 } from '../lib/notifications';
 import { clearOwnerDrafts, moveDraftToAlias } from '../lib/drafts';
+import { clearOwnerTaskDrafts } from '../lib/taskDrafts';
+import { clearOwnerPublicationRequests } from '../lib/publicationRequests';
 import { clearOwnerDraftFiles } from '../lib/attachmentDrafts';
 import { describeApiError } from '../lib/errors';
 import { Icon } from '../components/Icon';
@@ -200,6 +204,9 @@ export function WorkspaceShell({
   const [messagesOlderError, setMessagesOlderError] = useState<string | null>(null);
   const [progress, setProgress] = useState<ProgressEntry[]>([]);
   const [creatingTask, setCreatingTask] = useState(false);
+  const [newTaskEntry, setNewTaskEntry] = useState<'publish' | 'discuss' | 'execute'>('publish');
+  const [organizations, setOrganizations] = useState<OrganizationSummary[]>([]);
+  const [publications, setPublications] = useState<PublicationSummary[]>([]);
   const [taskCommandBusy, setTaskCommandBusy] = useState(false);
   const [taskCommandError, setTaskCommandError] = useState<string | null>(null);
   const [connection, setConnection] = useState<ConnectionStatus>('initial');
@@ -285,9 +292,64 @@ export function WorkspaceShell({
     activateOwnerNotifications(me.owner.id);
   }, [me.owner.id]);
 
+  const selectedOrganization = useMemo(
+    () =>
+      selectedRepositoryId
+        ? (organizations.find(
+            (organization) => organization.repository?.id === selectedRepositoryId,
+          ) ?? null)
+        : null,
+    [organizations, selectedRepositoryId],
+  );
+  const organizationTarget = selectedOrganization
+    ? {
+        id: selectedOrganization.id,
+        displayName: selectedOrganization.displayName,
+        publisher: selectedOrganization.repository?.publisher ?? {
+          configured: false,
+          login: null,
+        },
+      }
+    : null;
+
   const isAdmin = me.owner.role === 'admin';
   // Chat and the chat avatar settings are both administrator + Passkey surfaces.
   const chatAvailable = isAdmin && adminUnlocked;
+
+  const loadOrganizations = useCallback(async () => {
+    try {
+      const result = await api.organizations();
+      setOrganizations(result.organizations);
+    } catch (caught) {
+      if (caught instanceof ApiClientError && caught.status === 401) {
+        onSessionLost();
+        return;
+      }
+      // The organisation surface is additive; a failed read only hides the
+      // publish entry (personal Work keeps working).
+      setOrganizations([]);
+    }
+  }, [onSessionLost]);
+
+  const publicationRequestRef = useRef(0);
+  const loadPublications = useCallback(
+    async (repositoryId: string) => {
+      const request = ++publicationRequestRef.current;
+      try {
+        const result = await api.publications({ repositoryId, limit: 10 });
+        if (request !== publicationRequestRef.current) return;
+        setPublications(result.publications);
+      } catch (caught) {
+        if (request !== publicationRequestRef.current) return;
+        if (caught instanceof ApiClientError && caught.status === 401) {
+          onSessionLost();
+          return;
+        }
+        setPublications([]);
+      }
+    },
+    [onSessionLost],
+  );
 
   const loadRepositories = useCallback(
     async (silent = false) => {
@@ -471,6 +533,8 @@ export function WorkspaceShell({
       // The session may already be revoked; still clear this browser's data.
     }
     clearOwnerDrafts(me.owner.id);
+    clearOwnerTaskDrafts(me.owner.id);
+    clearOwnerPublicationRequests(me.owner.id);
     try {
       await clearOwnerDraftFiles(me.owner.id);
     } catch {
@@ -1144,7 +1208,20 @@ export function WorkspaceShell({
 
   useEffect(() => {
     void loadRepositories();
-  }, [loadRepositories]);
+    void loadOrganizations();
+  }, [loadRepositories, loadOrganizations]);
+
+  useEffect(() => {
+    if (!selectedRepositoryId) {
+      setPublications([]);
+      return;
+    }
+    void loadPublications(selectedRepositoryId);
+    const timer = window.setInterval(() => {
+      void loadPublications(selectedRepositoryId);
+    }, 5000);
+    return () => window.clearInterval(timer);
+  }, [selectedRepositoryId, loadPublications]);
 
   // A fresh visit has no repository in the URL. Start from the repository of
   // the last task instead of whichever repository happens to sort first. Local
@@ -2052,9 +2129,13 @@ export function WorkspaceShell({
     setSidebarOpen(false);
   }
 
-  function startNewTask() {
+  function startNewTask(entry: 'publish' | 'discuss' | 'execute' = 'publish') {
     routeApplySeqRef.current += 1;
     setMode('work');
+    // A personal repository has no Issue target: its direct entry is the
+    // existing execute task, while 先讨论 stays private for both scopes.
+    const resolved = selectedOrganization || entry === 'discuss' ? entry : 'execute';
+    setNewTaskEntry(resolved === 'publish' && !selectedOrganization ? 'execute' : resolved);
     setSelectedConversationId(null);
     setCreatingTask(true);
     setSidebarOpen(false);
@@ -2084,6 +2165,36 @@ export function WorkspaceShell({
       repositories: undefined,
       organization: undefined,
     });
+  }
+
+  function rememberPublication(publication: PublicationSummary) {
+    setPublications((current) => [
+      publication,
+      ...current.filter((item) => item.id !== publication.id),
+    ]);
+  }
+
+  function handlePublicationStatus(publication: PublicationSummary) {
+    rememberPublication(publication);
+  }
+
+  function handlePublished(publication: PublicationSummary) {
+    rememberPublication(publication);
+    if (publication.conversationId) {
+      openConversation(publication.conversationId);
+    }
+    if (selectedRepositoryIdRef.current) {
+      void loadConversations(selectedRepositoryIdRef.current, { silent: true });
+      void loadPublications(selectedRepositoryIdRef.current);
+    }
+  }
+
+  function openPublication(publication: PublicationSummary) {
+    if (publication.conversationId) {
+      openConversation(publication.conversationId);
+      return;
+    }
+    startNewTask('publish');
   }
 
   function handleCreatedTask(created: ConversationSummary) {
@@ -2329,6 +2440,13 @@ export function WorkspaceShell({
                     }
                   }}
                   onOpenDetails={() => setDetailsOpen(true)}
+                  newTaskEntry={newTaskEntry}
+                  organization={organizationTarget}
+                  ownerId={me.owner.id}
+                  publications={publications}
+                  onPublished={handlePublished}
+                  onPublicationStatus={handlePublicationStatus}
+                  onOpenPublication={openPublication}
                   onNewTask={startNewTask}
                   onCancelNewTask={() => setCreatingTask(false)}
                   onCreatedTask={handleCreatedTask}

@@ -100,6 +100,17 @@ export function buildSupervisorServer(options: {
    * Repository-level retry of the reusable Git copy. It only names a repository;
    * the supervisor owns the path, remote, credential identity and timeout.
    */
+  app.post('/control/v1/instances/:repositoryId/github/switch', async (request) => {
+    const repositoryId = repositoryIdOf(request);
+    const instance = await manager.switchGithubCredentials(repositoryId);
+    return { data: instance };
+  });
+
+  app.get('/control/v1/instances/:repositoryId/github/status', async (request) => {
+    const repositoryId = repositoryIdOf(request);
+    return { data: await manager.githubCredentialStatus(repositoryId) };
+  });
+
   app.post('/control/v1/instances/:repositoryId/git/prepare', async (request) => {
     const repositoryId = repositoryIdOf(request);
     const instance = await manager.prepareGit(repositoryId);

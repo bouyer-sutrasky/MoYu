@@ -51,6 +51,8 @@ let harness: Harness;
 let ghDir = '';
 let modeBridge: Server;
 let modeCalls: { authorization: string | undefined; body: string }[] = [];
+let supervisor: Server;
+let supervisorCalls: string[] = [];
 
 function envelope(body: unknown): unknown {
   return (body as { data?: unknown }).data;
@@ -145,6 +147,35 @@ beforeAll(async () => {
     .returning();
   if (!repository) throw new Error('repository insert returned no row');
 
+  supervisorCalls = [];
+  supervisor = createServer((request, response) => {
+    const url = new URL(request.url ?? '/', 'http://supervisor.test');
+    supervisorCalls.push(`${request.method} ${url.pathname}`);
+    response.setHeader('content-type', 'application/json');
+    if (url.pathname.endsWith('/github/status')) {
+      response.end(
+        JSON.stringify({
+          data: {
+            mode: 'broker',
+            prepared: true,
+            current: true,
+            brokerReady: true,
+            online: true,
+          },
+        }),
+      );
+      return;
+    }
+    if (url.pathname.endsWith('/github/switch')) {
+      response.end(JSON.stringify({ data: { repositoryId: 'runtime', state: 'starting' } }));
+      return;
+    }
+    response.writeHead(404);
+    response.end(JSON.stringify({ error: { message: 'not found' } }));
+  });
+  await new Promise<void>((resolve) => supervisor.listen(0, '127.0.0.1', resolve));
+  const supervisorUrl = `http://127.0.0.1:${(supervisor.address() as { port: number }).port}`;
+
   ghDir = mkdtempSync(join(tmpdir(), 'moyu-org-gh-'));
   const config = loadConfig({
     NODE_ENV: 'test',
@@ -155,6 +186,8 @@ beforeAll(async () => {
     GITHUB_CLI: writeFakeGh(ghDir),
     AUTH_ACCOUNTS_ENABLED: 'true',
     BRIDGE_TOKEN: 'organization-mode-bridge-token-0123456789',
+    SUPERVISOR_URL: supervisorUrl,
+    SUPERVISOR_TOKEN: 'm5-test-supervisor-token-0123456789',
   });
 
   process.env.MOYU_CHAT_SOCKET = join(ghDir, 'missing-chat.sock');
@@ -192,6 +225,7 @@ afterAll(async () => {
   delete process.env.TEST_BRIDGE_TOKEN;
   await harness?.app.close();
   await new Promise<void>((resolve) => modeBridge?.close(() => resolve()));
+  await new Promise<void>((resolve) => supervisor?.close(() => resolve()));
   await testDatabase?.drop();
   if (ghDir) rmSync(ghDir, { recursive: true, force: true });
 });
@@ -283,8 +317,17 @@ describe('organisation workspace, binding and private-data isolation', () => {
     const personal = await bind('sutrasky', 'acme/user-repo');
     expect(personal.statusCode).toBe(422);
 
+    supervisorCalls = [];
     const bound = await bind('sutrasky', 'acme/widgets');
     expect(bound.statusCode).toBe(200);
+    expect(supervisorCalls).toContain(
+      'POST /control/v1/instances/' + harness.repositoryId + '/github/switch',
+    );
+    expect(
+      supervisorCalls.filter((call) =>
+        call.endsWith(`/instances/${harness.repositoryId}/github/status`),
+      ).length,
+    ).toBeGreaterThan(0);
     const organization = organizationListDataSchema.parse(
       envelope((await getOrganizations('Xero-Blip')).json()),
     ).organizations[0]!;
