@@ -19,6 +19,7 @@ import {
   RepositoryGitCache,
 } from '../src/git-cache';
 import { buildInstancePrepareCommand } from '../src/manager';
+import { githubHttpsUrl } from '../src/git-cache';
 import type { InstanceRow, RepositoryRow, SupervisorStore } from '../src/store';
 
 const roots: string[] = [];
@@ -343,6 +344,17 @@ describe('Git progress and failure explanation', () => {
 });
 
 describe('the task prepare command built from the repository copy', () => {
+  it('uses the bound repository HTTPS origin for shared worktrees', () => {
+    const prepare = buildInstancePrepareCommand({
+      fullName: 'acme/widgets',
+      githubAccount: 'Bouyer12',
+      githubCommitEmail: '202233540+Bouyer12@users.noreply.github.com',
+      cacheDir: '/worktrees/acme/.repository.git',
+      remoteUrl: githubHttpsUrl('acme/widgets'),
+    });
+    expect(prepare).toContain("REMOTE='https://github.com/acme/widgets.git'");
+  });
+
   function command(cacheDir: string, remote: string): string {
     return buildInstancePrepareCommand({
       fullName: 'acme/widgets',

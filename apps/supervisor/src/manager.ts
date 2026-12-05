@@ -38,7 +38,7 @@ import {
   type StopProcessResult,
   type StoredOwnership,
 } from './process';
-import { githubCloneUrl, gitCachePath, RepositoryGitCache } from './git-cache';
+import { githubCloneUrl, githubHttpsUrl, gitCachePath, RepositoryGitCache } from './git-cache';
 import { removeRepositoryPaths, repositoryRemovalPaths } from './removal';
 import {
   instanceLogPath,
@@ -133,6 +133,10 @@ export interface SleepResult {
 
 export interface GithubCredentialStatus {
   mode: 'broker' | 'personal' | 'unconfigured';
+  /** Credentials are on disk and the broker answered a handshake. */
+  prepared: boolean;
+  /** The currently running process (same pid/generation) is broker-backed. */
+  current: boolean;
   brokerReady: boolean;
   online: boolean;
   error?: string;
@@ -288,7 +292,12 @@ export class InstanceManager {
     private readonly store: SupervisorStore,
     private readonly logger: SupervisorLogger,
   ) {
-    this.gitCache = new RepositoryGitCache(config, store, logger);
+    this.gitCache = new RepositoryGitCache(config, store, logger, {
+      remoteUrl: (repository) =>
+        repository.organizationId !== null
+          ? githubHttpsUrl(repository.fullName)
+          : githubCloneUrl(repository.fullName),
+    });
   }
 
   private async withLock<T>(work: () => Promise<T>): Promise<T> {
@@ -778,16 +787,20 @@ export class InstanceManager {
     const instance = await this.store.getInstance(repositoryId);
     const online = instance?.state === 'online';
     if (repository.organizationId === null) {
-      return { mode: 'personal', brokerReady: false, online };
+      return { mode: 'personal', prepared: false, current: false, brokerReady: false, online };
     }
     const envFile = join(this.config.instanceEnvDir, `${repositoryId}.env`);
-    if (!pathExists(envFile)) return { mode: 'unconfigured', brokerReady: false, online };
+    if (!pathExists(envFile)) {
+      return { mode: 'unconfigured', prepared: false, current: false, brokerReady: false, online };
+    }
     let env: Record<string, string>;
     try {
       env = parseEnvFile(envFile);
     } catch (error) {
       return {
         mode: 'unconfigured',
+        prepared: false,
+        current: false,
         brokerReady: false,
         online,
         error: error instanceof Error ? error.message.slice(0, 300) : String(error),
@@ -796,14 +809,19 @@ export class InstanceManager {
     const socket = env.MOYU_GITHUB_BROKER_SOCKET;
     const token = env.MOYU_GITHUB_BROKER_TOKEN;
     if (!socket || !token) {
-      return { mode: 'personal', brokerReady: false, online };
+      return { mode: 'personal', prepared: false, current: false, brokerReady: false, online };
     }
+    const handle = this.handles.get(repositoryId);
+    const current =
+      instance?.state === 'online' && handle !== undefined && handle.pid === instance.pid;
     try {
       await requestBrokerToken(socket, token, repository.fullName);
-      return { mode: 'broker', brokerReady: true, online };
+      return { mode: 'broker', prepared: true, current, brokerReady: current, online };
     } catch (error) {
       return {
         mode: 'broker',
+        prepared: false,
+        current: false,
         brokerReady: false,
         online,
         error: error instanceof Error ? error.message.slice(0, 300) : String(error),
@@ -2043,6 +2061,9 @@ export class InstanceManager {
       githubAccount: this.config.githubAccount,
       githubCommitEmail: this.config.githubCommitEmail,
       cacheDir: gitCachePath(this.config.worktreeRoot, prepared.profile),
+      ...(prepared.repository.organizationId !== null
+        ? { remoteUrl: githubHttpsUrl(prepared.repository.fullName) }
+        : {}),
     });
     const worktreeDir = join(this.config.worktreeRoot, prepared.profile);
     // The worktree root is group-shared with the review check identity. A fresh

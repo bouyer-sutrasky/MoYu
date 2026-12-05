@@ -136,6 +136,15 @@ let reconcileQueries = 0;
 await failedPage.route('**/api/v1/publications*', async (route) => {
   if (new URL(route.request().url()).searchParams.has('clientRequestId')) {
     reconcileQueries += 1;
+    const response = await route.fetch();
+    const payload = await response.json();
+    const recovered = payload.data?.publications?.find(
+      (publication) => publication.id === '00000000-0000-4000-8000-000000000010',
+    );
+    assert.equal(recovered?.state, 'failed', 'API returns the failed row');
+    assert.equal(recovered?.error, '测试失败', 'API returns the stored failure');
+    await route.fulfill({ response });
+    return;
   }
   await route.continue();
 });
@@ -161,7 +170,7 @@ await failedPage.waitForTimeout(1000);
 await enterWork(failedPage);
 await openPreview(failedPage, '第三轮-C 失败记录', '失败记录用于断言查回频率。');
 const failedDialog = failedPage.locator('[data-testid=publication-dialog]');
-await failedDialog.getByText(/失败/).first().waitFor({ state: 'visible', timeout: 20000 });
+await failedDialog.getByText('测试失败').waitFor({ state: 'visible', timeout: 20000 });
 assert.ok(reconcileQueries >= 1, 'the failed request is looked up once');
 await failedPage.waitForTimeout(3000);
 assert.ok(reconcileQueries >= 1, 'the failed request is looked up once');

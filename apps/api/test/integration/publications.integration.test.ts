@@ -126,7 +126,9 @@ beforeAll(async () => {
       response.end(
         JSON.stringify({
           data: {
-            mode: brokerReady ? 'broker' : 'personal',
+            mode: 'broker',
+            prepared: true,
+            current: brokerReady,
             brokerReady,
             online: true,
           },

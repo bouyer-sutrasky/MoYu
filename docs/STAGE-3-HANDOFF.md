@@ -101,6 +101,10 @@ psql "$DATABASE_URL" -v ON_ERROR_STOP=1 \
   任务用户请求，用 `POST /app/installations/<id>/access_tokens` 的 `repositories` 与
   `permissions` 参数只签发**绑定仓库**的短期 token（Metadata 读、Issues/Contents/Pull
   requests 写）。broker 读取 0600 的 client-token→仓库映射文件。
+- 共享工作树与缓存远端：Supervisor 对 `organization_id` 非空的仓库使用
+  `https://github.com/<owner>/<repo>.git` 作为任务工作树 origin，并在缓存准备环境注入 broker
+  socket/client token 与清空旧 helper 的 Git 配置；个人仓库仍用原 SSH 路径。缓存由 Supervisor
+  可信身份准备，任务侧只经 HTTPS + broker helper 推送。
 - 在线切换：绑定入口在写入 `organizationId` 后调用 Supervisor
   `POST /control/v1/instances/:id/github/switch`，由 Supervisor 停止原个人实例、重新 prepare
   broker 凭据并重新排队启动；随后轮询 `GET .../github/status`，只有真实 broker 握手成功才返回

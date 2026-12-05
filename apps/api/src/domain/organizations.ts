@@ -283,7 +283,7 @@ export async function bindOrganizationRepository(
         let ready = false;
         for (let attempt = 0; attempt < 60; attempt += 1) {
           const status = await supervisor.githubCredentialStatus(boundRepositoryId);
-          if (status.brokerReady) {
+          if (status.current) {
             ready = true;
             break;
           }

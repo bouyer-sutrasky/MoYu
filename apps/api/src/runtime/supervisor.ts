@@ -52,6 +52,8 @@ export interface SupervisorInstance {
 
 export interface SupervisorGithubCredentialStatus {
   mode: 'broker' | 'personal' | 'unconfigured';
+  prepared: boolean;
+  current: boolean;
   brokerReady: boolean;
   online: boolean;
   error?: string;

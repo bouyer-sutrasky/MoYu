@@ -297,7 +297,8 @@ export async function createPublication(
   const supervisor = createSupervisorClient(dependencies.config);
   if (supervisor) {
     const credentials = await supervisor.githubCredentialStatus(repository.id);
-    if (!credentials.brokerReady) {
+    const usable = credentials.prepared && (!credentials.online || credentials.current);
+    if (!usable) {
       throw ApiProblem.conflict(
         'Runtime 尚未确认 GitHub App broker 凭据；发布保持关闭，等待实例完成受控切换',
       );

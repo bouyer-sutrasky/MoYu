@@ -108,6 +108,7 @@ export function PublicationDialog({
 
   const settlePublication = (next: PublicationSummary) => {
     setPublication(next);
+    if (next.state === 'failed') setError(next.error ?? '发布失败');
     onStatus?.(next);
     const record: PersistedPublicationRequest = {
       clientRequestId: clientRequestId.current,

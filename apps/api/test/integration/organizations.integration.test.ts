@@ -153,7 +153,17 @@ beforeAll(async () => {
     supervisorCalls.push(`${request.method} ${url.pathname}`);
     response.setHeader('content-type', 'application/json');
     if (url.pathname.endsWith('/github/status')) {
-      response.end(JSON.stringify({ data: { mode: 'broker', brokerReady: true, online: true } }));
+      response.end(
+        JSON.stringify({
+          data: {
+            mode: 'broker',
+            prepared: true,
+            current: true,
+            brokerReady: true,
+            online: true,
+          },
+        }),
+      );
       return;
     }
     if (url.pathname.endsWith('/github/switch')) {
