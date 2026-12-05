@@ -54,6 +54,8 @@ export interface GitHubPullRequestDetail extends GitHubPullRequest {
 export interface GitHubRequiredCheck {
   context: string;
   appId: number | null;
+  /** Which effective rule source required this check. */
+  origin: 'classic' | 'ruleset';
 }
 
 /**
@@ -353,7 +355,11 @@ function parseBranchProtection(row: Record<string, unknown>): GitHubBranchProtec
       if (typeof item !== 'object' || item === null) continue;
       const record = item as { context?: unknown; app_id?: unknown };
       if (typeof record.context === 'string' && record.context.length > 0) {
-        checks.push({ context: record.context, appId: nullableNumber(record.app_id) });
+        checks.push({
+          context: record.context,
+          appId: nullableNumber(record.app_id),
+          origin: 'classic',
+        });
       }
     }
   }
@@ -361,7 +367,7 @@ function parseBranchProtection(row: Record<string, unknown>): GitHubBranchProtec
     for (const context of required.contexts) {
       if (typeof context !== 'string' || context.length === 0) continue;
       if (!checks.some((item) => item.context === context)) {
-        checks.push({ context, appId: null });
+        checks.push({ context, appId: null, origin: 'classic' });
       }
     }
   }
@@ -471,6 +477,39 @@ function parseFiles(row: unknown): GitHubPullRequestFile[] {
  * prefers classic protection, then falls back to these rules so a correctly
  * permissioned App can still verify CI and approvals.
  */
+/**
+ * GitHub layers classic branch protection and repository rulesets: both apply
+ * and the stricter setting wins for the same rule type. Required checks are a
+ * union (all of them must pass); approval counts take the maximum; the boolean
+ * constraints are ORed. Returning null means no protection or ruleset applied.
+ */
+export function mergeBranchProtections(
+  classic: GitHubBranchProtection | null,
+  ruleset: GitHubBranchProtection | null,
+): GitHubBranchProtection | null {
+  if (!classic) return ruleset;
+  if (!ruleset) return classic;
+  const requiredChecks = [...classic.requiredChecks];
+  for (const check of ruleset.requiredChecks) {
+    if (
+      !requiredChecks.some((item) => item.context === check.context && item.appId === check.appId)
+    ) {
+      requiredChecks.push(check);
+    }
+  }
+  return {
+    requiredChecks,
+    requiredApprovingReviews: Math.max(
+      classic.requiredApprovingReviews,
+      ruleset.requiredApprovingReviews,
+    ),
+    dismissStaleReviews: classic.dismissStaleReviews || ruleset.dismissStaleReviews,
+    requireConversationResolution:
+      classic.requireConversationResolution || ruleset.requireConversationResolution,
+    requiresStatusChecks: classic.requiresStatusChecks || ruleset.requiresStatusChecks,
+  };
+}
+
 function parseBranchRules(row: unknown): GitHubBranchProtection | null {
   if (!Array.isArray(row)) return null;
   let requiresStatusChecks = false;
@@ -497,6 +536,7 @@ function parseBranchRules(row: unknown): GitHubBranchProtection | null {
           requiredChecks.push({
             context: entry.context,
             appId: nullableNumber(entry.integration_id),
+            origin: 'ruleset',
           });
         }
       }
@@ -841,48 +881,45 @@ class AppGitHubPublisher implements GitHubMergePublisher {
   }
 
   /**
-   * The target branch's merge rules. Classic branch protection is preferred;
-   * when it is absent (404) or unreadable (403, because it needs repository
-   * administration), repository rulesets are read instead. If neither can be
-   * read the caller keeps merging disabled and reports the missing capability.
+   * The target branch's merged merge rules. GitHub layers classic branch
+   * protection and repository rulesets: both can apply, and the stricter
+   * setting wins for each rule type. Read both and combine; if either source
+   * cannot be read the complete rule set is unknown, so the caller keeps
+   * merging disabled.
    */
   async getBranchProtection(
     fullName: string,
     branch: string,
   ): Promise<GitHubBranchProtection | null> {
     const token = await this.installationToken(fullName);
-    let protectionError: unknown = null;
-    try {
-      const result = await this.request<Record<string, unknown>>(
+    const [classicResult, rulesResult] = await Promise.allSettled([
+      this.request<Record<string, unknown>>(
         `/repos/${fullName}/branches/${encodeURIComponent(branch)}/protection`,
         { token },
-      );
-      return parseBranchProtection(result.data);
-    } catch (error) {
-      protectionError = error;
+      ),
+      this.request<unknown>(`/repos/${fullName}/rules/branches/${encodeURIComponent(branch)}`, {
+        token,
+      }),
+    ]);
+    let classic: GitHubBranchProtection | null = null;
+    let ruleset: GitHubBranchProtection | null = null;
+    if (classicResult.status === 'fulfilled') {
+      classic = parseBranchProtection(classicResult.value.data);
+    } else if (
+      !(classicResult.reason instanceof GitHubPublishError) ||
+      classicResult.reason.options.status !== 404
+    ) {
+      throw classicResult.reason;
     }
-    try {
-      const rules = await this.request<unknown>(
-        `/repos/${fullName}/rules/branches/${encodeURIComponent(branch)}`,
-        { token },
-      );
-      return parseBranchRules(rules.data);
-    } catch (rulesError) {
-      if (
-        protectionError instanceof GitHubPublishError &&
-        protectionError.options.status === 404 &&
-        rulesError instanceof GitHubPublishError &&
-        rulesError.options.status === 404
-      ) {
-        return null;
-      }
-      // Report the original classic-protection refusal: it names the missing
-      // administration capability and keeps the merge gate closed.
-      if (protectionError instanceof GitHubPublishError && protectionError.options.status !== 404) {
-        throw protectionError;
-      }
-      throw rulesError;
+    if (rulesResult.status === 'fulfilled') {
+      ruleset = parseBranchRules(rulesResult.value.data);
+    } else if (
+      !(rulesResult.reason instanceof GitHubPublishError) ||
+      rulesResult.reason.options.status !== 404
+    ) {
+      throw rulesResult.reason;
     }
+    return mergeBranchProtections(classic, ruleset);
   }
 
   async getCommitChecks(fullName: string, ref: string): Promise<GitHubCommitChecks> {

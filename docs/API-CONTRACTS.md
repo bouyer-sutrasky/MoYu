@@ -106,11 +106,13 @@ Web 缓存的隔离：草稿、附件草稿、通知去重与活动已读标记�
 
 合并资格以目标分支实际规则为准：
 
-- 必需 CI 取经典分支保护的 `required_status_checks`（含 `checks` 的 app 约束），或该分支的
-  repository rules；经典保护读取需要 Administration 只读，权限不足时回退到 rules endpoint。
-  规则指定 App 时，只有该 App 的 Check Run 能通过；同名 legacy commit status 没有 App 身份，
-  不能顶替（显示 `checks_unreported`）。两者都不可读、未配置必需检查、尚未上报、运行中、
-  失败（非 `success`）或无法确认时禁用并返回原因。
+- 必需 CI 同时合并经典分支保护的 `required_status_checks` 和该分支的 repository rulesets：
+  GitHub 会叠加两者，同类规则取更严格者。必需检查取并集，审批数取最大值，其余布尔约束取
+  或；每项检查保留 `ruleSource`（`classic`/`ruleset`）。任一来源不可读、未配置必需检查、
+  尚未上报、运行中、失败或无法确认时禁用并返回原因。
+- 检查结论接受 GitHub 认可的成功状态（`success`、`skipped`、`neutral`）。规则未限定 App 时，
+  同名 Check Run 与 commit status 同时存在则两者都必须通过；规则指定 App 时只接受该 App 的
+  Check Run，同名 legacy status 不能顶替。
 - 缺少必需审批、审批因新提交失效、存在冲突、GitHub 尚未计算 mergeability、草稿/非开启 PR、
   分支落后或规则未满足（如未解决对话）时禁用。PR 作者与 bot 的批准不计入。
 - 读取检查、审批或分支规则的权限不足时返回 `permissions.missing` 并在界面说明缺项，合并保持禁用。
@@ -131,7 +133,9 @@ head 未变化时以完整 SHA 请求 `merge_method=squash`。
 `pending`/`merging`/`enqueued`/`dequeued`/`merged`/`failed`/`superseded`；队列检查失败把
 同一 head 移出但 PR 仍开放时标记 `dequeued` 并保存原因，成员修复后可用新请求重试。
 只有真实 `merged` 才显示成功。入队可重试错误受次数上限约束，且响应丢失时先读取真实队列
-条目，避免重复入队或无限重试。合并超时先回读 PR，若远端已合并则按 `merge_commit_sha` 收敛，
+条目：若回读显示批准的 head 已合入，直接保存实际 merge commit SHA 为 `merged`；若已换成
+另一 head 合入，则旧操作 `superseded` 并单独记录外部合并。正常轮询写回 `enqueued` 时释放
+租约，使下一次轮询按 5 秒间隔进行。合并超时先回读 PR，若远端已合并则按 `merge_commit_sha` 收敛，
 避免重复合并。阶段 5 的回滚 PR 复用同一资格判断、操作表（`kind='rollback'`）和执行路径。
 
 执行使用数据库租约：领取时原子写入 `lease_token`/`lease_expires_at`，只有租约仍有效的

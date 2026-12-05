@@ -53,6 +53,8 @@ export const mergeRequiredCheckSchema = z.object({
   appId: z.number().int().nullable(),
   state: z.enum(['passed', 'pending', 'failed', 'unreported']),
   source: z.enum(['check_run', 'status']),
+  /** The branch rule source that required this check. */
+  ruleSource: z.enum(['classic', 'ruleset']).nullable(),
   url: z.string().url().nullable(),
   description: z.string().nullable(),
 });

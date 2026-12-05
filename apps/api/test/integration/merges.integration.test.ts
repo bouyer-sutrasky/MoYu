@@ -76,7 +76,7 @@ class FakeMergePublisher implements GitHubMergePublisher {
   reviewsError: Error | null = null;
   checkMode: CheckMode = 'passed';
   protection: GitHubBranchProtection | null = {
-    requiredChecks: [{ context: 'check', appId: null }],
+    requiredChecks: [{ context: 'check', appId: null, origin: 'classic' }],
     requiredApprovingReviews: 1,
     dismissStaleReviews: false,
     requireConversationResolution: true,
@@ -104,6 +104,9 @@ class FakeMergePublisher implements GitHubMergePublisher {
   queueEnqueueCalls: string[] = [];
   queueStateCalls = 0;
   queueStateError: Error | null = null;
+  queueStateMerged: boolean | null = null;
+  queueStateHeadSha: string | null = null;
+  queueStateMergeCommitSha: string | null = null;
   enqueueError: Error | null = null;
   enqueueCalls = 0;
   private queueStateGate: Promise<void> | null = null;
@@ -135,7 +138,7 @@ class FakeMergePublisher implements GitHubMergePublisher {
     this.reviewsError = null;
     this.checkMode = 'passed';
     this.protection = {
-      requiredChecks: [{ context: 'check', appId: null }],
+      requiredChecks: [{ context: 'check', appId: null, origin: 'classic' }],
       requiredApprovingReviews: 1,
       dismissStaleReviews: false,
       requireConversationResolution: true,
@@ -161,6 +164,9 @@ class FakeMergePublisher implements GitHubMergePublisher {
     this.queueEnqueueCalls = [];
     this.queueStateCalls = 0;
     this.queueStateError = null;
+    this.queueStateMerged = null;
+    this.queueStateHeadSha = null;
+    this.queueStateMergeCommitSha = null;
     this.enqueueError = null;
     this.enqueueCalls = 0;
     this.mergeShas = [];
@@ -246,18 +252,19 @@ class FakeMergePublisher implements GitHubMergePublisher {
     this.queueStateCalls += 1;
     if (this.queueStateGate) await this.queueStateGate;
     if (this.queueStateError) throw this.queueStateError;
+    const merged = this.queueStateMerged ?? this.merged;
     return {
       pullRequestId: 'PR_node_77',
-      headSha: this.headSha,
+      headSha: this.queueStateHeadSha ?? this.headSha,
       isInMergeQueue: this.queueEntry !== null,
       isMergeQueueEnabled: this.queueEnabled,
       mergeMethod: this.queueMergeMethod,
       entry: this.queueEntry,
-      state: this.merged ? 'merged' : 'open',
+      state: merged ? 'merged' : 'open',
       baseBranch: 'main',
       mergeStateStatus: this.mergeStateStatus,
-      mergedAt: this.merged ? '2026-12-05T10:30:00.000Z' : null,
-      mergeCommitSha: this.mergedSha,
+      mergedAt: merged ? '2026-12-05T10:30:00.000Z' : null,
+      mergeCommitSha: this.queueStateMergeCommitSha ?? this.mergedSha,
     };
   }
 
@@ -730,7 +737,7 @@ describe('shared PR review and merge', () => {
 
   it('does not accept a same-named legacy status when the required check names an App', async () => {
     harness.publisher.protection = {
-      requiredChecks: [{ context: 'check', appId: 1 }],
+      requiredChecks: [{ context: 'check', appId: 1, origin: 'classic' }],
       requiredApprovingReviews: 1,
       dismissStaleReviews: false,
       requireConversationResolution: true,
@@ -1054,10 +1061,15 @@ describe('shared PR review and merge', () => {
       return row?.state === 'enqueued';
     });
     const [enqueued] = await operations();
-    // Poll interval elapsed but the 90s lease is still valid: no new worker.
+    // Simulate an in-flight poll: the interval elapsed but the 90s lease is
+    // still valid, so no second worker may replace it.
     await harness.database
       .update(publicationMergeOperations)
-      .set({ lastCheckedAt: new Date(Date.now() - 10_000) })
+      .set({
+        lastCheckedAt: new Date(Date.now() - 10_000),
+        leaseToken: randomUUID(),
+        leaseExpiresAt: new Date(Date.now() + 60_000),
+      })
       .where(eq(publicationMergeOperations.id, enqueued!.id));
     harness.publisher.queueStateCalls = 0;
     await processPublicationMergeOperations(
@@ -1091,6 +1103,22 @@ describe('shared PR review and merge', () => {
     expect(harness.publisher.queueStateCalls).toBe(1);
     harness.publisher.releaseQueueState();
     await first;
+    const [released] = await operations();
+    expect(released?.leaseToken).toBeNull();
+    expect(released?.leaseExpiresAt).toBeNull();
+
+    // A completed poll releases its lease, so the next poll only waits for the
+    // five-second interval rather than a stale 90-second lease.
+    await harness.database
+      .update(publicationMergeOperations)
+      .set({ lastCheckedAt: new Date(Date.now() - 10_000) })
+      .where(eq(publicationMergeOperations.id, enqueued!.id));
+    harness.publisher.queueStateCalls = 0;
+    await processPublicationMergeOperations(
+      { config: harness.config, database: harness.database, publisher: harness.publisher },
+      logger,
+    );
+    expect(harness.publisher.queueStateCalls).toBe(1);
   });
 
   it('bounds retryable enqueue failures and reconciles a lost enqueue response', async () => {
@@ -1148,6 +1176,142 @@ describe('shared PR review and merge', () => {
       const [row] = await operations();
       return row?.state === 'enqueued';
     });
+  });
+
+  it('reconciles a lost final enqueue response that already merged the approved head', async () => {
+    harness.publisher.queueEnabled = true;
+    const cookie = harness.cookies.get('Rikkanary') ?? '';
+    expect((await requestMerge(cookie, { headSha: HEAD_A })).statusCode).toBe(202);
+    const [created] = await operations();
+    await harness.database
+      .update(publicationMergeOperations)
+      .set({
+        state: 'pending',
+        attempts: 7,
+        leaseToken: null,
+        leaseExpiresAt: null,
+        updatedAt: new Date(Date.now() - 60_000),
+      })
+      .where(eq(publicationMergeOperations.id, created!.id));
+    harness.publisher.queueStateMerged = true;
+    harness.publisher.queueStateMergeCommitSha = 'e'.repeat(40);
+    harness.publisher.queueEntry = null;
+    harness.publisher.enqueueError = new GitHubPublishError('HTTP 502', {
+      status: 502,
+      retryable: true,
+    });
+    await waitFor(async () => {
+      await processPublicationMergeOperations(
+        { config: harness.config, database: harness.database, publisher: harness.publisher },
+        logger,
+      );
+      const [row] = await operations();
+      return row?.state === 'merged';
+    });
+    const [merged] = await operations();
+    expect(merged?.mergedSha).toBe('e'.repeat(40));
+    expect(harness.publisher.mergeCalls).toHaveLength(0);
+    const [publication] = await harness.database
+      .select()
+      .from(organizationPublications)
+      .where(eq(organizationPublications.id, harness.publicationId))
+      .limit(1);
+    expect(publication?.mergedSha).toBe('e'.repeat(40));
+  });
+
+  it('supersedes the approved head when a lost enqueue response merged a different head', async () => {
+    harness.publisher.queueEnabled = true;
+    const cookie = harness.cookies.get('Rikkanary') ?? '';
+    expect((await requestMerge(cookie, { headSha: HEAD_A })).statusCode).toBe(202);
+    const [created] = await operations();
+    await harness.database
+      .update(publicationMergeOperations)
+      .set({
+        state: 'pending',
+        attempts: 7,
+        leaseToken: null,
+        leaseExpiresAt: null,
+        updatedAt: new Date(Date.now() - 60_000),
+      })
+      .where(eq(publicationMergeOperations.id, created!.id));
+    harness.publisher.queueStateHeadSha = HEAD_B;
+    harness.publisher.queueStateMerged = true;
+    harness.publisher.queueStateMergeCommitSha = 'f'.repeat(40);
+    harness.publisher.queueEntry = null;
+    harness.publisher.enqueueError = new GitHubPublishError('HTTP 502', {
+      status: 502,
+      retryable: true,
+    });
+    await waitFor(async () => {
+      await processPublicationMergeOperations(
+        { config: harness.config, database: harness.database, publisher: harness.publisher },
+        logger,
+      );
+      const [row] = await operations();
+      return row?.state === 'superseded';
+    });
+    const [superseded] = await operations();
+    expect(superseded?.mergedSha).toBeNull();
+    const [publication] = await harness.database
+      .select()
+      .from(organizationPublications)
+      .where(eq(organizationPublications.id, harness.publicationId))
+      .limit(1);
+    expect(publication?.prHeadSha).toBe(HEAD_B);
+    expect(publication?.mergedSha).toBe('f'.repeat(40));
+  });
+
+  it('blocks when classic protection and a ruleset together require an extra check and approval', async () => {
+    const cookie = harness.cookies.get('Rikkanary') ?? '';
+    harness.publisher.protection = {
+      requiredChecks: [
+        { context: 'check', appId: 1, origin: 'classic' },
+        { context: 'ruleset-check', appId: null, origin: 'ruleset' },
+      ],
+      requiredApprovingReviews: 2,
+      dismissStaleReviews: false,
+      requireConversationResolution: false,
+      requiresStatusChecks: true,
+    };
+    const listed = await review(cookie);
+    const reasonCodes = listed.data?.eligibility.reasons.map((item) => item.code) ?? [];
+    expect(reasonCodes).toContain('checks_unreported');
+    expect(reasonCodes).toContain('approvals_missing');
+    expect(listed.data?.eligibility.requiredChecks.items.map((item) => item.ruleSource)).toEqual([
+      'classic',
+      'ruleset',
+    ]);
+    expect((await requestMerge(cookie, { headSha: HEAD_A })).statusCode).toBe(409);
+    expect(await operations()).toHaveLength(0);
+
+    // Make the operation eligible, record it, then tighten the layered rules.
+    harness.publisher.protection = {
+      requiredChecks: [{ context: 'check', appId: 1, origin: 'classic' }],
+      requiredApprovingReviews: 1,
+      dismissStaleReviews: false,
+      requireConversationResolution: false,
+      requiresStatusChecks: true,
+    };
+    expect((await requestMerge(cookie, { headSha: HEAD_A })).statusCode).toBe(202);
+    harness.publisher.protection = {
+      requiredChecks: [
+        { context: 'check', appId: 1, origin: 'classic' },
+        { context: 'ruleset-check', appId: null, origin: 'ruleset' },
+      ],
+      requiredApprovingReviews: 2,
+      dismissStaleReviews: false,
+      requireConversationResolution: false,
+      requiresStatusChecks: true,
+    };
+    await waitFor(async () => {
+      await processPublicationMergeOperations(
+        { config: harness.config, database: harness.database, publisher: harness.publisher },
+        logger,
+      );
+      const [row] = await operations();
+      return row?.state === 'failed';
+    });
+    expect(harness.publisher.mergeCalls).toHaveLength(0);
   });
 
   it('rejects a direct call for a non-member and for another organisation', async () => {

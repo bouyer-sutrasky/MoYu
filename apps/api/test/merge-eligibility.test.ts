@@ -7,6 +7,7 @@ import type {
   GitHubPullRequestReview,
 } from '../src/github/publish';
 import { assessMergeEligibility } from '../src/domain/merges';
+import { mergeBranchProtections } from '../src/github/publish';
 
 const headSha = 'a'.repeat(40);
 
@@ -32,7 +33,7 @@ const pull: GitHubPullRequestDetail = {
 };
 
 const protection: GitHubBranchProtection = {
-  requiredChecks: [{ context: 'check', appId: null }],
+  requiredChecks: [{ context: 'check', appId: null, origin: 'classic' }],
   requiredApprovingReviews: 1,
   dismissStaleReviews: false,
   requireConversationResolution: true,
@@ -135,7 +136,10 @@ describe('merge eligibility', () => {
 
   it('does not accept a same-named legacy status when the required check names an App', () => {
     const result = assess({
-      protection: { ...protection, requiredChecks: [{ context: 'check', appId: 1 }] },
+      protection: {
+        ...protection,
+        requiredChecks: [{ context: 'check', appId: 1, origin: 'classic' }],
+      },
       checks: {
         runs: [],
         statuses: [
@@ -157,6 +161,69 @@ describe('merge eligibility', () => {
     });
     expect(result.eligibility.eligible).toBe(true);
     expect(result.eligibility.requiredChecks.items[0]?.source).toBe('status');
+  });
+
+  it('accepts neutral and skipped required check conclusions', () => {
+    for (const conclusion of ['neutral', 'skipped']) {
+      const result = assess({
+        checks: {
+          runs: [{ ...passingChecks.runs[0]!, conclusion }],
+          statuses: [],
+        },
+      });
+      expect(result.eligibility.eligible).toBe(true);
+      expect(result.eligibility.requiredChecks.state).toBe('passed');
+    }
+  });
+
+  it('requires a same-named commit status to pass even when the check run passed', () => {
+    const result = assess({
+      checks: {
+        runs: [passingChecks.runs[0]!],
+        statuses: [{ context: 'check', state: 'failure', targetUrl: null, description: 'bad' }],
+      },
+    });
+    expect(result.eligibility.eligible).toBe(false);
+    expect(result.eligibility.requiredChecks.state).toBe('failed');
+    expect(codes(result)).toContain('checks_failed');
+  });
+
+  it('accepts a same-named check run and commit status when both pass', () => {
+    const result = assess({
+      checks: {
+        runs: [passingChecks.runs[0]!],
+        statuses: [{ context: 'check', state: 'success', targetUrl: null, description: 'ok' }],
+      },
+    });
+    expect(result.eligibility.eligible).toBe(true);
+    expect(result.eligibility.requiredChecks.items[0]?.state).toBe('passed');
+  });
+
+  it('layers classic protection and rulesets, taking the stricter requirements', () => {
+    const merged = mergeBranchProtections(
+      {
+        requiredChecks: [{ context: 'check-a', appId: 1, origin: 'classic' }],
+        requiredApprovingReviews: 1,
+        dismissStaleReviews: false,
+        requireConversationResolution: false,
+        requiresStatusChecks: true,
+      },
+      {
+        requiredChecks: [{ context: 'check-b', appId: null, origin: 'ruleset' }],
+        requiredApprovingReviews: 2,
+        dismissStaleReviews: true,
+        requireConversationResolution: true,
+        requiresStatusChecks: true,
+      },
+    );
+    expect(merged?.requiredChecks).toEqual([
+      { context: 'check-a', appId: 1, origin: 'classic' },
+      { context: 'check-b', appId: null, origin: 'ruleset' },
+    ]);
+    expect(merged?.requiredApprovingReviews).toBe(2);
+    expect(merged?.dismissStaleReviews).toBe(true);
+    expect(merged?.requireConversationResolution).toBe(true);
+    expect(merged?.requiresStatusChecks).toBe(true);
   });
 
   it('keeps merge disabled when a required approval is missing', () => {

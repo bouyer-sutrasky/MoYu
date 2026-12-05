@@ -246,6 +246,10 @@ function startMockGitHub() {
       });
       return;
     }
+    if (url.pathname === '/repos/acme/widgets/rules/branches/main') {
+      send(200, []);
+      return;
+    }
     if (url.pathname === '/repos/acme/widgets/commits/placeholder/check-runs') {
       send(200, { total_count: 0, check_runs: [] });
       return;

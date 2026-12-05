@@ -84,7 +84,24 @@ function reason(code: MergeReason['code'], message: string): MergeReason {
 
 function checkStateFromRun(run: GitHubCheckRun): 'passed' | 'pending' | 'failed' {
   if (run.status !== 'completed') return 'pending';
-  return run.conclusion === 'success' ? 'passed' : 'failed';
+  // GitHub accepts a skipped or neutral required check as satisfied.
+  return run.conclusion === 'success' ||
+    run.conclusion === 'skipped' ||
+    run.conclusion === 'neutral'
+    ? 'passed'
+    : 'failed';
+}
+
+function latestRun(runs: GitHubCheckRun[]): GitHubCheckRun | null {
+  return (
+    [...runs]
+      .sort((left, right) =>
+        (left.completedAt ?? left.startedAt ?? '').localeCompare(
+          right.completedAt ?? right.startedAt ?? '',
+        ),
+      )
+      .at(-1) ?? null
+  );
 }
 
 function checkStateFromStatus(status: GitHubStatusContext): 'passed' | 'pending' | 'failed' {
@@ -101,52 +118,66 @@ function resolveRequiredChecks(
   state: MergeChecksState;
 } {
   const items = protection.requiredChecks.map((required) => {
-    // A required check that names an App must be a Check Run from that App.
-    // Legacy commit statuses have no App identity, so a same-named successful
-    // status from another source must not satisfy it.
-    const run = checks.runs.find(
+    const matchingRuns = checks.runs.filter(
       (candidate) =>
         candidate.name === required.context &&
         (required.appId === null || candidate.appId === required.appId),
     );
-    if (run) {
-      return {
-        name: required.context,
-        appId: required.appId,
-        state: checkStateFromRun(run),
-        source: 'check_run' as const,
-        url: run.detailsUrl,
-        description: run.conclusion,
-      };
-    }
-    if (required.appId !== null) {
+    // An App-bound requirement can only be satisfied by a Check Run from that
+    // App. Without an App restriction GitHub evaluates both signal types that
+    // share the name: if both exist, both must pass.
+    const run = latestRun(matchingRuns);
+    const statuses =
+      required.appId === null
+        ? checks.statuses.filter((candidate) => candidate.context === required.context)
+        : [];
+    const status = statuses.at(-1) ?? null;
+    if (required.appId !== null && !run) {
       return {
         name: required.context,
         appId: required.appId,
         state: 'unreported' as const,
         source: 'check_run' as const,
+        ruleSource: required.origin,
         url: null,
         description: null,
       };
     }
-    const status = checks.statuses.find((candidate) => candidate.context === required.context);
-    if (status) {
+    if (!run && !status) {
       return {
         name: required.context,
-        appId: null,
-        state: checkStateFromStatus(status),
-        source: 'status' as const,
-        url: status.targetUrl,
-        description: status.description ?? status.state,
+        appId: required.appId,
+        state: 'unreported' as const,
+        source: 'check_run' as const,
+        ruleSource: required.origin,
+        url: null,
+        description: null,
       };
     }
+    const runState = run ? checkStateFromRun(run) : null;
+    const statusState = status ? checkStateFromStatus(status) : null;
+    const states = [runState, statusState].filter(
+      (state): state is 'passed' | 'pending' | 'failed' => state !== null,
+    );
+    const state = states.includes('failed')
+      ? ('failed' as const)
+      : states.includes('pending')
+        ? ('pending' as const)
+        : ('passed' as const);
+    const description = [
+      run ? `check run: ${run.conclusion ?? run.status}` : null,
+      status ? `status: ${status.state}` : null,
+    ]
+      .filter(Boolean)
+      .join(' · ');
     return {
       name: required.context,
-      appId: null,
-      state: 'unreported' as const,
-      source: 'check_run' as const,
-      url: null,
-      description: null,
+      appId: required.appId,
+      state,
+      source: run ? ('check_run' as const) : ('status' as const),
+      ruleSource: required.origin,
+      url: run?.detailsUrl ?? status?.targetUrl ?? null,
+      description: description || null,
     };
   });
   const state: MergeChecksState = items.some((item) => item.state === 'failed')
@@ -485,7 +516,8 @@ async function readMergeFacts(
         protectionResult.reason instanceof Error
           ? protectionResult.reason.message.slice(0, 400)
           : String(protectionResult.reason),
-      missing: '读取目标分支规则（App 需要 Administration: read）',
+      missing:
+        '读取目标分支规则（传统保护需 Administration: read；规则集需 Pull requests/Contents: read）',
     };
   }
   if (checksResult.status === 'fulfilled') {
@@ -1415,6 +1447,8 @@ async function markOperation(
     message: string | null;
     response: unknown;
     lastCheckedAt: Date | null;
+    leaseToken: string | null;
+    leaseExpiresAt: Date | null;
     updatedAt: Date;
   }>,
 ): Promise<boolean> {
@@ -1695,6 +1729,8 @@ async function verifyAndMerge(
         message: queueMessage(queue.entry),
         response: queue.entry,
         lastCheckedAt: new Date(),
+        leaseToken: null,
+        leaseExpiresAt: null,
       });
       return;
     }
@@ -1718,7 +1754,64 @@ async function verifyAndMerge(
         } catch {
           confirmed = null;
         }
-        if (confirmed?.entry && confirmed.headSha === operation.expectedHeadSha) {
+        if (confirmed && confirmed.headSha !== operation.expectedHeadSha) {
+          if (confirmed.state === 'merged') {
+            let detail: GitHubPullRequestDetail | null = null;
+            try {
+              detail = await publisher.getPullRequestDetail(
+                repository.fullName,
+                operation.prNumber,
+              );
+            } catch {
+              detail = null;
+            }
+            if (detail && detail.headSha === confirmed.headSha) {
+              await recordExternalMerge(database, publication, detail);
+            } else {
+              await database
+                .update(organizationPublications)
+                .set({
+                  prState: 'merged',
+                  prHeadSha: confirmed.headSha,
+                  mergedSha: confirmed.mergeCommitSha,
+                  mergedAt: confirmed.mergedAt ? new Date(confirmed.mergedAt) : new Date(),
+                  updatedAt: new Date(),
+                })
+                .where(eq(organizationPublications.id, publication.id));
+            }
+          }
+          await failOperation(
+            database,
+            context,
+            `PR 已更新为 ${confirmed.headSha.slice(0, 7)}；成员批准的 head ${operation.expectedHeadSha.slice(0, 7)} 未被合并。`,
+            'superseded',
+          );
+          return;
+        }
+        if (confirmed?.state === 'merged') {
+          if (!confirmed.mergeCommitSha) {
+            await failOperation(
+              database,
+              context,
+              'GitHub 报告 PR 已合并，但未返回实际 squash 提交；无法记录回滚依据。',
+            );
+            return;
+          }
+          await markMerged(
+            database,
+            context,
+            {
+              ...facts.pull,
+              state: 'merged',
+              mergedAt: confirmed.mergedAt,
+              mergeCommitSha: confirmed.mergeCommitSha,
+            },
+            operation.mergedSha,
+            publisher.label,
+          );
+          return;
+        }
+        if (confirmed?.entry) {
           await markOperation(database, operation.id, context.leaseToken, {
             state: 'enqueued',
             enqueuedAt: new Date(),
@@ -1726,6 +1819,8 @@ async function verifyAndMerge(
             message: queueMessage(confirmed.entry),
             response: confirmed.entry,
             lastCheckedAt: new Date(),
+            leaseToken: null,
+            leaseExpiresAt: null,
           });
           return;
         }
@@ -1761,6 +1856,8 @@ async function verifyAndMerge(
       message: queueMessage(enqueued.entry),
       response: enqueued.entry ?? enqueued,
       lastCheckedAt: new Date(),
+      leaseToken: null,
+      leaseExpiresAt: null,
     });
     logger.info(
       {
@@ -1967,6 +2064,8 @@ async function pollEnqueued(
       message: queueMessage(queue.entry),
       response: queue.entry,
       lastCheckedAt: new Date(),
+      leaseToken: null,
+      leaseExpiresAt: null,
     });
     return;
   }

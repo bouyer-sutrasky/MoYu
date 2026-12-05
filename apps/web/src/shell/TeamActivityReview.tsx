@@ -277,7 +277,10 @@ export function TeamActivityReview({
             {eligibility.requiredChecks.items.length > 0 ? (
               <ul className={styles.checkList}>
                 {eligibility.requiredChecks.items.map((item) => (
-                  <li key={`${item.name}:${item.source}`} className={styles.checkItem}>
+                  <li
+                    key={`${item.name}:${item.source}:${item.ruleSource ?? ''}`}
+                    className={styles.checkItem}
+                  >
                     <span className={styles.checkName}>
                       {item.url ? (
                         <a href={item.url} target="_blank" rel="noreferrer">
@@ -286,6 +289,9 @@ export function TeamActivityReview({
                       ) : (
                         item.name
                       )}
+                      {item.ruleSource
+                        ? `（${item.ruleSource === 'classic' ? '传统保护' : '规则集'}）`
+                        : ''}
                     </span>
                     <span className={styles.checkState} data-state={item.state}>
                       {item.state === 'passed'
