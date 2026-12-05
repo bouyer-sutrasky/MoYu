@@ -1,4 +1,6 @@
 import { randomUUID } from 'node:crypto';
+import { createServer, type Server } from 'node:http';
+import type { AddressInfo } from 'node:net';
 
 import { eq } from 'drizzle-orm';
 import type { FastifyInstance } from 'fastify';
@@ -77,6 +79,8 @@ function fakePublisher(): FakePublisher {
 
 let testDatabase: TestDatabase;
 let harness: Harness;
+let supervisor: Server;
+let brokerReady = true;
 let firstPublishedRequestId = '';
 
 async function createSession(database: Database, ownerId: string): Promise<string> {
@@ -116,6 +120,25 @@ async function waitForPublication(
 }
 
 beforeAll(async () => {
+  supervisor = createServer((request, response) => {
+    if (request.url?.endsWith('/github/status')) {
+      response.writeHead(200, { 'content-type': 'application/json' });
+      response.end(
+        JSON.stringify({
+          data: {
+            mode: brokerReady ? 'broker' : 'personal',
+            brokerReady,
+            online: true,
+          },
+        }),
+      );
+      return;
+    }
+    response.writeHead(404, { 'content-type': 'application/json' });
+    response.end(JSON.stringify({ error: { message: 'not found' } }));
+  });
+  await new Promise<void>((resolve) => supervisor.listen(0, '127.0.0.1', resolve));
+  const supervisorUrl = `http://127.0.0.1:${(supervisor.address() as AddressInfo).port}`;
   testDatabase = await createTestDatabase();
   const database = testDatabase.db;
   await migrateAccounts(database);
@@ -149,6 +172,8 @@ beforeAll(async () => {
     AUTH_COOKIE_SECURE: 'false',
     WEBAUTHN_ORIGIN: 'http://localhost:3100',
     WEBAUTHN_RP_ID: 'localhost',
+    SUPERVISOR_URL: supervisorUrl,
+    SUPERVISOR_TOKEN: 'm5-test-supervisor-token-0123456789',
     LOG_LEVEL: 'error',
   });
   const app = buildApp({ config, database, publisher });
@@ -176,6 +201,7 @@ beforeAll(async () => {
 
 afterAll(async () => {
   await harness?.app.close();
+  await new Promise<void>((resolve) => supervisor?.close(() => resolve()));
   await testDatabase?.drop();
 });
 
@@ -535,5 +561,23 @@ describe('publishing a private requirement', () => {
     } finally {
       await unconfiguredApp.close();
     }
+  });
+  it('refuses publication until the runtime confirms broker credentials', async () => {
+    brokerReady = false;
+    const response = await harness.app.inject({
+      method: 'POST',
+      url: `/api/v1/organizations/${harness.organizationId}/publications`,
+      headers: { cookie: harness.cookiesByLogin.get('Xero-Blip')! },
+      payload: {
+        repositoryId: harness.repositoryId,
+        clientRequestId: `broker-pending-${randomUUID()}`,
+        title: '等待 Runtime 确认凭据',
+        body: '共享发布守卫',
+        baseBranch: 'main',
+      },
+    });
+    expect(response.statusCode).toBe(409);
+    expect(response.json().error.message).toMatch(/broker|凭据/);
+    brokerReady = true;
   });
 });

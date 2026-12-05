@@ -157,6 +157,9 @@ const environmentSchema = z
     GITHUB_APP_BROKER_SOCKET: z.string().min(1).optional(),
     GITHUB_APP_BROKER_TOKENS_FILE: z.string().min(1).optional(),
     GITHUB_APP_RUNTIME_HELPER: z.string().min(1).optional(),
+    /** Broker uid/gid own the mapping file; supervisor writes it atomically. */
+    GITHUB_APP_BROKER_UID: z.coerce.number().int().nonnegative().optional(),
+    GITHUB_APP_BROKER_GID: z.coerce.number().int().nonnegative().optional(),
     /**
      * The supervisor's `gh-agent` config directory, copied into every runtime
      * home. Defaults to `<dirname(DSH_HOME)>/.config/gh-agent`; an explicit
@@ -233,6 +236,8 @@ export interface SupervisorConfig {
   githubAppBrokerSocket?: string;
   githubAppBrokerTokensFile?: string;
   githubAppRuntimeHelper?: string;
+  githubAppBrokerUid?: number;
+  githubAppBrokerGid?: number;
   githubConfigDir?: string;
   githubAllowedUsers: string[];
   githubAccount: string;
@@ -362,6 +367,12 @@ export function loadSupervisorConfig(
       : {}),
     ...(data.GITHUB_APP_RUNTIME_HELPER
       ? { githubAppRuntimeHelper: resolve(data.GITHUB_APP_RUNTIME_HELPER) }
+      : {}),
+    ...(data.GITHUB_APP_BROKER_UID !== undefined
+      ? { githubAppBrokerUid: data.GITHUB_APP_BROKER_UID }
+      : {}),
+    ...(data.GITHUB_APP_BROKER_GID !== undefined
+      ? { githubAppBrokerGid: data.GITHUB_APP_BROKER_GID }
       : {}),
     ...(data.GITHUB_CONFIG_DIR ? { githubConfigDir: resolve(data.GITHUB_CONFIG_DIR) } : {}),
     githubAllowedUsers: data.GITHUB_ALLOWED_USERS.split(',')

@@ -8,13 +8,14 @@ import {
   rmSync,
   writeFileSync,
 } from 'node:fs';
+import { createServer as createHttpServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 
 import type { SupervisorConfig } from '../src/config';
-import { instanceProcessEnvironment, prepareInstance } from '../src/provision';
+import { instanceProcessEnvironment, prepareInstance, requestBrokerToken } from '../src/provision';
 
 const dynamicRepositoryId = '00000000-0000-4000-8000-000000000001';
 const secondDynamicRepositoryId = '00000000-0000-4000-8000-000000000002';
@@ -77,19 +78,33 @@ describe('runtime home provisioning', () => {
   }
 
   let configBroker: { socket: string; tokens: string; helper: string };
+  let brokerServer: ReturnType<typeof createHttpServer> | undefined;
+  let handshakes = 0;
 
   function writeBrokerFixture(): void {
     const helper = join(root, 'github-app-credential.mjs');
     writeFileSync(helper, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
-    writeFileSync(join(root, 'broker.sock'), '');
-    writeFileSync(join(root, 'broker-tokens.json'), JSON.stringify({ legacy: 'other/repo' }), {
-      mode: 0o600,
+    const tokens = join(root, 'broker-tokens.json');
+    writeFileSync(tokens, JSON.stringify({ legacy: 'other/repo' }), { mode: 0o600 });
+    brokerServer = createHttpServer((request, response) => {
+      const supplied = (request.headers.authorization ?? '').replace(/^Bearer\s+/i, '');
+      const allowed = JSON.parse(readFileSync(tokens, 'utf8')) as Record<string, string>;
+      const repo = allowed[supplied];
+      if (request.url !== '/token' || !repo) {
+        response.writeHead(401, { 'content-type': 'application/json' });
+        response.end(JSON.stringify({ error: 'invalid token' }));
+        return;
+      }
+      handshakes += 1;
+      response.writeHead(200, { 'content-type': 'application/json' });
+      response.end(JSON.stringify({ token: `scoped-${repo}`, expiresAt: Date.now() + 3_600_000 }));
     });
     configBroker = {
       socket: join(root, 'broker.sock'),
-      tokens: join(root, 'broker-tokens.json'),
+      tokens,
       helper,
     };
+    brokerServer.listen(configBroker.socket);
   }
 
   beforeAll(() => {
@@ -187,6 +202,7 @@ describe('runtime home provisioning', () => {
   });
 
   afterAll(() => {
+    brokerServer?.close();
     rmSync(root, { recursive: true, force: true });
   });
 
@@ -278,6 +294,27 @@ describe('runtime home provisioning', () => {
     )![0];
     expect(env).toContain(`MOYU_GITHUB_BROKER_TOKEN=${token}`);
     expect(env).toContain(`GIT_CONFIG_VALUE_1=${join(home, 'bin', 'git-credential-moyu-app')}`);
+    expect(handshakes).toBeGreaterThan(0);
+    const refreshed = await requestBrokerToken(
+      configBroker.socket,
+      token,
+      'bouyer-sutrasky/shared-one',
+    );
+    expect(refreshed).toBe('scoped-bouyer-sutrasky/shared-one');
+  });
+
+  it('rejects a regular file that is not a Unix broker socket', async () => {
+    const notSocket = join(root, 'not-a-socket');
+    writeFileSync(notSocket, '');
+    const broken = {
+      ...config,
+      githubAppBrokerSocket: notSocket,
+      githubAppBrokerTokensFile: configBroker.tokens,
+      githubAppRuntimeHelper: configBroker.helper,
+    } as SupervisorConfig;
+    await expect(prepareInstance(broken, store as never, sharedRepositoryId)).rejects.toThrow(
+      /not a socket/,
+    );
   });
 
   it('blocks a shared repository when the broker socket is unavailable', async () => {

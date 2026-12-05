@@ -27,6 +27,7 @@ import {
 
 import type { AuthContext } from '../auth/sessions';
 import type { ApiConfig } from '../config';
+import { createSupervisorClient } from '../runtime/supervisor';
 import { appendEvent, type DatabaseTransaction } from '../events/append';
 import { GitHubPublishError, type GitHubIssue, type GitHubPublisher } from '../github/publish';
 import { ApiProblem } from '../lib/errors';
@@ -292,6 +293,15 @@ export async function createPublication(
   }
   if (repository.deletionState !== 'none') {
     throw ApiProblem.conflict('共享仓库正在移除或已移除，不能发布');
+  }
+  const supervisor = createSupervisorClient(dependencies.config);
+  if (supervisor) {
+    const credentials = await supervisor.githubCredentialStatus(repository.id);
+    if (!credentials.brokerReady) {
+      throw ApiProblem.conflict(
+        'Runtime 尚未确认 GitHub App broker 凭据；发布保持关闭，等待实例完成受控切换',
+      );
+    }
   }
   await assertSourceConversation(
     database,

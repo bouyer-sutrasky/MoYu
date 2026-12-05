@@ -13,12 +13,14 @@ import {
   readFileSync,
   readdirSync,
   renameSync,
+  statSync,
   rmSync,
   symlinkSync,
   unlinkSync,
   writeFileSync,
   writeSync,
 } from 'node:fs';
+import { request as httpRequest } from 'node:http';
 import { dirname, join, resolve, sep } from 'node:path';
 
 import type { SupervisorConfig } from './config';
@@ -522,7 +524,7 @@ export async function prepareInstance(
   const shared = repository.organizationId !== null;
   const identity = prepareRuntimeIdentity(config, profile, profileDir, pinned, shared);
   const sharedGithub = shared
-    ? prepareSharedGithubAccess(
+    ? await prepareSharedGithubAccess(
         config,
         repository,
         identity.runtimeHome,
@@ -603,6 +605,57 @@ export async function prepareInstance(
   };
 }
 
+/** Performs the real broker handshake; a path that merely exists is not enough. */
+export function requestBrokerToken(
+  socketPath: string,
+  clientToken: string,
+  repository: string,
+  timeoutMs = 5_000,
+): Promise<string> {
+  return new Promise((resolvePromise, reject) => {
+    const body = JSON.stringify({ repository });
+    const req = httpRequest(
+      {
+        socketPath,
+        path: '/token',
+        method: 'POST',
+        headers: {
+          authorization: `Bearer ${clientToken}`,
+          'content-type': 'application/json',
+          'content-length': Buffer.byteLength(body),
+        },
+        timeout: timeoutMs,
+      },
+      (res) => {
+        const chunks: Buffer[] = [];
+        res.on('data', (chunk: Buffer) => chunks.push(chunk));
+        res.on('end', () => {
+          try {
+            const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}') as {
+              token?: string;
+              error?: string;
+            };
+            if (res.statusCode !== 200 || typeof parsed.token !== 'string') {
+              reject(
+                new Error(
+                  `broker handshake failed (${res.statusCode}): ${parsed.error ?? 'no token'}`,
+                ),
+              );
+              return;
+            }
+            resolvePromise(parsed.token);
+          } catch (error) {
+            reject(error instanceof Error ? error : new Error(String(error)));
+          }
+        });
+      },
+    );
+    req.on('timeout', () => req.destroy(new Error('broker handshake timed out')));
+    req.on('error', reject);
+    req.end(body);
+  });
+}
+
 interface SharedGithubAccess {
   githubCli: string;
   env: Record<string, string>;
@@ -615,14 +668,14 @@ interface SharedGithubAccess {
  * Throwing here aborts preparation, so a shared repository cannot start with
  * personal credentials or without a reachable broker.
  */
-function prepareSharedGithubAccess(
+async function prepareSharedGithubAccess(
   config: SupervisorConfig,
   repository: RepositoryRow,
   home: string,
   privileged: boolean,
   uid?: number,
   gid?: number,
-): SharedGithubAccess {
+): Promise<SharedGithubAccess> {
   const socket = config.githubAppBrokerSocket;
   const tokensFile = config.githubAppBrokerTokensFile;
   const helper = config.githubAppRuntimeHelper;
@@ -631,9 +684,9 @@ function prepareSharedGithubAccess(
       'Shared repositories require GITHUB_APP_BROKER_SOCKET, GITHUB_APP_BROKER_TOKENS_FILE and GITHUB_APP_RUNTIME_HELPER; refusing to start with personal GitHub credentials.',
     );
   }
-  if (!existsSync(socket)) {
+  if (!existsSync(socket) || !statSync(socket).isSocket()) {
     throw new Error(
-      `The GitHub App broker socket is missing at ${socket}; shared repository publishing is blocked until the broker is running.`,
+      `The GitHub App broker socket is missing or not a socket at ${socket}; shared repository publishing is blocked until the broker is running.`,
     );
   }
   if (!existsSync(helper) || (lstatSync(helper).mode & 0o111) === 0) {
@@ -675,8 +728,17 @@ function prepareSharedGithubAccess(
   mkdirSync(dirname(tokensFile), { recursive: true, mode: 0o750 });
   const temporary = `${tokensFile}.${process.pid}.tmp`;
   writeFileSync(temporary, `${JSON.stringify(tokens, null, 2)}\n`, { mode: 0o640 });
+  if (config.githubAppBrokerUid !== undefined || config.githubAppBrokerGid !== undefined) {
+    chownSync(temporary, config.githubAppBrokerUid ?? -1, config.githubAppBrokerGid ?? -1);
+  }
   renameSync(temporary, tokensFile);
   chmodSync(tokensFile, 0o640);
+  if (config.githubAppBrokerUid !== undefined || config.githubAppBrokerGid !== undefined) {
+    chownSync(tokensFile, config.githubAppBrokerUid ?? -1, config.githubAppBrokerGid ?? -1);
+  }
+
+  // Do not expose the repository to the broker until a real request works.
+  await requestBrokerToken(socket, token, repository.fullName);
 
   return {
     githubCli: join(binDir, 'gh'),

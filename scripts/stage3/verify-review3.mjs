@@ -67,7 +67,7 @@ const context = await browser.newContext({
 });
 const page = await context.newPage();
 page.setDefaultTimeout(20000);
-await login(page, 'Rikkanary');
+await login(page, 'IceLindesy666');
 const baseline = issues().length;
 
 // 1. Lost response -> refresh -> reconcile -> Close -> a normal new direct publish.
@@ -122,10 +122,18 @@ assert.notEqual(
 );
 await page.screenshot({ path: path.join(outDir, 'review3-second-publish-light.png') });
 
-// A failed recovery must not re-query on every render: only the initial lookup
-// is expected for this request id.
+// A real failed row with the same client request id: the refreshed dialog must
+// show the recovered failure and perform only the initial lookup, not a loop.
+const failedContext = await browser.newContext({
+  viewport: { width: 1440, height: 900 },
+  colorScheme: 'light',
+  locale: 'zh-CN',
+});
+const failedPage = await failedContext.newPage();
+failedPage.setDefaultTimeout(20000);
+await login(failedPage, 'Rikkanary');
 let reconcileQueries = 0;
-await page.route('**/api/v1/publications*', async (route) => {
+await failedPage.route('**/api/v1/publications*', async (route) => {
   if (new URL(route.request().url()).searchParams.has('clientRequestId')) {
     reconcileQueries += 1;
   }
@@ -133,7 +141,7 @@ await page.route('**/api/v1/publications*', async (route) => {
 });
 const failedRequestId = 'review3-failed-request';
 const failedKey = `moyu:publication-request:v1:${ownerId}:${repositoryId}:direct`;
-await page.evaluate(({ key, record }) => localStorage.setItem(key, JSON.stringify(record)), {
+await failedPage.evaluate(({ key, record }) => localStorage.setItem(key, JSON.stringify(record)), {
   key: failedKey,
   record: {
     clientRequestId: failedRequestId,
@@ -148,14 +156,17 @@ await page.evaluate(({ key, record }) => localStorage.setItem(key, JSON.stringif
     updatedAt: new Date().toISOString(),
   },
 });
-await page.reload({ waitUntil: 'domcontentloaded' });
-await page.waitForTimeout(1000);
-await enterWork(page);
-await openPreview(page, '第三轮-C 失败记录', '失败记录用于断言查回频率。');
-await page.waitForTimeout(3000);
+await failedPage.reload({ waitUntil: 'domcontentloaded' });
+await failedPage.waitForTimeout(1000);
+await enterWork(failedPage);
+await openPreview(failedPage, '第三轮-C 失败记录', '失败记录用于断言查回频率。');
+const failedDialog = failedPage.locator('[data-testid=publication-dialog]');
+await failedDialog.getByText(/失败/).first().waitFor({ state: 'visible', timeout: 20000 });
+assert.ok(reconcileQueries >= 1, 'the failed request is looked up once');
+await failedPage.waitForTimeout(3000);
 assert.ok(reconcileQueries >= 1, 'the failed request is looked up once');
 assert.ok(reconcileQueries <= 2, `reconcile ran ${reconcileQueries} times, expected at most 2`);
-await page.screenshot({ path: path.join(outDir, 'review3-failed-reconcile-light.png') });
+await failedPage.screenshot({ path: path.join(outDir, 'review3-failed-reconcile-light.png') });
 
 // 2. Slow discussion draft: controls stay disabled, the full agreed body loads,
 // and a manual edit survives close/reopen.

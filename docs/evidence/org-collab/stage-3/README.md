@@ -130,7 +130,8 @@ deliveries: 1 行（任务首条消息已排队）
 
 ## 第四轮返修浏览器回归（2026-12-05）
 
-- 失败记录恢复的查回只发生一次：`review3-failed-reconcile-light.png`。浏览器统计带
-  `clientRequestId` 的 `GET /publications`，断言 1–2 次（回归时会连续查询，断言失败）。
+- 失败记录恢复：真实 failed 行 + 同一 clientRequestId 的 localStorage；界面断言显示已查回的
+  失败状态，浏览器统计带 `clientRequestId` 的 `GET /publications` 1–2 次（回归时会连续查询）。
+  截图 `review4/review3-failed-reconcile-light.png`。
 - 完整流程（丢回包/刷新/查回/关闭/第二条/慢草稿）继续由 `verify-review3.mjs` 断言；
   本轮证据目录 `review4/`。

@@ -50,6 +50,13 @@ export interface SupervisorInstance {
   updatedAt: string;
 }
 
+export interface SupervisorGithubCredentialStatus {
+  mode: 'broker' | 'personal' | 'unconfigured';
+  brokerReady: boolean;
+  online: boolean;
+  error?: string;
+}
+
 export interface SupervisorRepositoryRemoval {
   removed: boolean;
   alreadyRemoved: boolean;
@@ -59,6 +66,8 @@ export interface SupervisorRepositoryRemoval {
 
 export interface SupervisorClient {
   prepare(repositoryId: string): Promise<SupervisorInstance>;
+  switchGithubCredentials(repositoryId: string): Promise<SupervisorInstance>;
+  githubCredentialStatus(repositoryId: string): Promise<SupervisorGithubCredentialStatus>;
   /** Repository-level retry/refresh of the reusable Git copy. */
   prepareGit(repositoryId: string): Promise<SupervisorInstance>;
   /** Stop the instance and delete its local profile, state, Git copy and credentials. */
@@ -339,6 +348,10 @@ export function createSupervisorClient(config: ApiConfig): SupervisorClient | nu
       }
     },
     prepare: (repositoryId) => request(`/control/v1/instances/${repositoryId}/prepare`, 'POST', {}),
+    switchGithubCredentials: (repositoryId) =>
+      request(`/control/v1/instances/${repositoryId}/github/switch`, 'POST', {}, 120_000),
+    githubCredentialStatus: (repositoryId) =>
+      request(`/control/v1/instances/${repositoryId}/github/status`, 'GET', undefined, 15_000),
     prepareGit: (repositoryId) =>
       request(`/control/v1/instances/${repositoryId}/git/prepare`, 'POST', {}),
     remove: (repositoryId) =>

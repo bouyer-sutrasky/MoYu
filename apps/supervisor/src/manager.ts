@@ -43,8 +43,10 @@ import { removeRepositoryPaths, repositoryRemovalPaths } from './removal';
 import {
   instanceLogPath,
   instanceProcessEnvironment,
+  parseEnvFile,
   pathExists,
   prepareInstance,
+  requestBrokerToken,
   type PreparedInstance,
 } from './provision';
 import {
@@ -127,6 +129,13 @@ export interface SleepResult {
   accepted: boolean;
   duplicate: boolean;
   instance: InstanceRow;
+}
+
+export interface GithubCredentialStatus {
+  mode: 'broker' | 'personal' | 'unconfigured';
+  brokerReady: boolean;
+  online: boolean;
+  error?: string;
 }
 
 export interface WakeResult {
@@ -719,6 +728,87 @@ export class InstanceManager {
       if (!instance) throw new Error('Instance row was not created');
       return instance;
     });
+  }
+
+  /**
+   * Reconciles an online personal instance with a repository that just became
+   * shared. The process is stopped, the runtime home is re-provisioned with the
+   * broker CLI/env, and a fresh start is queued. Publishing stays closed until
+   * githubCredentialStatus confirms the broker handshake.
+   */
+  async switchGithubCredentials(repositoryId: string): Promise<InstanceRow> {
+    return this.withLock(async () => {
+      const repository = await this.store.getRepository(repositoryId);
+      if (!repository) throw Object.assign(new Error('Repository not found'), { statusCode: 404 });
+      if (repository.organizationId === null) {
+        throw Object.assign(new Error('该仓库不是组织共享仓库'), { statusCode: 409 });
+      }
+      const instance = await this.store.getInstance(repositoryId);
+      if (instance && ['online', 'starting', 'stopping'].includes(instance.state)) {
+        const stopped = await this.stopInstance(instance, 'github_credentials_changed', null);
+        if (!stopped) {
+          throw Object.assign(new Error('实例尚未完全停止；稍后重试共享模式切换'), {
+            statusCode: 409,
+          });
+        }
+      }
+      await prepareInstance(this.config, this.store, repositoryId);
+      const now = new Date();
+      await this.store.updateInstance(repositoryId, {
+        desiredState: 'online',
+        wakeRequestedAt: now,
+        activationRequestedAt: now,
+        reasonCode: 'wake_queued',
+        reasonDetail: null,
+        waitingFor: 'capacity',
+        errorCode: null,
+        errorDetail: null,
+      });
+      void this.tick().catch(() => undefined);
+      const next = await this.store.getInstance(repositoryId);
+      if (!next) throw new Error('Instance row was not created');
+      return next;
+    });
+  }
+
+  /** Reads the instance env and performs a real broker handshake. */
+  async githubCredentialStatus(repositoryId: string): Promise<GithubCredentialStatus> {
+    const repository = await this.store.getRepository(repositoryId);
+    if (!repository) throw Object.assign(new Error('Repository not found'), { statusCode: 404 });
+    const instance = await this.store.getInstance(repositoryId);
+    const online = instance?.state === 'online';
+    if (repository.organizationId === null) {
+      return { mode: 'personal', brokerReady: false, online };
+    }
+    const envFile = join(this.config.instanceEnvDir, `${repositoryId}.env`);
+    if (!pathExists(envFile)) return { mode: 'unconfigured', brokerReady: false, online };
+    let env: Record<string, string>;
+    try {
+      env = parseEnvFile(envFile);
+    } catch (error) {
+      return {
+        mode: 'unconfigured',
+        brokerReady: false,
+        online,
+        error: error instanceof Error ? error.message.slice(0, 300) : String(error),
+      };
+    }
+    const socket = env.MOYU_GITHUB_BROKER_SOCKET;
+    const token = env.MOYU_GITHUB_BROKER_TOKEN;
+    if (!socket || !token) {
+      return { mode: 'personal', brokerReady: false, online };
+    }
+    try {
+      await requestBrokerToken(socket, token, repository.fullName);
+      return { mode: 'broker', brokerReady: true, online };
+    } catch (error) {
+      return {
+        mode: 'broker',
+        brokerReady: false,
+        online,
+        error: error instanceof Error ? error.message.slice(0, 300) : String(error),
+      };
+    }
   }
 
   async wake(repositoryId: string, input: WakeInput): Promise<WakeResult> {

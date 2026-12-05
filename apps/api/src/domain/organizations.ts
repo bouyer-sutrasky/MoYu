@@ -26,6 +26,7 @@ import { readOrganizationRepositoryBinding } from '../github/repositories';
 import { decodeCursorValue, encodeCursorValue } from '../lib/cursor';
 import { ApiProblem } from '../lib/errors';
 import { resolveBridgeCredentials } from '../runtime/bridge';
+import { createSupervisorClient } from '../runtime/supervisor';
 import { ensureConfiguredRepository } from './repositories';
 
 const ACTIVITY_PAGE_DEFAULT = 30;
@@ -168,6 +169,8 @@ export async function bindOrganizationRepository(
   }
 
   const binding = await readOrganizationRepositoryBinding(config, fullName);
+  let boundRepositoryId: string | null = null;
+  let switchedFromPersonal = false;
 
   await database.transaction(async (transaction) => {
     const [locked] = await transaction
@@ -227,6 +230,8 @@ export async function bindOrganizationRepository(
         throw ApiProblem.conflict('仓库名对应的 GitHub 数字 ID 与本地记录不一致');
       }
       await confirmRuntimeSharedMode(config, existing);
+      boundRepositoryId = existing.id;
+      switchedFromPersonal = existing.organizationId === null;
       await transaction
         .update(repositories)
         .set({
@@ -265,6 +270,40 @@ export async function bindOrganizationRepository(
   // ready for the later publishing stage without inventing a second instance.
   if (config.bridgeRepository?.toLowerCase() === binding.fullName.toLowerCase()) {
     await ensureConfiguredRepository(database, config);
+  }
+
+  // A live personal instance must stop and re-provision before the first shared
+  // task is allowed to run; publishing stays closed until the broker handshake
+  // succeeds. Without a supervisor the bounded single-runtime path is unchanged.
+  if (switchedFromPersonal && boundRepositoryId) {
+    const supervisor = createSupervisorClient(config);
+    if (supervisor) {
+      try {
+        await supervisor.switchGithubCredentials(boundRepositoryId);
+        let ready = false;
+        for (let attempt = 0; attempt < 60; attempt += 1) {
+          const status = await supervisor.githubCredentialStatus(boundRepositoryId);
+          if (status.brokerReady) {
+            ready = true;
+            break;
+          }
+          await new Promise((resolve) => setTimeout(resolve, 500));
+        }
+        if (!ready) {
+          throw new Error('Runtime 在等待时间内未确认机器人凭据');
+        }
+      } catch (error) {
+        await database
+          .update(repositories)
+          .set({ organizationId: null, updatedAt: new Date() })
+          .where(eq(repositories.id, boundRepositoryId));
+        throw ApiProblem.conflict(
+          `共享仓库已停止旧实例，但无法确认机器人凭据，成员访问保持关闭：${
+            error instanceof Error ? error.message.slice(0, 300) : String(error)
+          }`,
+        );
+      }
+    }
   }
 
   const refreshed = await findOrganizationForMember(database, organizationId, auth.owner.id);
