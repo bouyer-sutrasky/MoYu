@@ -107,11 +107,11 @@ psql "$DATABASE_URL" -v ON_ERROR_STOP=1 \
 | --- | --- |
 | `pnpm check` | 通过（lint、format、typecheck、全部 unit tests） |
 | `pnpm build` | 通过（contracts/db/web/api/dispatcher/supervisor） |
-| `TEST_DATABASE_ADMIN_URL=... pnpm test:integration`（真实 PostgreSQL） | 通过：db 21 文件/75 测试、API 25 文件/224 测试、dispatcher 22 文件/131 通过 + 1 跳过、supervisor 1 文件/4 测试 |
+| `TEST_DATABASE_ADMIN_URL=... pnpm test:integration`（真实 PostgreSQL） | 通过：db 21 文件/75 测试、API 25 文件/226 测试、dispatcher 22 文件/131 通过 + 1 跳过、supervisor 1 文件/4 测试 |
 | `pnpm --filter @moyu/api exec vitest run test/merge-eligibility.test.ts` | 26/26 通过 |
 | `pnpm --filter @moyu/api exec vitest run test/merge-graphql-schema.test.ts` | 5/5 通过（对照官方 schema 抽取的 fixture 校验实际发送的查询与 mutation） |
 | `pnpm --filter @moyu/api exec vitest run test/publish-app.test.ts` | 9/9 通过（规则分页叠加、后续页 404、Check Runs/Statuses/reviews 分页及读取失败） |
-| `pnpm --filter @moyu/api exec vitest run test/integration/merges.integration.test.ts` | 29/29 通过（含 A→B 外部合并、CI 来源/结论/最新 rerun、经典保护+ruleset 叠加、真实队列入队/合并/出队重试、队列合并方式、双 worker 租约、慢响应租约、轮询释放租约、队列读取异常恢复、租约过期接管、跨 PR 幂等键、重试竞争、入队重试上限与丢响应/已合入核对，以及原有失败 CI/缺审批/冲突/超时/权限/成员越权） |
+| `pnpm --filter @moyu/api exec vitest run test/integration/merges.integration.test.ts` | 31/31 通过（含 A→B 外部合并、CI 来源/结论/最新 rerun、经典保护+ruleset 叠加、真实队列入队/合并/出队重试、队列合并方式、双 worker 租约、慢响应租约、轮询释放租约、队列读取异常恢复、租约过期接管、跨 PR 幂等键、重试竞争、入队重试上限与丢响应/已合入核对，以及原有失败 CI/缺审批/冲突/超时/权限/成员越权） |
 | `pnpm --filter @moyu/db exec vitest run test/integration/rollback-0031.integration.test.ts` | 3/3 通过 |
 | 隔离浏览器验收 `node scripts/stage4/e2e.mjs` | 通过；结果见 `docs/evidence/org-collab/stage-4/after-e2e-result.json` |
 
@@ -132,6 +132,12 @@ psql "$DATABASE_URL" -v ON_ERROR_STOP=1 \
 - 需要在该仓库制造失败与通过的 CI、设置必需检查/审批/冲突，并实际启用或不启用 merge
   queue 各验证一次；用真实 PR 复核 GitHub 合并作者与落地 SHA。
 - 真实设备 Passkey 未在本阶段新增；沿用阶段 1 的既有验收。
+
+## 第八轮复审返修
+
+- 已确认合入的审计补读移到任何 GraphQL 队列查询之前，直接读 REST PR 详情；GraphQL 403/429
+  不再阻塞补齐 SHA、时间与执行者，且不会再次 PUT。
+- 时间线改用共享审查事件（含普通评论），合并资格仍只按审批决定计数。
 
 ## 第七轮复审返修
 

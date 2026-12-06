@@ -271,6 +271,8 @@ export function assessMergeEligibility(input: {
 }): {
   eligibility: MergeEligibility;
   reviewers: ActivityReviewData['reviewers'];
+  /** Every review event, including plain comments, for the timeline. */
+  timelineReviews: ActivityReviewData['reviewers'];
   missing: string[];
 } {
   const reasons: MergeReason[] = [];
@@ -302,6 +304,7 @@ export function assessMergeEligibility(input: {
         reasons,
       },
       reviewers,
+      timelineReviews: [],
       missing,
     };
   }
@@ -486,6 +489,27 @@ export function assessMergeEligibility(input: {
       reasons,
     },
     reviewers,
+    timelineReviews: input.reviews
+      ? input.reviews
+          .filter((review) => review.submittedAt !== null && review.state !== 'PENDING')
+          .map((review) => ({
+            loginName: review.login,
+            state:
+              review.state === 'APPROVED'
+                ? ('approved' as const)
+                : review.state === 'CHANGES_REQUESTED'
+                  ? ('changes_requested' as const)
+                  : review.state === 'DISMISSED'
+                    ? ('dismissed' as const)
+                    : ('commented' as const),
+            submittedAt: review.submittedAt,
+            stale:
+              Boolean(input.protection?.dismissStaleReviews) &&
+              review.commitId !== null &&
+              Boolean(input.pull) &&
+              review.commitId !== input.pull?.headSha,
+          }))
+      : [],
     missing,
   };
 }
@@ -1135,7 +1159,7 @@ export async function loadActivityReview(
       pull: storedPullRequest(updated, repository),
       operation,
       operationRequestedBy: operationRequester,
-      reviewers: assessed.reviewers,
+      reviewers: assessed.timelineReviews,
     }),
     operation: operation
       ? operationToContract(operation, operationRequester ?? source, source)
@@ -2102,6 +2126,12 @@ async function pollEnqueued(
 ): Promise<void> {
   const { database } = dependencies;
   const { operation, publication, repository } = context;
+  // A remotely confirmed merge is one-way and must not depend on the GraphQL
+  // queue endpoint: backfill from the REST PR detail before any queue read.
+  if (hasConfirmedRemoteMerge(operation)) {
+    await backfillMergedAudit(database, publisher, context);
+    return;
+  }
   let queue: GitHubPullRequestQueueState;
   try {
     queue = await publisher.getPullRequestQueueState(repository.fullName, operation.prNumber);
@@ -2113,13 +2143,6 @@ async function pollEnqueued(
       leaseToken: null,
       leaseExpiresAt: null,
     });
-    return;
-  }
-
-  // A remotely confirmed merge is one-way: a stale open/no-entry read must
-  // never turn it into dequeued, and only the audit backfill may complete it.
-  if (hasConfirmedRemoteMerge(operation)) {
-    await backfillMergedAudit(database, publisher, context);
     return;
   }
 

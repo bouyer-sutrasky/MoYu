@@ -605,6 +605,56 @@ describe('shared PR review and merge', () => {
     );
   });
 
+  it('keeps plain review comments in the timeline without counting them as approvals', async () => {
+    const cookie = harness.cookies.get('Rikkanary') ?? '';
+    harness.publisher.reviews = [
+      {
+        id: 1,
+        login: 'IceLindesy666',
+        userId: 11,
+        state: 'COMMENTED',
+        submittedAt: '2026-12-05T10:05:00.000Z',
+        commitId: HEAD_A,
+      },
+    ];
+    const commented = await review(cookie);
+    expect(commented.data?.eligibility.approvals.approved).toBe(0);
+    expect(commented.data?.eligibility.eligible).toBe(false);
+    expect(
+      commented.data?.timeline.some(
+        (entry) => entry.kind === 'review' && entry.label === '留下审查意见',
+      ),
+    ).toBe(true);
+
+    // Approval first, then a plain comment: the approval still counts and the
+    // comment still appears in the timeline.
+    harness.publisher.reviews = [
+      {
+        id: 1,
+        login: 'Rikkanary',
+        userId: 10,
+        state: 'APPROVED',
+        submittedAt: '2026-12-05T10:10:00.000Z',
+        commitId: HEAD_A,
+      },
+      {
+        id: 2,
+        login: 'Rikkanary',
+        userId: 10,
+        state: 'COMMENTED',
+        submittedAt: '2026-12-05T10:20:00.000Z',
+        commitId: HEAD_A,
+      },
+    ];
+    const approved = await review(cookie);
+    expect(approved.data?.eligibility.approvals.approved).toBe(1);
+    expect(approved.data?.eligibility.eligible).toBe(true);
+    const reviewEntries = approved.data?.timeline.filter((entry) => entry.kind === 'review') ?? [];
+    expect(reviewEntries.map((entry) => entry.label)).toEqual(
+      expect.arrayContaining(['批准了改动', '留下审查意见']),
+    );
+  });
+
   it('keeps merge disabled on failed checks and rejects a direct API call without recording an operation', async () => {
     harness.publisher.checkMode = 'failed';
     const cookie = harness.cookies.get('Rikkanary') ?? '';
@@ -1623,6 +1673,46 @@ describe('shared PR review and merge', () => {
     expect(merged?.mergedSha).toBe(MERGED_SHA);
     expect(merged?.executionLogin).toBe('moyu-publisher[bot]');
     expect(merged?.executionId).toBe(9001);
+    expect(harness.publisher.mergeCalls).toHaveLength(1);
+  });
+
+  it('backfills a confirmed merge from REST even when the GraphQL queue read fails', async () => {
+    const cookie = harness.cookies.get('Rikkanary') ?? '';
+    expect((await requestMerge(cookie, { headSha: HEAD_A })).statusCode).toBe(202);
+    harness.publisher.detailUnavailableOnRead = harness.publisher.detailReads + 2;
+    await processPublicationMergeOperations(
+      { config: harness.config, database: harness.database, publisher: harness.publisher },
+      logger,
+    );
+    const [pending] = await operations();
+    expect(pending?.state).toBe('enqueued');
+    expect(harness.publisher.mergeCalls).toHaveLength(1);
+
+    // GraphQL is unavailable; REST detail is readable again.
+    harness.publisher.queueStateError = new GitHubPublishError('HTTP 403', {
+      status: 403,
+      retryable: false,
+    });
+    harness.publisher.merged = true;
+    harness.publisher.mergedSha = MERGED_SHA;
+    harness.publisher.queueStateCalls = 0;
+    await harness.database
+      .update(publicationMergeOperations)
+      .set({ lastCheckedAt: new Date(Date.now() - 10_000) })
+      .where(eq(publicationMergeOperations.id, pending!.id));
+    await waitFor(async () => {
+      await processPublicationMergeOperations(
+        { config: harness.config, database: harness.database, publisher: harness.publisher },
+        logger,
+      );
+      const [row] = await operations();
+      return row?.state === 'merged';
+    });
+    const [merged] = await operations();
+    expect(merged?.mergedSha).toBe(MERGED_SHA);
+    expect(merged?.executionLogin).toBe('moyu-publisher[bot]');
+    expect(merged?.executionId).toBe(9001);
+    expect(harness.publisher.queueStateCalls).toBe(0);
     expect(harness.publisher.mergeCalls).toHaveLength(1);
   });
 
