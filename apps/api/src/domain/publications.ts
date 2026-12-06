@@ -29,10 +29,16 @@ import type { AuthContext } from '../auth/sessions';
 import type { ApiConfig } from '../config';
 import { createSupervisorClient } from '../runtime/supervisor';
 import { appendEvent, type DatabaseTransaction } from '../events/append';
-import { GitHubPublishError, type GitHubIssue, type GitHubPublisher } from '../github/publish';
+import {
+  GitHubPublishError,
+  type GitHubIssue,
+  type GitHubPullRequest,
+  type GitHubPublisher,
+} from '../github/publish';
 import { ApiProblem } from '../lib/errors';
 import { isUniqueViolation } from '../lib/pg';
 import { requestWake } from './instances';
+import { requiredChecksSummary } from './merges';
 import { findOrganizationBoundRepository, requireOrganizationMember } from './organizations';
 
 /** A publishing row is retried after this long, so one crash cannot park it forever. */
@@ -822,27 +828,72 @@ export async function reconcilePublishedPullRequests(
     const number = row.publication.prNumber;
     if (number === null) continue;
     try {
-      const pull = await publisher.getPullRequest(row.repository.fullName, number);
+      const detailed =
+        typeof publisher.getPullRequestDetail === 'function'
+          ? await publisher.getPullRequestDetail(row.repository.fullName, number)
+          : await publisher.getPullRequest(row.repository.fullName, number);
+      const pull = detailed;
+      let checksState = row.publication.checksState as 'pending' | 'passed' | 'failed' | 'unknown';
+      if (
+        row.publication.prState === 'open' &&
+        typeof publisher.getBranchProtection === 'function' &&
+        typeof publisher.getCommitChecks === 'function'
+      ) {
+        const [protectionResult, checksResult] = await Promise.allSettled([
+          publisher.getBranchProtection(
+            row.repository.fullName,
+            (pull as { baseBranch?: string }).baseBranch || row.repository.defaultBranch,
+          ),
+          publisher.getCommitChecks(row.repository.fullName, pull.headSha),
+        ]);
+        if (protectionResult.status === 'fulfilled' && checksResult.status === 'fulfilled') {
+          const summary = requiredChecksSummary(protectionResult.value, checksResult.value);
+          if (summary.configured) checksState = summary.state;
+        }
+      }
       // Polling must not look like a team-activity change: only a real GitHub
-      // state/head/author change touches `updated_at` and reorders the feed.
+      // state/head/author/checks change touches `updated_at` and reorders the feed.
       if (
         row.publication.prId === pull.id &&
         row.publication.prHeadSha === pull.headSha &&
         row.publication.prState === pull.state &&
-        row.publication.prAuthorId === pull.authorId
+        row.publication.prAuthorId === pull.authorId &&
+        row.publication.checksState === checksState
       ) {
         continue;
       }
       await database.transaction(async (transaction) => {
+        const detail = pull as GitHubPullRequest & {
+          baseBranch?: string;
+          mergeable?: boolean | null;
+          mergeStateStatus?: string | null;
+          mergeCommitSha?: string | null;
+          mergedAt?: string | null;
+        };
         await transaction
           .update(organizationPublications)
           .set({
             prId: pull.id,
             prUrl: pull.url,
             prHeadSha: pull.headSha,
+            prBaseBranch: detail.baseBranch ?? row.publication.prBaseBranch,
+            prMergeable:
+              detail.mergeable === undefined ? row.publication.prMergeable : detail.mergeable,
+            prMergeStateStatus:
+              detail.mergeStateStatus === undefined
+                ? row.publication.prMergeStateStatus
+                : detail.mergeStateStatus,
             prState: pull.state,
             prAuthorLogin: pull.authorLogin,
             prAuthorId: pull.authorId,
+            checksState,
+            checksCheckedAt: new Date(),
+            ...(pull.state === 'merged'
+              ? {
+                  mergedSha: detail.mergeCommitSha ?? row.publication.mergedSha,
+                  mergedAt: detail.mergedAt ? new Date(detail.mergedAt) : row.publication.mergedAt,
+                }
+              : {}),
             updatedAt: new Date(),
           })
           .where(eq(organizationPublications.id, row.publication.id));

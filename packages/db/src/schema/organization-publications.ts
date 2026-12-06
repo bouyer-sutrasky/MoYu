@@ -1,6 +1,7 @@
 import { sql } from 'drizzle-orm';
 import {
   bigint,
+  boolean,
   check,
   index,
   integer,
@@ -47,6 +48,17 @@ export const organizationPublications = pgTable(
     prId: bigint('pr_id', { mode: 'number' }),
     prUrl: text('pr_url'),
     prHeadSha: text('pr_head_sha'),
+    /** Base branch GitHub reports for the PR; merge rules are read for this branch. */
+    prBaseBranch: text('pr_base_branch'),
+    /** `true`/`false` from GitHub; null means GitHub has not computed mergeability yet. */
+    prMergeable: boolean('pr_mergeable'),
+    /** GitHub's mergeable_state, e.g. clean/blocked/dirty/behind/unstable. */
+    prMergeStateStatus: text('pr_merge_state_status'),
+    /** When required checks were last resolved for `prHeadSha`. */
+    checksCheckedAt: timestamp('checks_checked_at', { withTimezone: true }),
+    /** The actual squash commit once a member-requested merge lands. */
+    mergedSha: text('merged_sha'),
+    mergedAt: timestamp('merged_at', { withTimezone: true }),
     /** `published` means the Issue exists but no PR is reported yet. */
     prState: text('pr_state').notNull().default('published'),
     /** GitHub identity that authored the PR (the runtime's robot account). */

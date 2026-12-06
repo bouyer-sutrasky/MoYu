@@ -9,6 +9,7 @@ export * from './conversations';
 export * from './github';
 export * from './history';
 export * from './events';
+export * from './merges';
 export * from './messages';
 export * from './organizations';
 export * from './publications';

@@ -18,6 +18,10 @@ let server: Server;
 let baseUrl = '';
 let pages: Record<string, unknown>[][] = [];
 let pageCount = 6;
+let checkRunsPageMode: 'passed' | 'failed' | 'error' = 'passed';
+let statusesPageMode: 'passed' | 'failed' | 'error' = 'passed';
+let reviewsPageMode: 'approved' | 'error' = 'approved';
+let rulesPageTwo404 = false;
 
 function issueRow(input: { id: number; number: number; body: string; createdAt: string }) {
   return {
@@ -51,6 +55,150 @@ beforeAll(async () => {
     const url = new URL(request.url ?? '/', 'http://127.0.0.1');
     if (url.pathname === '/repos/acme/widgets/installation') {
       response.end(JSON.stringify({ id: 77 }));
+      return;
+    }
+    if (url.pathname === '/repos/acme/widgets/branches/main/protection') {
+      response.end(
+        JSON.stringify({
+          required_status_checks: {
+            strict: true,
+            contexts: [],
+            checks: [{ context: 'classic-check', app_id: 11 }],
+          },
+          required_pull_request_reviews: {
+            required_approving_review_count: 1,
+            dismiss_stale_reviews: false,
+          },
+          required_conversation_resolution: { enabled: false },
+        }),
+      );
+      return;
+    }
+    if (url.pathname === '/repos/acme/widgets/rules/branches/main') {
+      const page = Number(url.searchParams.get('page') ?? '1');
+      if (page === 2 && rulesPageTwo404) {
+        response.statusCode = 404;
+        response.end(JSON.stringify({ message: 'rule page not found' }));
+        return;
+      }
+      response.setHeader(
+        'link',
+        page === 1
+          ? `<${baseUrl}/repos/acme/widgets/rules/branches/main?per_page=100&page=2>; rel="next"`
+          : '',
+      );
+      response.end(
+        JSON.stringify(
+          page === 1
+            ? [
+                {
+                  type: 'pull_request',
+                  parameters: { required_approving_review_count: 1 },
+                },
+              ]
+            : [
+                {
+                  type: 'pull_request',
+                  parameters: {
+                    required_approving_review_count: 2,
+                    dismiss_stale_reviews_on_push: true,
+                  },
+                },
+                {
+                  type: 'required_status_checks',
+                  parameters: {
+                    required_status_checks: [{ context: 'ruleset-check', integration_id: 22 }],
+                  },
+                },
+              ],
+        ),
+      );
+      return;
+    }
+    if (url.pathname === '/repos/acme/widgets/commits/head/check-runs') {
+      const page = Number(url.searchParams.get('page') ?? '1');
+      if (page === 2 && checkRunsPageMode === 'error') {
+        response.statusCode = 500;
+        response.end(JSON.stringify({ message: 'check runs unavailable' }));
+        return;
+      }
+      response.setHeader(
+        'link',
+        page === 1
+          ? `<${baseUrl}/repos/acme/widgets/commits/head/check-runs?per_page=100&page=2>; rel="next"`
+          : '',
+      );
+      response.end(
+        JSON.stringify(
+          page === 1
+            ? []
+            : [
+                {
+                  id: 2,
+                  name: 'check',
+                  status: 'completed',
+                  conclusion: checkRunsPageMode === 'failed' ? 'failure' : 'success',
+                  app: { id: 11 },
+                  details_url: null,
+                  started_at: '2026-12-05T10:00:00Z',
+                  completed_at: '2026-12-05T10:05:00Z',
+                },
+              ],
+        ),
+      );
+      return;
+    }
+    if (url.pathname === '/repos/acme/widgets/commits/head/statuses') {
+      const page = Number(url.searchParams.get('page') ?? '1');
+      if (page === 2 && statusesPageMode === 'error') {
+        response.statusCode = 500;
+        response.end(JSON.stringify({ message: 'statuses unavailable' }));
+        return;
+      }
+      response.setHeader(
+        'link',
+        page === 1
+          ? `<${baseUrl}/repos/acme/widgets/commits/head/statuses?per_page=100&page=2>; rel="next"`
+          : '',
+      );
+      response.end(
+        JSON.stringify([
+          {
+            id: page,
+            context: 'check',
+            state: page === 2 && statusesPageMode === 'failed' ? 'failure' : 'success',
+            target_url: null,
+            description: 'status',
+            created_at: `2026-12-05T10:0${page}:00Z`,
+          },
+        ]),
+      );
+      return;
+    }
+    if (url.pathname === '/repos/acme/widgets/pulls/77/reviews') {
+      const page = Number(url.searchParams.get('page') ?? '1');
+      if (page === 2 && reviewsPageMode === 'error') {
+        response.statusCode = 500;
+        response.end(JSON.stringify({ message: 'reviews unavailable' }));
+        return;
+      }
+      response.setHeader(
+        'link',
+        page === 1
+          ? `<${baseUrl}/repos/acme/widgets/pulls/77/reviews?per_page=100&page=2>; rel="next"`
+          : '',
+      );
+      response.end(
+        JSON.stringify([
+          {
+            id: page,
+            user: { login: 'reviewer', id: 5 },
+            state: page === 2 ? 'APPROVED' : 'CHANGES_REQUESTED',
+            submitted_at: `2026-12-05T11:0${page}:00Z`,
+            commit_id: 'a'.repeat(40),
+          },
+        ]),
+      );
       return;
     }
     if (url.pathname === '/app/installations/77/access_tokens') {
@@ -188,5 +336,77 @@ describe('App installation Issue recovery', () => {
         operationId: 'x',
       }),
     ).rejects.toBeInstanceOf(GitHubPublishError);
+  });
+});
+
+describe('layered branch rules', () => {
+  it('pages through rulesets and merges every applicable rule', async () => {
+    const protection = await publisherFor().getBranchProtection!('acme/widgets', 'main');
+    expect(protection?.requiredApprovingReviews).toBe(2);
+    expect(protection?.dismissStaleReviews).toBe(true);
+    expect(protection?.requiredChecks).toEqual([
+      { context: 'classic-check', appId: 11, origin: 'classic' },
+      { context: 'ruleset-check', appId: 22, origin: 'ruleset' },
+    ]);
+  });
+});
+
+describe('paginated checks, statuses and reviews', () => {
+  it('reads later check-run pages and preserves failures', async () => {
+    checkRunsPageMode = 'passed';
+    let checks = await publisherFor().getCommitChecks!('acme/widgets', 'head');
+    expect(checks.runs.map((run) => run.name)).toEqual(['check']);
+    expect(checks.runs[0]?.conclusion).toBe('success');
+
+    checkRunsPageMode = 'failed';
+    checks = await publisherFor().getCommitChecks!('acme/widgets', 'head');
+    expect(checks.runs[0]?.conclusion).toBe('failure');
+
+    checkRunsPageMode = 'error';
+    await expect(publisherFor().getCommitChecks!('acme/widgets', 'head')).rejects.toBeInstanceOf(
+      GitHubPublishError,
+    );
+  });
+
+  it('reads later status pages and keeps the newest same-named status', async () => {
+    checkRunsPageMode = 'passed';
+    statusesPageMode = 'passed';
+    const checks = await publisherFor().getCommitChecks!('acme/widgets', 'head');
+    expect(checks.statuses).toHaveLength(1);
+    expect(checks.statuses[0]?.state).toBe('success');
+
+    statusesPageMode = 'failed';
+    await expect(publisherFor().getCommitChecks!('acme/widgets', 'head')).resolves.toMatchObject({
+      statuses: [{ context: 'check', state: 'failure' }],
+    });
+
+    statusesPageMode = 'error';
+    await expect(publisherFor().getCommitChecks!('acme/widgets', 'head')).rejects.toBeInstanceOf(
+      GitHubPublishError,
+    );
+  });
+
+  it('reads later review pages so a later approval replaces an earlier rejection', async () => {
+    checkRunsPageMode = 'passed';
+    statusesPageMode = 'passed';
+    reviewsPageMode = 'approved';
+    const reviews = await publisherFor().listPullRequestReviews!('acme/widgets', 77);
+    expect(reviews).toHaveLength(2);
+    expect(reviews.at(-1)?.state).toBe('APPROVED');
+
+    reviewsPageMode = 'error';
+    await expect(publisherFor().listPullRequestReviews!('acme/widgets', 77)).rejects.toBeInstanceOf(
+      GitHubPublishError,
+    );
+  });
+});
+
+describe('branch-rule pagination failures', () => {
+  it('does not treat a later-page 404 as no rulesets', async () => {
+    rulesPageTwo404 = true;
+    await expect(
+      publisherFor().getBranchProtection!('acme/widgets', 'main'),
+    ).rejects.toBeInstanceOf(GitHubPublishError);
+    rulesPageTwo404 = false;
   });
 });

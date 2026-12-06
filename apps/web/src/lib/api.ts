@@ -2,6 +2,7 @@ import {
   accountLoginDataSchema,
   accountVerificationDataSchema,
   activityDataSchema,
+  activityReviewDataSchema,
   adminUnlockDataSchema,
   adminUnlockVerifyDataSchema,
   apiSuccessResponseSchema,
@@ -27,6 +28,7 @@ import {
   loginVerifyDataSchema,
   messageDetailDataSchema,
   messageListDataSchema,
+  mergeOperationDataSchema,
   modelListDataSchema,
   registrationVerifyDataSchema,
   repositoryActionDataSchema,
@@ -45,6 +47,7 @@ import {
   type AccountLoginData,
   type AccountVerificationData,
   type ActivityData,
+  type ActivityReviewData,
   type AdminUnlockData,
   type AdminUnlockVerifyData,
   type AttachmentUploadData,
@@ -62,6 +65,8 @@ import {
   type CreateMessageInput,
   type MessageDetailData,
   type MessageListData,
+  type MergeOperationData,
+  type MergeRequestInput,
   type ModelListData,
   type NewTaskFromTaskData,
   type NewTaskFromTaskInput,
@@ -339,6 +344,30 @@ export const api = {
     return request(
       `/api/v1/organizations/${encodeURIComponent(organizationId)}/activity${suffix}`,
       teamActivityDataSchema,
+    );
+  },
+  organizationActivityReview(
+    organizationId: string,
+    activityId: string,
+  ): Promise<ActivityReviewData> {
+    return request(
+      `/api/v1/organizations/${encodeURIComponent(organizationId)}/activity/${encodeURIComponent(
+        activityId,
+      )}/review`,
+      activityReviewDataSchema,
+    );
+  },
+  requestOrganizationMerge(
+    organizationId: string,
+    activityId: string,
+    input: MergeRequestInput,
+  ): Promise<MergeOperationData> {
+    return request(
+      `/api/v1/organizations/${encodeURIComponent(organizationId)}/activity/${encodeURIComponent(
+        activityId,
+      )}/merge`,
+      mergeOperationDataSchema,
+      { method: 'POST', body: input },
     );
   },
   publishTask(organizationId: string, input: PublishTaskInput): Promise<PublicationData> {

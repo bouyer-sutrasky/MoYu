@@ -37,6 +37,11 @@ const ROLLBACK_0030 = path.join(
   'packages/db/migrations/rollback/0030_far_edwin_jarvis.down.sql',
 );
 const FORWARD_0030 = path.join(ROOT, 'packages/db/migrations/0030_far_edwin_jarvis.sql');
+const ROLLBACK_0031 = path.join(
+  ROOT,
+  'packages/db/migrations/rollback/0031_worried_morph.down.sql',
+);
+const FORWARD_0031 = path.join(ROOT, 'packages/db/migrations/0031_worried_morph.sql');
 
 let hash = '';
 let hash0026 = '';
@@ -44,6 +49,7 @@ let hash0027 = '';
 let hash0028 = '';
 let hash0029 = '';
 let hash0030 = '';
+let hash0031 = '';
 let latestLedgerTotal = 0;
 const databases: TestDatabase[] = [];
 
@@ -97,8 +103,12 @@ function runRollbackFile(database: TestDatabase, file: string, fileHash: string)
  * history; the test follows the documented reverse order.
  */
 function runRollback(database: TestDatabase) {
-  // Stage 3 tables reference organisations; the documented reverse order
-  // reverses 0030 and 0029 before 0026 can drop them.
+  // Later stages reference organisations; the documented reverse order
+  // reverses 0031, 0030 and 0029 before 0026 can drop them.
+  const mergeAudit = runRollbackFile(database, ROLLBACK_0031, hash0031);
+  if (mergeAudit.status !== 0) {
+    return mergeAudit;
+  }
   const pollCursor = runRollbackFile(database, ROLLBACK_0030, hash0030);
   if (pollCursor.status !== 0) {
     return pollCursor;
@@ -148,6 +158,9 @@ describe('0025 rollback and re-apply on real PostgreSQL', () => {
     hash0030 = createHash('sha256')
       .update(await readFile(FORWARD_0030))
       .digest('hex');
+    hash0031 = createHash('sha256')
+      .update(await readFile(FORWARD_0031))
+      .digest('hex');
     latestLedgerTotal = await expectedMigrationCount();
   });
 
@@ -172,7 +185,7 @@ describe('0025 rollback and re-apply on real PostgreSQL', () => {
     expect(rolledBack.columns).toEqual([]);
     expect(rolledBack.enums).toEqual([]);
     expect(rolledBack.enrollmentCount).toBe(1);
-    expect(rolledBack.ledgerTotal).toBe(latestLedgerTotal - 6);
+    expect(rolledBack.ledgerTotal).toBe(latestLedgerTotal - 7);
 
     await migrateDatabase(database.db);
     const reapplied = await readState(database);
