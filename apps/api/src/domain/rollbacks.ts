@@ -1161,7 +1161,9 @@ async function measureCompleteness(
     return entry ? { sha: entry.sha, mode: entry.mode, type: entry.type } : null;
   };
 
-  const verdicts: Array<{ path: string; verdict: PathVerdict }> = [];
+  // `unreadable` marks a verdict that is `unknown` because the content could not be
+  // read, as opposed to a genuine conflict that no line count can settle.
+  const verdicts: Array<{ path: string; verdict: PathVerdict; unreadable?: boolean }> = [];
 
   // 1. Every path the source PR touched, judged on content *and* tree entry.
   const sourcePaths = new Set<string>();
@@ -1177,7 +1179,9 @@ async function measureCompleteness(
       readAt(rollbackHeadSha, path),
     ]);
     if (pre === undefined || post === undefined || tip === undefined || head === undefined) {
-      verdicts.push({ path, verdict: 'unknown' });
+      // A read failure, not a judgement: mark it so the conflict-clearing logic can
+      // tell "we could not look" apart from "a person must decide".
+      verdicts.push({ path, verdict: 'unknown', unreadable: true });
       continue;
     }
     verdicts.push({

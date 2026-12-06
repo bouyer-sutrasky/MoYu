@@ -466,7 +466,9 @@ describe('aggregating per-path verdicts', () => {
     expect(
       summarizeVerdicts([
         { path: 'a.ts', verdict: 'restored' },
-        { path: 'b.ts', verdict: 'unknown' },
+        // Unreadable: we could not look, which is different from a conflict that a
+        // person must settle (that one is `unknown` but not `unverified`).
+        { path: 'b.ts', verdict: 'unknown', unreadable: true },
       ]),
     ).toEqual({ completeness: 'unknown', missingFiles: [], unverifiedFiles: ['b.ts'] });
   });
@@ -476,7 +478,7 @@ describe('aggregating per-path verdicts', () => {
       summarizeVerdicts([
         { path: 'a.ts', verdict: 'restored' },
         { path: 'b.ts', verdict: 'not-restored' },
-        { path: 'c.ts', verdict: 'unknown' },
+        { path: 'c.ts', verdict: 'unknown', unreadable: true },
       ]),
     ).toEqual({
       completeness: 'partial',

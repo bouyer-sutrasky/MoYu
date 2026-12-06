@@ -555,7 +555,18 @@ function resolvesHunk(lines: string[], hunk: ConflictHunk): boolean {
  * Aggregates per-path verdicts. A single unproven path keeps the whole rollback
  * `unknown`, which the merge gate treats exactly like an incomplete one.
  */
-export function summarizeVerdicts(verdicts: Array<{ path: string; verdict: PathVerdict }>): {
+export function summarizeVerdicts(
+  verdicts: Array<{
+    path: string;
+    verdict: PathVerdict;
+    /**
+     * Set when the verdict is `unknown` because the content could not be read, as
+     * opposed to a genuine conflict that line counting cannot settle. Only the
+     * former means "we did not look"; the latter is a normal review hand-off.
+     */
+    unreadable?: boolean;
+  }>,
+): {
   completeness: 'complete' | 'partial' | 'unknown';
   missingFiles: string[];
   unverifiedFiles: string[];
@@ -565,7 +576,7 @@ export function summarizeVerdicts(verdicts: Array<{ path: string; verdict: PathV
     .map((item) => item.path)
     .sort();
   const unverifiedFiles = verdicts
-    .filter((item) => item.verdict === 'unknown')
+    .filter((item) => item.verdict === 'unknown' && item.unreadable)
     .map((item) => item.path)
     .sort();
   if (missingFiles.length > 0) return { completeness: 'partial', missingFiles, unverifiedFiles };
