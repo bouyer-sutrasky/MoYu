@@ -60,6 +60,13 @@ export const publicationMergeOperations = pgTable(
     requestedBy: uuid('requested_by')
       .notNull()
       .references(() => owners.id, { onDelete: 'restrict' }),
+    /**
+     * The passkey-unlocked administrator who reviewed this exact head and
+     * authorised the rollback merge. Null for ordinary task merges, which any
+     * member may request.
+     */
+    authorizedBy: uuid('authorized_by').references(() => owners.id, { onDelete: 'restrict' }),
+    authorizedAt: timestamp('authorized_at', { withTimezone: true }),
     clientRequestId: text('client_request_id').notNull(),
     /** The complete head SHA the member saw and confirmed. */
     expectedHeadSha: text('expected_head_sha').notNull(),

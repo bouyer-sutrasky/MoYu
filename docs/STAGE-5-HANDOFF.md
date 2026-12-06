@@ -17,8 +17,8 @@
 | 回滚历史与幂等 | `rollback_requests`、部分唯一索引 |
 
 数据库：`0032_rollback_requests`、`0033_rollback_projection`、`0034_rollback_merge_link`、
-`0035_rollback_completeness_head` 与 `0036_rollback_conflict_head`，均带自身 rollback
-SQL，回退顺序 `0036 → 0035 → 0034 → 0033 → 0032`。
+`0035_rollback_completeness_head`、`0036_rollback_conflict_head` 与
+`0037_rollback_merge_authorization`，均带自身 rollback SQL，回退顺序 `0037 → 0036 → 0035 → 0034 → 0033 → 0032`。
 
 ## 2. 关键设计决策
 
@@ -30,7 +30,11 @@ SQL，回退顺序 `0036 → 0035 → 0034 → 0033 → 0032`。
 3. **GitHub 原生 revert 优先，冲突时自建分支**：GitHub 的 `revertPullRequest` 是真 git 合并，
    无冲突即为正常路径；冲突时返回 `GraphQL: Merge conflict`，服务端用父提交 / squash 提交 /
    当前 tip 做**文件级三路合并**，保留主分支后续提交，冲突路径记入 `conflict_files`。
-4. **完整性绑定实际 head，按行级三路合并判定，并校验范围与 mode**：每路径读取 PR 前、
+4. **回滚合并由管理员授权**：成员可发起/跟踪/看差异，Superagent 可协助解冲突；只有通过管理员
+   Passkey 解锁的管理员能对当前完整 head 请求合并，普通成员直接调用 API 被拒（403）。按钮、
+   API 与 worker 同一规则，授权写入 `publication_merge_operations.authorized_by/authorized_at`
+   并绑定 `expected_head_sha`。自动完整性结果仅供参考。
+5. **完整性绑定实际 head，按行级三路合并判定，并校验范围与 mode**：每路径读取 PR 前、
    squash 提交、目标 tip、回滚 head 四份内容**与 Git 树条目**（mode/type/blob SHA）。
    - 三路合并无冲突时，head 必须恰好等于该结果：同文件不相邻改动的正确回滚判为完整，
      把整份文件退回旧内容判为不完整。

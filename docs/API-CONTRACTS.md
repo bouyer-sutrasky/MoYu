@@ -194,6 +194,19 @@ PR 前、squash 提交、目标 tip、回滚 head 四份**内容与 Git 树条�
   条目**判定：GitHub 递归树里的 `type=tree` 目录条目是派生值（其 SHA 随目录内文件变化），
   不参与判定，否则子目录里的正常回滚会被误拒；gitlink、符号链接与 mode 仍逐个比对。
 
+## 回滚合并的权限边界
+
+- 五名成员都可以**发起回滚、跟踪状态、查看差异**；Superagent 可以在独立回滚分支协助解冲突。
+- **合并由管理员复核并授权**：只有 `role = admin` 且该会话已通过管理员 Passkey 解锁的账号，
+  才能对**当前完整 head** 请求合并。按钮（`canRequestMerge`）、直接 API 与后台 worker 执行
+  同一规则，普通成员直接调用 API 返回 403。
+- 自动完整性结果是**审查参考**，不替代管理员判断：重叠改动是否需要、是否真的撤销了原 PR 的
+  行为，逐行计数无法证明，由管理员判断。
+- 授权与 head 绑定：`publication_merge_operations.authorized_by`/`authorized_at` 记录授权管理员
+  与时间，`expected_head_sha` 记录被授权的完整 head；head 变更后旧请求作废，需重新授权。
+  审计含发起人、授权管理员、确认 head、GitHub 执行身份与实际合并 SHA。
+- 仍未解决的冲突是硬阻断：冲突未清除时 API 与 worker 都拒绝。
+
 冲突只在**新 head**上解除：`conflict_head_sha` 记录冲突首次出现的 head，只有与之不同的 head
 测量为 `complete` 才清除 `conflict_files`。因此解冲突提交首轮读取失败（记为 `unknown`）后，
 同一 head 重试成功即可自动解锁，无需再推一次。

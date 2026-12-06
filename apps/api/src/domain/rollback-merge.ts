@@ -406,19 +406,26 @@ export function judgeRestored(contents: PathContents): PathVerdict {
     }
     return 'restored';
   }
-  // A genuine overlap: `post`, `tip` and `pre` all changed the same region, so
-  // there is no single textual answer -- a person or Superagent decides where the
-  // reverted lines go. What we *can* prove is that the resolution reverted exactly
-  // the source PR's line changes while keeping every later line.
+  // A genuine overlap: `post`, `tip` and `pre` all changed the same lines, so there
+  // is no single textual answer. `resolvesToRevertedLines` rejects the resolutions
+  // that are provably wrong (settled lines lost, the PR's line kept, content
+  // invented). What it cannot do is prove the result is *behaviourally* equivalent:
+  // with `enabled=false` / `enabled=true` / `enabled=true # ops note`, both
+  // orderings of two assignments keep every line the counts allow, yet a shell only
+  // honours the last one. That is a semantic judgement, so the automated verdict
+  // stays `unknown` (advisory) and an administrator decides — never `complete`.
   if (modeChanged) return 'not-restored';
-  return resolvesToRevertedLines({
-    post: baseLines,
-    pre: theirsLines,
-    tip: oursLines,
-    head: splitLines(head) ?? [],
-  })
-    ? 'restored'
-    : 'not-restored';
+  if (
+    !resolvesToRevertedLines({
+      post: baseLines,
+      pre: theirsLines,
+      tip: oursLines,
+      head: splitLines(head) ?? [],
+    })
+  ) {
+    return 'not-restored';
+  }
+  return 'unknown';
 }
 
 /** Order-insensitive line counts. */
@@ -500,23 +507,24 @@ function findChunk(head: string[], from: number, chunk: string[]): number {
 }
 
 /**
- * Accepts the replacement text for one conflicted region.
+ * Accepts the replacement text for one conflicted region, or rejects it when it is
+ * provably wrong.
  *
- * The region conflates two edits to the same lines: what the PR did and what later
- * work did. A rollback must undo the first and keep the second, which gives exact
- * per-line requirements even though the lines are textually entangled:
+ * The region conflates two edits to the same lines, so line counts cannot prove
+ * behavioural equivalence: with `enabled=false` / `enabled=true` and a later
+ * comment on that line, both orderings of two assignments keep every line the
+ * counts allow, yet a shell honours only the last one. That is why a conflicted
+ * region never returns `complete` (the caller returns `unknown`) and an
+ * administrator decides.
  *
- * - every line the PR added here is gone (the change being reverted);
- * - every line the PR deleted here is back (a rollback restores it);
- * - every line later work added here survives (the rollback must not lose it);
- * - nothing is invented.
- *
- * A line both sides already had, and which later work rewrote, is optional: neither
- * restoring nor keeping it proves anything. Requiring the deleted lines is what
- * rejects an untouched head — with pre `disable`, post `enable`, tip
- * `enable --later`, a head left at the tip never brings `disable` back, so a blank
- * commit cannot read as complete even though `enable` and `enable --later` share no
- * exact line. Text outside conflicted regions is enforced verbatim by the caller.
+ * What can still be rejected outright:
+ * - leaving the region byte-identical to the tip (nothing was resolved);
+ * - keeping a line the PR introduced (the change being reverted);
+ * - dropping a line later work added (losing someone else's change);
+ * - inventing content.
+ * Restoring the PR's deleted lines is *not* required: later work may have replaced
+ * that line with its own text, so demanding the old line would reject correct
+ * resolutions.
  */
 function resolvesHunk(lines: string[], hunk: ConflictHunk): boolean {
   if (equalLines(lines, hunk.ours)) return false; // nothing was resolved
@@ -531,13 +539,13 @@ function resolvesHunk(lines: string[], hunk: ConflictHunk): boolean {
     const atTheirs = theirs.get(line) ?? 0;
     const count = produced.get(line) ?? 0;
 
+    // A line the PR introduced here and that still exists only in the tip version is
+    // the change being reverted: it must be gone. A line that later work also has
+    // may legitimately stay, because then it is no longer only the PR's.
     const addedByPr = Math.max(0, atBase - atTheirs);
-    const removedByPr = Math.max(0, atTheirs - atBase);
-    const addedLater = Math.max(0, atOurs - atBase);
-
-    if (addedByPr > 0 && count > 0) return false;
-    if (removedByPr > 0 && count < removedByPr) return false;
-    if (addedLater > 0 && count < addedLater) return false;
+    const laterAdds = Math.max(0, atOurs - atBase);
+    if (addedByPr > 0 && laterAdds === 0 && count > 0) return false;
+    // Nothing may be invented.
     if (count > Math.max(atBase, atTheirs, atOurs)) return false;
   }
   return true;

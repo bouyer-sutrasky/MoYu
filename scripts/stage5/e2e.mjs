@@ -690,6 +690,29 @@ async function seed(databaseUrl) {
   }
 }
 
+/**
+ * Marks the admin's session as unlocked, which is the state the passkey ceremony
+ * leaves behind. The storage double cannot perform a WebAuthn assertion, so the
+ * ceremony itself is exercised by the API integration test instead.
+ */
+async function unlockAdmin(databaseUrl, loginName) {
+  const db = new Client({ connectionString: databaseUrl });
+  await db.connect();
+  try {
+    const owner = await db.query('select id from owners where login_name_normalized = $1', [
+      loginName.toLowerCase(),
+    ]);
+    assert(owner.rows[0], `${loginName} missing`);
+    const updated = await db.query(
+      'update sessions set admin_unlocked_at = now() where owner_id = $1 and revoked_at is null returning id',
+      [owner.rows[0].id],
+    );
+    assert(updated.rowCount > 0, `no live session for ${loginName}`);
+  } finally {
+    await db.end();
+  }
+}
+
 async function login(page, loginName = 'Rikkanary') {
   await page.goto(baseUrl, { waitUntil: 'domcontentloaded' });
   await page.locator('#login-name').waitFor({ timeout: 30_000 });
@@ -867,12 +890,14 @@ async function main() {
       await openTeam(page);
       await page.getByRole('button', { name: 'Issue #42 查看改动' }).click();
       const failingPanel = page.getByRole('region', { name: 'Issue #42 的回滚' });
+      // The viewer is a plain member, so the merge control is unavailable to them
+      // regardless of CI: permission comes first.
       await failingPanel
-        .getByRole('button', { name: '回滚合并不可用' })
+        .getByRole('button', { name: '仅管理员可授权合并' })
         .waitFor({ timeout: 40_000 });
       assert(
-        await failingPanel.getByRole('button', { name: '回滚合并不可用' }).isDisabled(),
-        'failed rollback CI did not disable the merge button',
+        await failingPanel.getByRole('button', { name: '仅管理员可授权合并' }).isDisabled(),
+        'the rollback merge control was enabled for a plain member',
       );
       const directFailure = await page.evaluate(async ({ organizationId, publicationId }) => {
         const list = await fetch(
@@ -892,11 +917,13 @@ async function main() {
         );
         return response.status;
       }, seedIds);
-      assert(directFailure === 409, 'direct rollback merge API accepted failed CI');
+      // A member's direct call is refused for permission before any CI check.
+      assert(directFailure === 403, `direct rollback merge API returned ${directFailure}`);
       checks.rollbackCiDisablesMerge = true;
       await screenshot(page, 'desktop-light-ci-failed');
 
-      // CI recovers; a second member merges the rollback PR from the team feed.
+      // CI recovers; the member still cannot merge, and an unlocked administrator
+      // reviews this head and authorises it from the team feed.
       await fetchControl({ rollbackChecks: 'passed' });
       const second = await browser.newContext({
         viewport: { width: 1440, height: 900 },
@@ -904,24 +931,66 @@ async function main() {
         locale: 'zh-CN',
       });
       const secondPage = await second.newPage();
+      // A member may follow the rollback but must not be able to merge it: the
+      // button is unavailable and the direct API call is refused.
       await login(secondPage, 'IceLindesy666');
       await openTeam(secondPage);
       await secondPage.getByRole('button', { name: 'Issue #42 查看改动' }).click();
-      const mergePanel = secondPage.getByRole('region', { name: 'Issue #42 的回滚' });
+      const memberPanel = secondPage.getByRole('region', { name: 'Issue #42 的回滚' });
+      await memberPanel.getByRole('button', { name: '仅管理员可授权合并' }).waitFor({
+        timeout: 40_000,
+      });
+      const memberDirect = await secondPage.evaluate(async ({ organizationId, publicationId }) => {
+        const list = await fetch(
+          `/api/v1/organizations/${organizationId}/activity/${publicationId}/rollbacks`,
+        ).then((response) => response.json());
+        const rollback = list.data.rollbacks[0];
+        const response = await fetch(
+          `/api/v1/organizations/${organizationId}/activity/${publicationId}/rollbacks/${rollback.id}/merge`,
+          {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({
+              clientRequestId: crypto.randomUUID(),
+              headSha: rollback.pullRequest.headSha,
+            }),
+          },
+        );
+        return response.status;
+      }, seedIds);
+      assert(memberDirect === 403, `member direct rollback merge returned ${memberDirect}`);
+      checks.memberCannotAuthorizeRollback = true;
+      await second.close();
+
+      // An administrator whose session is unlocked performs the review and merge.
+      // The session only exists after login, so unlock follows it.
+      const adminContext = await browser.newContext({
+        viewport: { width: 1440, height: 900 },
+        colorScheme: 'light',
+        locale: 'zh-CN',
+      });
+      const mergePage = await adminContext.newPage();
+      await login(mergePage, 'sutrasky');
+      await unlockAdmin(database.url, 'sutrasky');
+      await openTeam(mergePage);
+      await mergePage.getByRole('button', { name: 'Issue #42 查看改动' }).click();
+      const mergePanel = mergePage.getByRole('region', { name: 'Issue #42 的回滚' });
       // The gate must reflect the proven completeness of this exact head.
       try {
         await mergePanel
-          .getByRole('button', { name: '请求合并回滚 PR' })
+          .getByRole('button', { name: '授权并合并回滚 PR' })
           .waitFor({ timeout: 40_000 });
       } catch {
         throw new Error(
           `merge button missing; panel=${JSON.stringify(await mergePanel.innerText())}`,
         );
       }
-      await mergePanel.getByRole('button', { name: '请求合并回滚 PR' }).click({ timeout: 40_000 });
+      await mergePanel
+        .getByRole('button', { name: '授权并合并回滚 PR' })
+        .click({ timeout: 40_000 });
       await mergePanel.getByText('已回滚').first().waitFor({ timeout: 60_000 });
       checks.rollbackCompletenessProven = (await mergePanel.innerText()).includes('已完整撤销');
-      checks.secondMemberMergedRollback = true;
+      checks.adminAuthorizedRollbackMerge = true;
       const state = await fetchState();
       const call = state.mergeCalls.at(-1);
       assert(call?.sha === ROLLBACK_HEAD, 'the rollback merge did not use the rendered head');
@@ -931,7 +1000,7 @@ async function main() {
         'the rollback merge did not use the App installation identity',
       );
       checks.rollbackMergeShaAndIdentity = true;
-      await screenshot(secondPage, 'desktop-light-merged');
+      await screenshot(mergePage, 'desktop-light-merged');
 
       // Mobile keeps the rollback panel inside the row without horizontal scroll.
       const mobile = await browser.newContext({
@@ -966,7 +1035,7 @@ async function main() {
       await darkPage.getByRole('region', { name: 'Issue #42 的回滚' }).waitFor();
       await screenshot(darkPage, 'desktop-dark');
       await dark.close();
-      await second.close();
+      await adminContext.close();
       await light.close();
 
       // Conflict scenario on its own row: GitHub refuses the revert, so the worker

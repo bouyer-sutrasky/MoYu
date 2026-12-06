@@ -41,8 +41,16 @@ const ROLLBACK_0036 = path.join(
   ROOT,
   'packages/db/migrations/rollback/0036_rollback_conflict_head.down.sql',
 );
+const ROLLBACK_0037 = path.join(
+  ROOT,
+  'packages/db/migrations/rollback/0037_rollback_merge_authorization.down.sql',
+);
 const FORWARD_0035 = path.join(ROOT, 'packages/db/migrations/0035_rollback_completeness_head.sql');
 const FORWARD_0036 = path.join(ROOT, 'packages/db/migrations/0036_rollback_conflict_head.sql');
+const FORWARD_0037 = path.join(
+  ROOT,
+  'packages/db/migrations/0037_rollback_merge_authorization.sql',
+);
 const ROLLBACK_0034 = path.join(
   ROOT,
   'packages/db/migrations/rollback/0034_rollback_merge_link.down.sql',
@@ -55,6 +63,7 @@ let hash0033 = '';
 let hash0034 = '';
 let hash0035 = '';
 let hash0036 = '';
+let hash0037 = '';
 const databases: TestDatabase[] = [];
 
 function runScript(database: TestDatabase) {
@@ -149,6 +158,9 @@ describe('0031 rollback guards the merge audit', () => {
     hash0036 = createHash('sha256')
       .update(await readFile(FORWARD_0036))
       .digest('hex');
+    hash0037 = createHash('sha256')
+      .update(await readFile(FORWARD_0037))
+      .digest('hex');
   });
 
   it('refuses while any merge operation exists', async () => {
@@ -197,7 +209,14 @@ describe('0031 rollback guards the merge audit', () => {
     const database = await createTestDatabase();
     databases.push(database);
 
-    // 0036 (conflict head) is newer than 0035 and is reversed first.
+    // 0037 (merge authorisation) is newest and goes first.
+    const authorizationDown = spawnSync(
+      'psql',
+      [database.url, '-v', 'ON_ERROR_STOP=1', '-v', `hash=${hash0037}`, '-f', ROLLBACK_0037],
+      { encoding: 'utf8' },
+    );
+    expect(authorizationDown.stderr).toBe('');
+    // 0036 (conflict head) is newer than 0035 and is reversed before it.
     const conflictHeadDown = spawnSync(
       'psql',
       [database.url, '-v', 'ON_ERROR_STOP=1', '-v', `hash=${hash0036}`, '-f', ROLLBACK_0036],

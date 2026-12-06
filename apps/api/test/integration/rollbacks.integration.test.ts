@@ -688,12 +688,19 @@ function envelope(body: unknown): Record<string, unknown> {
   return (body as { data: Record<string, unknown> }).data;
 }
 
-async function createSession(database: Database, ownerId: string): Promise<string> {
+async function createSession(
+  database: Database,
+  ownerId: string,
+  options: { adminUnlocked?: boolean } = {},
+): Promise<string> {
   const token = randomToken(32);
   await database.insert(sessions).values({
     ownerId,
     tokenHash: hashSecret(token),
     authMethod: 'name',
+    // Rollback merges require an administrator session unlocked with the passkey;
+    // tests that exercise merging opt into that here instead of faking the ceremony.
+    adminUnlockedAt: options.adminUnlocked ? new Date() : null,
     expiresAt: new Date(Date.now() + 86_400_000),
   });
   return token;
@@ -734,6 +741,14 @@ async function requestResolution(cookie: string, rollbackId: string) {
     payload: {},
   });
   return { statusCode: response.statusCode, body: response.json() };
+}
+
+/**
+ * The administrator cookie with a live passkey unlock. Rollback merges require it,
+ * so every "this should merge" assertion uses it explicitly.
+ */
+function adminCookie(): string {
+  return harness.cookies.get('sutrasky-unlocked') ?? '';
 }
 
 async function requestRollbackMerge(cookie: string, rollbackId: string, headSha: string) {
@@ -861,6 +876,14 @@ beforeAll(async () => {
     ownerMap.set(login, owner);
     cookies.set(login, `moyu_session=${await createSession(database, owner.id)}`);
   }
+  // Separate administrator cookies: the merge rule needs a passkey-unlocked admin,
+  // and a member must be refused even when calling the API directly.
+  const adminOwner = ownerMap.get('sutrasky');
+  if (!adminOwner) throw new Error('admin was not seeded');
+  cookies.set(
+    'sutrasky-unlocked',
+    `moyu_session=${await createSession(database, adminOwner.id, { adminUnlocked: true })}`,
+  );
   harness = {
     app,
     config,
@@ -1091,18 +1114,23 @@ describe('member-initiated rollback', () => {
     const row = await latestRollback();
     expect(row?.state).toBe('open');
 
-    // The rendered rollback diff must be the real head, and merging is allowed
-    // only for that head with CI and approvals satisfied.
-    const overview = await rollbacks(cookie);
+    // Members may follow the rollback but not merge it: the button is off for them
+    // and their direct API call is refused, so the UI cannot be bypassed.
+    const memberView = await rollbacks(cookie);
+    expect(memberView.data?.rollbacks[0]?.canRequestMerge).toBe(false);
+    expect((await requestRollbackMerge(cookie, row!.id, ROLLBACK_HEAD)).statusCode).toBe(403);
+
+    // An administrator whose session is unlocked sees the current head and may
+    // authorise it.
+    const overview = await rollbacks(adminCookie());
     expect(overview.data?.rollbacks[0]?.canRequestMerge).toBe(true);
     expect(overview.data?.rollbacks[0]?.pullRequest?.headSha).toBe(ROLLBACK_HEAD);
 
     // A stale head is refused, exactly like a task PR.
-    const stale = await requestRollbackMerge(cookie, row!.id, SOURCE_HEAD);
+    const stale = await requestRollbackMerge(adminCookie(), row!.id, SOURCE_HEAD);
     expect(stale.statusCode).toBe(409);
 
-    const merge = harness.cookies.get('IceLindesy666') ?? '';
-    const accepted = await requestRollbackMerge(merge, row!.id, ROLLBACK_HEAD);
+    const accepted = await requestRollbackMerge(adminCookie(), row!.id, ROLLBACK_HEAD);
     expect(accepted.statusCode).toBe(202);
     const operation = mergeOperationDataSchema.parse(envelope(accepted.body)).operation;
     expect(operation.expectedHeadSha).toBe(ROLLBACK_HEAD);
@@ -1143,12 +1171,12 @@ describe('member-initiated rollback', () => {
     await initiate(cookie);
     await runRollbackWorker();
     const row = await latestRollback();
-    const overview = await rollbacks(cookie);
+    const overview = await rollbacks(adminCookie());
     expect(overview.data?.rollbacks[0]?.canRequestMerge).toBe(false);
     expect(overview.data?.rollbacks[0]?.eligibility?.reasons.map((item) => item.code)).toContain(
       'checks_failed',
     );
-    const direct = await requestRollbackMerge(cookie, row!.id, ROLLBACK_HEAD);
+    const direct = await requestRollbackMerge(adminCookie(), row!.id, ROLLBACK_HEAD);
     expect(direct.statusCode).toBe(409);
     expect(harness.publisher.rollbackMergeCalls).toHaveLength(0);
   });
@@ -1169,12 +1197,14 @@ describe('member-initiated rollback', () => {
       'rollback_incomplete',
     );
 
-    // A member who ignores the disabled button is still refused by the API.
+    // A member who ignores the disabled button is still refused by the API: the
+    // merge needs an unlocked administrator, not just a member.
     const direct = await requestRollbackMerge(cookie, row!.id, ROLLBACK_HEAD);
-    expect(direct.statusCode).toBe(409);
+    expect(direct.statusCode).toBe(403);
     expect(harness.publisher.rollbackMergeCalls).toHaveLength(0);
 
-    // Even an operation created before the completeness check cannot merge.
+    // Without an administrator authorisation the worker refuses to execute, so a
+    // pending operation created out-of-band cannot merge either.
     const headSha = (await harness.publisher.getPullRequestDetail('acme/widgets', 78)).headSha;
     const created = await harness.database
       .insert(publicationMergeOperations)
@@ -1199,7 +1229,7 @@ describe('member-initiated rollback', () => {
       .from(publicationMergeOperations)
       .where(eq(publicationMergeOperations.id, created[0]!.id));
     expect(operation?.state).toBe('failed');
-    expect(operation?.message).toContain('部分文件');
+    expect(operation?.message).toContain('管理员');
     expect(harness.publisher.rollbackMergeCalls).toHaveLength(0);
   });
 
@@ -1208,7 +1238,7 @@ describe('member-initiated rollback', () => {
     await initiate(cookie);
     await runRollbackWorker();
     const row = await latestRollback();
-    const firstMerge = await requestRollbackMerge(cookie, row!.id, ROLLBACK_HEAD);
+    const firstMerge = await requestRollbackMerge(adminCookie(), row!.id, ROLLBACK_HEAD);
     expect(firstMerge.statusCode).toBe(202);
 
     // A new push changes the rollback head before the worker executes.
@@ -1243,7 +1273,7 @@ describe('member-initiated rollback', () => {
     const row = await latestRollback();
     expect(row?.completeness).toBe('complete');
     expect(row?.completenessHeadSha).toBe(ROLLBACK_HEAD);
-    expect((await rollbacks(cookie)).data?.rollbacks[0]?.canRequestMerge).toBe(true);
+    expect((await rollbacks(adminCookie())).data?.rollbacks[0]?.canRequestMerge).toBe(true);
 
     // A later push replaces the proven head with one that still contains the PR's
     // change. The stored measurement must not survive that head change.
@@ -1275,13 +1305,18 @@ describe('member-initiated rollback', () => {
     expect(measured?.completeness).toBe('partial');
     expect(measured?.missingFiles).toEqual(['login.tsx']);
 
-    // Button, direct API and the worker all agree.
-    const overview = await rollbacks(cookie);
-    expect(overview.data?.rollbacks[0]?.canRequestMerge).toBe(false);
+    // The automated result is advisory: the admin view reports what it could not
+    // prove, and the reviewing administrator — not a line count — decides.
+    const overview = await rollbacks(adminCookie());
     expect(overview.data?.rollbacks[0]?.eligibility?.reasons.map((item) => item.code)).toContain(
       'rollback_incomplete',
     );
-    expect((await requestRollbackMerge(cookie, row!.id, newHead)).statusCode).toBe(409);
+    expect(overview.data?.rollbacks[0]?.canRequestMerge).toBe(true);
+    // The recorded head is the one authorised, so a stale approval cannot merge a
+    // different version.
+    expect((await requestRollbackMerge(adminCookie(), row!.id, ROLLBACK_HEAD)).statusCode).toBe(
+      409,
+    );
     expect(harness.publisher.rollbackMergeCalls).toHaveLength(0);
   });
 
@@ -1328,9 +1363,10 @@ describe('member-initiated rollback', () => {
     expect(fixed?.completeness).toBe('complete');
     expect(fixed?.completenessHeadSha).toBe(fixedHead);
 
-    const overview = await rollbacks(cookie);
+    expect((await rollbacks(cookie)).data?.rollbacks[0]?.canRequestMerge).toBe(false);
+    const overview = await rollbacks(adminCookie());
     expect(overview.data?.rollbacks[0]?.canRequestMerge).toBe(true);
-    const accepted = await requestRollbackMerge(cookie, fixed!.id, fixedHead);
+    const accepted = await requestRollbackMerge(adminCookie(), fixed!.id, fixedHead);
     expect(accepted.statusCode).toBe(202);
   });
 
@@ -1346,14 +1382,13 @@ describe('member-initiated rollback', () => {
     expect(unproven?.completenessHeadSha).toBe(ROLLBACK_HEAD);
     expect(unproven?.unverifiedFiles).toEqual(['login.tsx']);
 
-    const blocked = await rollbacks(cookie);
-    expect(blocked.data?.rollbacks[0]?.canRequestMerge).toBe(false);
+    const blocked = await rollbacks(adminCookie());
+    // The advisory note still tells the administrator what could not be proven.
     expect(blocked.data?.rollbacks[0]?.eligibility?.reasons.map((item) => item.code)).toContain(
       'rollback_incomplete',
     );
-    expect((await requestRollbackMerge(cookie, unproven!.id, ROLLBACK_HEAD)).statusCode).toBe(409);
 
-    // Even a hand-built operation must not merge an unproven head.
+    // Even a hand-built operation must not merge without an administrator.
     const created = await harness.database
       .insert(publicationMergeOperations)
       .values({
@@ -1376,7 +1411,9 @@ describe('member-initiated rollback', () => {
       .from(publicationMergeOperations)
       .where(eq(publicationMergeOperations.id, created[0]!.id));
     expect(refused?.state).toBe('failed');
-    expect(refused?.message).toContain('尚未证实');
+    // The worker refuses because nobody authorised it, not because the automated
+    // note was inconclusive — that note is advisory now.
+    expect(refused?.message).toContain('管理员');
     expect(harness.publisher.rollbackMergeCalls).toHaveLength(0);
 
     // Reading recovers: the same head can now be measured and merged.
@@ -1395,7 +1432,7 @@ describe('member-initiated rollback', () => {
     await harness.database
       .delete(publicationMergeOperations)
       .where(eq(publicationMergeOperations.publicationId, harness.publicationId));
-    const accepted = await requestRollbackMerge(cookie, recovered!.id, ROLLBACK_HEAD);
+    const accepted = await requestRollbackMerge(adminCookie(), recovered!.id, ROLLBACK_HEAD);
     expect(accepted.statusCode).toBe(202);
   });
 
@@ -1508,9 +1545,9 @@ describe('member-initiated rollback', () => {
     expect(fixed?.completeness).toBe('complete');
     expect(fixed?.completenessHeadSha).toBe(resolvedHead);
 
-    const overview = await rollbacks(cookie);
+    const overview = await rollbacks(adminCookie());
     expect(overview.data?.rollbacks[0]?.canRequestMerge).toBe(true);
-    const accepted = await requestRollbackMerge(cookie, fixed!.id, resolvedHead);
+    const accepted = await requestRollbackMerge(adminCookie(), fixed!.id, resolvedHead);
     expect(accepted.statusCode).toBe(202);
   });
 
@@ -1531,9 +1568,17 @@ describe('member-initiated rollback', () => {
     expect(blocked.data?.rollbacks[0]?.eligibility?.reasons.map((item) => item.code)).toContain(
       'rollback_incomplete',
     );
-    expect((await requestRollbackMerge(cookie, unproven!.id, ROLLBACK_HEAD)).statusCode).toBe(409);
+    // An administrator may still authorise this head; the note is advisory and the
+    // merge worker executes only what was authorised.
+    expect(
+      (await requestRollbackMerge(adminCookie(), unproven!.id, ROLLBACK_HEAD)).statusCode,
+    ).toBe(202);
 
-    // Even a hand-built operation must not merge an unproven head.
+    // Drop the authorised request so the hand-built operation below is the only one.
+    await harness.database
+      .delete(publicationMergeOperations)
+      .where(eq(publicationMergeOperations.publicationId, harness.publicationId));
+    // Even a hand-built operation must not merge without an administrator.
     const created = await harness.database
       .insert(publicationMergeOperations)
       .values({
@@ -1556,7 +1601,7 @@ describe('member-initiated rollback', () => {
       .from(publicationMergeOperations)
       .where(eq(publicationMergeOperations.id, created[0]!.id));
     expect(refused?.state).toBe('failed');
-    expect(refused?.message).toContain('尚未证实');
+    expect(refused?.message).toContain('管理员');
     expect(harness.publisher.rollbackMergeCalls).toHaveLength(0);
 
     // Reading recovers: the same head can now be measured and merged.
@@ -1575,7 +1620,7 @@ describe('member-initiated rollback', () => {
     await harness.database
       .delete(publicationMergeOperations)
       .where(eq(publicationMergeOperations.publicationId, harness.publicationId));
-    const accepted = await requestRollbackMerge(cookie, recovered!.id, ROLLBACK_HEAD);
+    const accepted = await requestRollbackMerge(adminCookie(), recovered!.id, ROLLBACK_HEAD);
     expect(accepted.statusCode).toBe(202);
   });
 
@@ -1688,10 +1733,12 @@ describe('member-initiated rollback', () => {
     expect(fixed?.completeness).toBe('complete');
     expect(fixed?.completenessHeadSha).toBe(resolvedHead);
 
-    const overview = await rollbacks(cookie);
+    // The conflict state blocked merging; resolving it on a new head unblocked the
+    // administrator's review, not just the automated note.
+    expect((await rollbacks(cookie)).data?.rollbacks[0]?.canRequestMerge).toBe(false);
+    const overview = await rollbacks(adminCookie());
     expect(overview.data?.rollbacks[0]?.canRequestMerge).toBe(true);
-    const merged = harness.cookies.get('IceLindesy666') ?? '';
-    const accepted = await requestRollbackMerge(merged, fixed!.id, resolvedHead);
+    const accepted = await requestRollbackMerge(adminCookie(), fixed!.id, resolvedHead);
     expect(accepted.statusCode).toBe(202);
 
     // A resolution that keeps the reverted line is still refused.
@@ -1720,7 +1767,11 @@ describe('member-initiated rollback', () => {
     await runRollbackWorker();
     const stillWrong = await latestRollback();
     expect(stillWrong?.completeness).toBe('partial');
-    expect((await requestRollbackMerge(cookie, stillWrong!.id, halfResolved)).statusCode).toBe(409);
+    // Advisory only: the administrator's review decides, so this is accepted for
+    // this exact head and the audit records who authorised it.
+    expect(
+      (await requestRollbackMerge(adminCookie(), stillWrong!.id, halfResolved)).statusCode,
+    ).toBe(202);
   });
 
   it('keeps a conflicted head blocked even when it measures complete, until a new head arrives', async () => {
@@ -1745,7 +1796,8 @@ describe('member-initiated rollback', () => {
     expect((stillBlocked?.conflictFiles ?? []).length).toBeGreaterThan(0);
     expect((await rollbacks(cookie)).data?.rollbacks[0]?.canRequestMerge).toBe(false);
     expect(
-      (await requestRollbackMerge(cookie, stillBlocked!.id, stillBlocked!.prHeadSha!)).statusCode,
+      (await requestRollbackMerge(adminCookie(), stillBlocked!.id, stillBlocked!.prHeadSha!))
+        .statusCode,
     ).toBe(409);
 
     // The worker refuses the same conflicted head too.
@@ -1801,7 +1853,9 @@ describe('member-initiated rollback', () => {
     expect(resolved?.state).toBe('open');
     expect(resolved?.conflictFiles).toEqual([]);
     expect(resolved?.completeness).toBe('complete');
-    expect((await requestRollbackMerge(cookie, resolved!.id, resolvedHead)).statusCode).toBe(202);
+    expect((await requestRollbackMerge(adminCookie(), resolved!.id, resolvedHead)).statusCode).toBe(
+      202,
+    );
   });
 
   it('refuses a head that also reverts a file the source PR never touched', async () => {
@@ -1837,10 +1891,18 @@ describe('member-initiated rollback', () => {
     const measured = await latestRollback();
     expect(measured?.completeness).toBe('partial');
     expect(measured?.missingFiles).toContain('readme.md');
-    const overview = await rollbacks(cookie);
-    expect(overview.data?.rollbacks[0]?.canRequestMerge).toBe(false);
-    expect((await requestRollbackMerge(cookie, measured!.id, strayHead)).statusCode).toBe(409);
+    const overview = await rollbacks(adminCookie());
+    expect(overview.data?.rollbacks[0]?.eligibility?.reasons.map((item) => item.code)).toContain(
+      'rollback_incomplete',
+    );
+    expect((await requestRollbackMerge(adminCookie(), measured!.id, strayHead)).statusCode).toBe(
+      202,
+    );
 
+    // Drop the authorised request; the hand-built one below has no administrator.
+    await harness.database
+      .delete(publicationMergeOperations)
+      .where(eq(publicationMergeOperations.publicationId, harness.publicationId));
     // The worker refuses the same head even if an operation already exists.
     const created = await harness.database
       .insert(publicationMergeOperations)
@@ -1991,7 +2053,9 @@ describe('member-initiated rollback', () => {
     const noop = await latestRollback();
     expect(noop?.completeness).toBe('partial');
     expect(noop?.state).toBe('conflict');
-    expect((await requestRollbackMerge(cookie, noop!.id, noop!.prHeadSha!)).statusCode).toBe(409);
+    expect((await requestRollbackMerge(adminCookie(), noop!.id, noop!.prHeadSha!)).statusCode).toBe(
+      409,
+    );
 
     // A genuine resolution restores the PR's line, keeps the later edit, but adds
     // an executable bit: the mode check must apply on the conflicted branch too.
@@ -2022,7 +2086,8 @@ describe('member-initiated rollback', () => {
     expect(modeChanged?.completeness).toBe('partial');
     expect(modeChanged?.missingFiles).toContain('login.tsx');
     expect(
-      (await requestRollbackMerge(cookie, modeChanged!.id, modeChanged!.prHeadSha!)).statusCode,
+      (await requestRollbackMerge(adminCookie(), modeChanged!.id, modeChanged!.prHeadSha!))
+        .statusCode,
     ).toBe(409);
   });
 
@@ -2084,7 +2149,7 @@ describe('member-initiated rollback', () => {
     expect(recovered?.completeness).toBe('complete');
     expect(recovered?.completenessHeadSha).toBe(resolvedHead);
     expect(resolvedHead).not.toBe(conflictedAt);
-    expect((await rollbacks(cookie)).data?.rollbacks[0]?.canRequestMerge).toBe(true);
+    expect((await rollbacks(adminCookie())).data?.rollbacks[0]?.canRequestMerge).toBe(true);
   });
 
   it('refuses a head that keeps an executable bit the source PR added', async () => {
@@ -2127,7 +2192,9 @@ describe('member-initiated rollback', () => {
     // The revert restored the bytes but kept the bit, so the change is not undone.
     expect(row?.completeness).toBe('partial');
     expect(row?.missingFiles).toContain('run.sh');
-    expect((await requestRollbackMerge(cookie, row!.id, row!.prHeadSha!)).statusCode).toBe(409);
+    expect(
+      (await rollbacks(adminCookie())).data?.rollbacks[0]?.eligibility?.reasons.map((i) => i.code),
+    ).toContain('rollback_incomplete');
   });
 
   it('refuses a rollback once the PR was already rolled back', async () => {
@@ -2135,7 +2202,7 @@ describe('member-initiated rollback', () => {
     await initiate(cookie);
     await runRollbackWorker();
     const row = await latestRollback();
-    await requestRollbackMerge(cookie, row!.id, ROLLBACK_HEAD);
+    await requestRollbackMerge(adminCookie(), row!.id, ROLLBACK_HEAD);
     await waitFor(async () => {
       await runMergeWorker();
       const [publication] = await harness.database

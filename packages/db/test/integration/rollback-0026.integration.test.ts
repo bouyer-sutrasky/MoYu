@@ -59,8 +59,16 @@ const ROLLBACK_0036 = path.join(
   ROOT,
   'packages/db/migrations/rollback/0036_rollback_conflict_head.down.sql',
 );
+const ROLLBACK_0037 = path.join(
+  ROOT,
+  'packages/db/migrations/rollback/0037_rollback_merge_authorization.down.sql',
+);
 const FORWARD_0035 = path.join(ROOT, 'packages/db/migrations/0035_rollback_completeness_head.sql');
 const FORWARD_0036 = path.join(ROOT, 'packages/db/migrations/0036_rollback_conflict_head.sql');
+const FORWARD_0037 = path.join(
+  ROOT,
+  'packages/db/migrations/0037_rollback_merge_authorization.sql',
+);
 const ROLLBACK_0034 = path.join(
   ROOT,
   'packages/db/migrations/rollback/0034_rollback_merge_link.down.sql',
@@ -79,6 +87,7 @@ let hash0033 = '';
 let hash0034 = '';
 let hash0035 = '';
 let hash0036 = '';
+let hash0037 = '';
 const databases: TestDatabase[] = [];
 
 function runScript(database: TestDatabase, file: string, scriptHash: string) {
@@ -150,6 +159,9 @@ describe('0026 rollback guard and authorised purge path', () => {
       .digest('hex');
     hash0036 = createHash('sha256')
       .update(await readFile(FORWARD_0036))
+      .digest('hex');
+    hash0037 = createHash('sha256')
+      .update(await readFile(FORWARD_0037))
       .digest('hex');
   });
 
@@ -282,6 +294,11 @@ describe('0026 rollback guard and authorised purge path', () => {
     // needs 0025, so the stage-1 stop point is here; do not reverse 0025.
     // 0035 adds the head-bound completeness columns and must be reversed first.
 
+    // 0037 (merge authorisation) is newest and goes first.
+    const authorizationDown = runScript(database, ROLLBACK_0037, hash0037);
+    if (authorizationDown.status !== 0) {
+      return authorizationDown;
+    }
     // 0036 (conflict head) is newer than 0035 and must be reversed before it.
     const conflictHead = runScript(database, ROLLBACK_0036, hash0036);
     if (conflictHead.status !== 0) {

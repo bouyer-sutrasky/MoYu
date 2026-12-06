@@ -28,6 +28,7 @@ import {
   type Repository,
 } from '@moyu/db';
 
+import { requireAdminUnlocked } from '../auth/guards';
 import type { AuthContext } from '../auth/sessions';
 import type { ApiConfig } from '../config';
 import {
@@ -1203,6 +1204,8 @@ async function insertOrReuseOperation(
     rollbackRequestId?: string | null;
     prNumber?: number;
     prId?: number | null;
+    /** The passkey-unlocked administrator authorising a rollback merge. */
+    authorizedBy?: string | null;
   },
 ): Promise<PublicationMergeOperation> {
   const expectedPrNumber = input.prNumber ?? input.publication.prNumber ?? 0;
@@ -1286,6 +1289,10 @@ async function insertOrReuseOperation(
         requestedBy: input.requestedBy,
         clientRequestId: input.clientRequestId,
         expectedHeadSha: input.headSha,
+        // Only a rollback merge carries an administrator authorisation; the caller
+        // sets this from the authenticated, passkey-unlocked session.
+        authorizedBy: input.authorizedBy ?? null,
+        authorizedAt: input.authorizedBy ? new Date() : null,
       })
       .onConflictDoNothing({
         target: [
@@ -1397,6 +1404,16 @@ export interface RollbackMergeTarget {
  * a rollback PR can never take a softer path than a task PR. Only the worker's
  * real merge marks the original PR 「已回滚」.
  */
+/**
+ * Records a rollback merge request.
+ *
+ * Members may initiate a rollback, follow it and read its diff, but they may not
+ * merge it. The reverse application's effect on behaviour cannot be proven by line
+ * counting (two orderings of the same assignment both look "reverted"), so a human
+ * administrator decides: an administrator whose session is unlocked with the
+ * administrator passkey reviews the exact head and authorises the merge. The
+ * automated completeness result is input to that review, never a substitute for it.
+ */
 export async function requestRollbackMerge(
   dependencies: MergeServiceDependencies,
   auth: AuthContext,
@@ -1407,6 +1424,9 @@ export async function requestRollbackMerge(
 ): Promise<MergeOperationData> {
   const { database } = dependencies;
   await requireOrganizationMember(database, organizationId, auth.owner.id);
+  // A member must not be able to merge a rollback by calling the API directly.
+  // The button reflects the same rule, so UI, API and worker agree.
+  requireAdminUnlocked(auth);
   const [publication] = await database
     .select()
     .from(organizationPublications)
@@ -1479,22 +1499,12 @@ export async function requestRollbackMerge(
     const detail = assessed.eligibility.reasons.map((item) => item.message).join('；');
     throw ApiProblem.conflict(`当前回滚版本不能合并：${detail}`);
   }
-  // The reverse application must be proven complete for exactly this head. The
-  // button already reflects this, but a direct API call must not bypass it.
+  // Unresolved conflicts still block: merging a branch that knowingly conflicts is
+  // a state defect, not a judgement call. Everything else about the automated
+  // judgement is advisory — the administrator reviews the head themselves.
   if ((rollback.conflictFiles ?? []).length > 0) {
     throw ApiProblem.conflict(
       '需要处理冲突：请先由 Superagent 或成员在回滚分支解决冲突并推送新的 head，再请求合并。',
-    );
-  }
-  if (
-    rollback.completeness !== 'complete' ||
-    rollback.completenessHeadSha === null ||
-    rollback.completenessHeadSha !== input.headSha
-  ) {
-    throw ApiProblem.conflict(
-      rollback.completeness === 'partial'
-        ? '回滚只恢复了一部分文件；请先在回滚分支补齐被撤销的改动，再请求合并。'
-        : '这个 head 的撤销完整性尚未证实；请刷新或让 Superagent 核对后再请求合并。',
     );
   }
 
@@ -1507,6 +1517,7 @@ export async function requestRollbackMerge(
     rollbackRequestId: rollback.id,
     prNumber: rollback.prNumber,
     prId: rollback.prId,
+    authorizedBy: auth.owner.id,
   });
   const requester = await ownerAccount(database, operation.requestedBy);
   const source = await ownerAccount(database, operation.sourceOwnerId);
@@ -1973,34 +1984,30 @@ async function verifyAndMerge(
   // The audit is bound to the member-approved head. Check the head before the
   // merged flag: a different head merged by someone else must invalidate A's
   // request and must never inherit B's squash SHA.
-  // A rollback PR whose reverse application is known to be incomplete must not be
-  // merged by the robot even if a member somehow submits it: the team feed would
-  // claim a rollback while part of the change is still on the branch.
+  // A rollback merge may only run when a passkey-unlocked administrator reviewed
+  // this exact head and authorised it. The completeness measurement is advisory:
+  // whether a resolution really undoes A's behaviour is a human judgement, so the
+  // worker never substitutes a line count for the administrator's decision.
   if (isRollbackOperation(operation)) {
-    const [rollback] = await database
-      .select({
-        completeness: rollbackRequests.completeness,
-        completenessHeadSha: rollbackRequests.completenessHeadSha,
-        conflictFiles: rollbackRequests.conflictFiles,
-      })
-      .from(rollbackRequests)
-      .where(eq(rollbackRequests.id, operation.rollbackRequestId!))
-      .limit(1);
-    // The worker re-checks the same condition as the button, on the same head the
-    // operation was approved for. An unproven or stale measurement is refused, not
-    // only a known-partial one.
-    const proven =
-      rollback?.completeness === 'complete' &&
-      rollback.completenessHeadSha !== null &&
-      rollback.completenessHeadSha === operation.expectedHeadSha &&
-      (rollback.conflictFiles ?? []).length === 0;
-    if (!proven) {
+    if (!operation.authorizedBy) {
       await failOperation(
         database,
         context,
-        rollback?.completeness === 'partial'
-          ? '回滚只恢复了部分文件；机器人拒绝合并。请先在回滚分支补齐被撤销的改动。'
-          : '这个 head 的撤销完整性尚未证实；机器人拒绝合并。请刷新后重新请求。',
+        '回滚合并需要管理员复核并授权；这次操作没有管理员授权记录，机器人拒绝执行。',
+      );
+      return;
+    }
+    const [rollback] = await database
+      .select({ conflictFiles: rollbackRequests.conflictFiles })
+      .from(rollbackRequests)
+      .where(eq(rollbackRequests.id, operation.rollbackRequestId!))
+      .limit(1);
+    // An unresolved conflict is still a hard stop: the branch knowingly needs help.
+    if ((rollback?.conflictFiles ?? []).length > 0) {
+      await failOperation(
+        database,
+        context,
+        '回滚分支仍有未解决的冲突；机器人拒绝合并。请先解决冲突并推送新的 head。',
       );
       return;
     }

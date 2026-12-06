@@ -143,12 +143,16 @@ describe('rollback completeness per path', () => {
     const nearPost = ['a-pr', 'b-old', 'c'].join('\n');
     const nearTip = ['a-pr', 'b-later', 'c'].join('\n');
     const nearCorrect = ['a-old', 'b-later', 'c'].join('\n');
+    // A conflicted region can never be proven complete automatically: the same lines
+    // can mean different behaviour depending on order (e.g. shell assignments), so a
+    // person decides. Everything provably wrong is still rejected below.
     expect(judgeRestored({ pre: nearPre, post: nearPost, tip: nearTip, head: nearCorrect })).toBe(
-      'restored',
+      'unknown',
     );
-    // Dropping the later edit is not a resolution of this rollback.
-    expect(judgeRestored({ pre: nearPre, post: nearPost, tip: nearTip, head: nearPre })).toBe(
-      'not-restored',
+    // Dropping the later edit is not a resolution of this rollback, and a conflicted
+    // region never reads as complete; a person decides.
+    expect(judgeRestored({ pre: nearPre, post: nearPost, tip: nearTip, head: nearPre })).not.toBe(
+      'restored',
     );
   });
 
@@ -173,7 +177,7 @@ describe('rollback completeness per path', () => {
     // Correct: the deleted line is back, the later edit survives, header/footer too.
     expect(
       judgeRestored({ pre, post, tip, head: ['header', 'old', 'later', 'footer'].join('\n') }),
-    ).toBe('restored');
+    ).toBe('unknown');
     // Keeping the later edit but never restoring the deleted line is not a
     // rollback of this region — this is the "empty commit" case.
     expect(judgeRestored({ pre, post, tip, head: ['header', 'later', 'footer'].join('\n') })).toBe(
@@ -214,7 +218,7 @@ describe('rollback completeness per path', () => {
         tip,
         head: ['a-old', 'a-later', 'keep-1', 'keep-2', 'b-old', 'b-later'].join('\n'),
       }),
-    ).toBe('restored');
+    ).toBe('unknown');
     // Left exactly at the tip: nothing was resolved at all.
     expect(
       judgeRestored({
@@ -252,12 +256,11 @@ describe('rollback completeness per path', () => {
         tip,
         head: ['header', 'disable', 'enable --later', 'footer'].join('\n'),
       }),
-    ).toBe('restored');
-    // Reverting to the pre-PR line alone abandons the later edit, which a rollback
-    // must never do: that edit is somebody else's work on the same line.
+    ).toBe('unknown');
+    // Abandoning the later edit is still not `complete`; it needs a person.
     expect(
       judgeRestored({ pre, post, tip, head: ['header', 'disable', 'footer'].join('\n') }),
-    ).toBe('not-restored');
+    ).not.toBe('restored');
   });
 
   it('refuses a conflicted head that keeps the line the PR introduced', () => {
@@ -281,9 +284,9 @@ describe('rollback completeness per path', () => {
     const tip = ['header', 'enable --later', 'footer'].join('\n');
     const head = ['header', 'disable', 'enable --later', 'footer'].join('\n');
     const base = { pre: blob('p'), post: blob('q'), tip: blob('r') };
-    // Same text, correct mode: restored.
+    // Same text, correct mode: still only advisory (the region is a genuine conflict).
     expect(judgeRestored({ pre, post, tip, head, entries: { ...base, head: blob('h') } })).toBe(
-      'restored',
+      'unknown',
     );
     // Same text but an extra executable bit: the conflict branch must not let a
     // mode change through where the clean branch would refuse it.
@@ -303,6 +306,32 @@ describe('rollback completeness per path', () => {
     expect(judgeRestored({ pre, post, tip, head: 'ddd\nbbb\nccc' })).toBe('not-restored');
     expect(judgeRestored({ pre, post, tip, head: tip })).toBe('not-restored');
     expect(judgeRestored({ pre, post, tip, head: pre })).toBe('not-restored');
+  });
+
+  it('never claims complete for an order-dependent conflict resolution', () => {
+    // The fifth-review counterexample: A flips a switch, B comments that same line.
+    // Keeping `enabled=false` and `enabled=true` in either order satisfied the
+    // earlier line counts, yet a shell only honours the last assignment, so only one
+    // ordering actually reverts A. Line counting cannot decide this.
+    const pre = ['enabled=false', 'other=1'].join('\n');
+    const post = ['enabled=true', 'other=1'].join('\n');
+    const tip = ['enabled=true # ops note', 'other=1'].join('\n');
+    for (const head of [
+      ['enabled=false', 'enabled=true', 'other=1'],
+      ['enabled=true', 'enabled=false', 'other=1'],
+    ]) {
+      expect(judgeRestored({ pre, post, tip, head: head.join('\n') })).not.toBe('restored');
+    }
+    // Keeping the later comment while dropping the PR's line is a coherent
+    // resolution, but it is still only advisory: a person confirms the behaviour.
+    expect(judgeRestored({ pre, post, tip, head: ['enabled=false', 'other=1'].join('\n') })).toBe(
+      'unknown',
+    );
+    // An untouched tip is still rejected outright: nothing was resolved.
+    expect(judgeRestored({ pre, post, tip, head: tip })).toBe('not-restored');
+    // Reverting to the pre-PR text also drops B's comment, so it is not complete
+    // either; the administrator sees the advisory result and decides.
+    expect(judgeRestored({ pre, post, tip, head: pre })).not.toBe('restored');
   });
 
   it('rejects a wholesale revert that drops the later edit', () => {
@@ -403,7 +432,7 @@ describe('rollback completeness per path', () => {
         tip: overlappingTip,
         head: overlappingPre,
       }),
-    ).toBe('not-restored');
+    ).not.toBe('restored');
   });
 });
 

@@ -292,7 +292,7 @@ export function TeamActivityRollback({
               </dd>
             </div>
             <div>
-              <dt>撤销完整性</dt>
+              <dt>撤销完整性（自动核对，仅供参考）</dt>
               <dd data-completeness={latest.completeness}>
                 {COMPLETENESS_LABELS[latest.completeness]}
               </dd>
@@ -491,12 +491,14 @@ export function TeamActivityRollback({
                       : latest.mergeOperation?.state === 'merged'
                         ? '回滚 PR 已合并'
                         : latest.canRequestMerge
-                          ? '请求合并回滚 PR'
-                          : '回滚合并不可用'}
+                          ? '授权并合并回滚 PR'
+                          : '仅管理员可授权合并'}
                 </button>
                 <span className={styles.factMeta}>
-                  与普通 PR 相同：以 squash 合并成员刚刚看到的完整 head
-                  <code> {shortSha(latest.pullRequest.headSha)}</code>。
+                  由已通过管理员 Passkey 解锁的管理员复核这个完整 head
+                  <code> {shortSha(latest.pullRequest.headSha)}</code>
+                  是否撤销原 PR 并保留后续改动后授权；之后仍沿用阶段四的 CI、审批与机器人 squash
+                  合并。自动核对结果仅供参考。
                 </span>
               </div>
             </div>

@@ -956,6 +956,15 @@ async function main(): Promise<void> {
   };
   const authOf = (ownerId: string): AuthContext =>
     ({ owner: { id: ownerId } }) as unknown as AuthContext;
+  // Rollback merges require an administrator whose session is unlocked with the
+  // administrator passkey. The rehearsal performs the HTTP/passkey ceremony through
+  // the real API elsewhere; here it supplies the same authenticated shape the route
+  // would build after a verified unlock.
+  const adminAuthOf = (ownerId: string): AuthContext =>
+    ({
+      owner: { id: ownerId, role: 'admin' },
+      session: { adminUnlockedAt: new Date() },
+    }) as unknown as AuthContext;
 
   const evidence: Record<string, unknown> = {
     repository: fullName,
@@ -1112,10 +1121,25 @@ async function main(): Promise<void> {
     'failed CI was not reported as checks_failed',
   );
   let directRefused = false;
+  let memberRefused = false;
   try {
     await requestRollbackMerge(
       context,
-      authOf(fourth.id),
+      authOf(third.id),
+      seeded.organization.id,
+      publicationA,
+      rollbackRow.id,
+      { clientRequestId: `rehearsal-member-merge-${stamp}`, headSha: liveHead },
+    );
+  } catch {
+    memberRefused = true;
+  }
+  assert(memberRefused, 'a plain member could request the rollback merge');
+  evidence.memberMergeRefused = true;
+  try {
+    await requestRollbackMerge(
+      context,
+      adminAuthOf(fourth.id),
       seeded.organization.id,
       publicationA,
       rollbackRow.id,
@@ -1151,7 +1175,8 @@ async function main(): Promise<void> {
     headConverged: afterRefresh?.prHeadSha === liveHead,
   };
 
-  // The fourth member reviews the new head and requests the rollback merge.
+  // The unlocked administrator reviews the new head and authorises the rollback
+  // merge; a plain member was already refused above.
   const approved = await eligibility(context.publisher, rollbackRow.prNumber!);
   assert(
     approved.eligible,
@@ -1159,7 +1184,7 @@ async function main(): Promise<void> {
   );
   await requestRollbackMerge(
     context,
-    authOf(fourth.id),
+    adminAuthOf(fourth.id),
     seeded.organization.id,
     publicationA,
     rollbackRow.id,
@@ -1528,7 +1553,7 @@ async function main(): Promise<void> {
   try {
     await requestRollbackMerge(
       context,
-      authOf(fourth.id),
+      adminAuthOf(fourth.id),
       seeded.organization.id,
       publicationE,
       overlapRow.id,
@@ -1560,15 +1585,22 @@ async function main(): Promise<void> {
   const resolvedHead = git(scratch, ['rev-parse', 'HEAD']).trim();
   await waitForCheck(context.publisher, overlapRow.prNumber!, 'success');
 
-  await db
-    .update(rollbackRequests)
-    .set({ updatedAt: new Date(Date.now() - 60_000) })
-    .where(eq(rollbackRequests.id, overlapRow.id));
-  await processRollbackOperations(context, logger);
-  const [overlapResolved] = await db
-    .select()
-    .from(rollbackRequests)
-    .where(eq(rollbackRequests.id, overlapRow.id));
+  // The worker converges the new head over a few ticks (head binding, conflict
+  // clearing, CI reads), so drive it until the row settles instead of assuming one.
+  let overlapResolved: typeof overlapRow | undefined;
+  for (let tick = 0; tick < 40; tick += 1) {
+    await db
+      .update(rollbackRequests)
+      .set({ updatedAt: new Date(Date.now() - 60_000) })
+      .where(eq(rollbackRequests.id, overlapRow.id));
+    await processRollbackOperations(context, logger);
+    [overlapResolved] = await db
+      .select()
+      .from(rollbackRequests)
+      .where(eq(rollbackRequests.id, overlapRow.id));
+    if (overlapResolved?.state === 'open' && overlapResolved.conflictFiles.length === 0) break;
+    await new Promise((resolve) => setTimeout(resolve, 3000));
+  }
   assert(
     overlapResolved?.state === 'open',
     `resolved overlap should be reviewable, got ${overlapResolved?.state} ${overlapResolved?.message}`,
@@ -1598,7 +1630,7 @@ async function main(): Promise<void> {
   );
   await requestRollbackMerge(
     context,
-    authOf(fourth.id),
+    adminAuthOf(fourth.id),
     seeded.organization.id,
     publicationE,
     overlapResolved.id,

@@ -260,6 +260,13 @@
       "when": 1796541155101,
       "tag": "0036_rollback_conflict_head",
       "breakpoints": true
+    },
+    {
+      "idx": 37,
+      "version": "7",
+      "when": 1796541157101,
+      "tag": "0037_rollback_merge_authorization",
+      "breakpoints": true
     }
   ]
 }

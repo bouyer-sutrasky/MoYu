@@ -342,9 +342,12 @@ export async function loadRollbackOverview(
   await requireOrganizationMember(database, organizationId, auth.owner.id);
   const { publication, repository } = await loadRow(database, organizationId, publicationId);
   const rows = await rollbackRows(database, publication.id);
+  // Only a passkey-unlocked administrator may authorise the rollback merge, so the
+  // button reflects exactly that: role plus a live unlock on this session.
+  const adminUnlocked = auth.owner.role === 'admin' && Boolean(auth.session.adminUnlockedAt);
   const summaries: RollbackSummary[] = [];
   for (const row of rows) {
-    const review = await reviewFacts(dependencies, row, repository);
+    const review = await reviewFacts(dependencies, row, repository, adminUnlocked);
     const requestedBy = await ownerAccount(database, row.requestedBy);
     const resolutionRequestedBy = await ownerAccount(database, row.resolutionRequestedBy);
     const operation = await rollbackMergeOperation(database, row.id);
@@ -601,6 +604,8 @@ async function reviewFacts(
   dependencies: RollbackServiceDependencies,
   row: RollbackRequest,
   repository: Repository,
+  /** Whether the viewer's session is unlocked with the administrator passkey. */
+  adminUnlocked: boolean,
 ): Promise<RollbackReviewFacts & { conflicts: string[] }> {
   const publisher = asMergePublisher(dependencies.publisher);
   if (!publisher || row.prNumber === null) return { ...EMPTY_REVIEW, conflicts: [] };
@@ -649,18 +654,20 @@ async function reviewFacts(
     };
   }
   if (!measurementCurrent || row.completeness !== 'complete') {
+    // Advisory only: merging a rollback is an administrator decision, and the
+    // automated check cannot prove behavioural equivalence. This text tells the
+    // reviewing administrator what the check could not establish.
     assessed.eligibility = {
       ...assessed.eligibility,
-      eligible: false,
       reasons: [
         ...assessed.eligibility.reasons,
         {
           code: 'rollback_incomplete',
           message: !measurementCurrent
-            ? '这个 head 的撤销完整性尚未复核；请刷新后再让机器人合并。'
+            ? '自动核对尚未针对这个 head 运行；请管理员复核后再决定。'
             : row.completeness === 'partial'
-              ? '回滚只恢复了一部分文件；请先让 Superagent 或成员在回滚分支补齐，再让机器人合并。'
-              : '无法证实这个 head 已完整撤销原改动；请刷新或让 Superagent 核对后再合并。',
+              ? '自动核对未能完整证明已撤销（部分文件仍未恢复）；请管理员复核后再决定。'
+              : '这个 head 的撤销完整性未被自动证实；请管理员复核后再决定。',
         },
       ],
     };
@@ -694,11 +701,16 @@ async function reviewFacts(
     files,
     filesTruncated,
     permissionsMissing,
+    // Merging a rollback is an administrator decision, not a member one: the
+    // reverse application's behavioural effect cannot be proven automatically, so a
+    // passkey-unlocked administrator reviews this exact head and authorises it. The
+    // automated completeness result is advisory input to that review. The button,
+    // the direct API and the worker all enforce the same rule.
     canRequestMerge:
+      adminUnlocked &&
       assessed.eligibility.eligible &&
-      row.completeness === 'complete' &&
+      // An unresolved conflict still hard-stops: the branch knowingly needs help.
       !unresolvedConflicts &&
-      measurementCurrent &&
       !live &&
       !row.mergedSha &&
       row.state !== 'closed' &&
@@ -1548,7 +1560,15 @@ async function reconcileOpenRollback(
       // same head now proves a complete restore.
       const conflictedAt = row.conflictHeadSha ?? null;
       const headIsNewer = conflictedAt === null || conflictedAt !== detail.headSha;
-      if (measured.completeness === 'complete' && headIsNewer) {
+      // A new head that is not provably wrong clears the conflict: the branch no
+      // longer needs help. `unknown` is the expected result for a genuine overlap
+      // (line counting cannot prove behaviour), and the administrator decides
+      // whether to authorise. Two cases keep the conflict: `partial` (work is
+      // still missing) and an unreadable head (`unverifiedFiles`, we could not
+      // look at all).
+      const readable =
+        measured.completeness === 'complete' || measured.unverifiedFiles.length === 0;
+      if (measured.completeness !== 'partial' && readable && headIsNewer) {
         patch.conflictFiles = [];
         patch.conflictHeadSha = null;
         // The conflict message described a state that no longer holds.
