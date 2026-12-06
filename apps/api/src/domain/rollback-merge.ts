@@ -184,6 +184,103 @@ function lcsMatches(left: string[], right: string[]): Map<number, number> {
   return matches;
 }
 
+/** A run of lines both sides changed differently: the region a person resolves. */
+export interface ConflictHunk {
+  base: string[];
+  ours: string[];
+  theirs: string[];
+}
+
+/**
+ * One resolved region of the merge. `stable` regions are pushed verbatim from the
+ * merge and must survive a resolution untouched; `conflict` regions are the only
+ * place a hand resolution may write.
+ */
+export type MergeRegion =
+  | { kind: 'stable'; lines: string[] }
+  | { kind: 'conflict'; hunk: ConflictHunk };
+
+/**
+ * Three-way line merge (diff3) that also reports *where* the merge agrees and
+ * where it conflicts. A resolution may only rewrite the conflicted regions, so
+ * the caller needs those boundaries, not just the concatenated result.
+ */
+export function mergeLineRegions(
+  base: string[],
+  ours: string[],
+  theirs: string[],
+): { regions: MergeRegion[]; conflict: boolean } {
+  const oursMatches = lcsMatches(base, ours);
+  const theirsMatches = lcsMatches(base, theirs);
+  const stable: boolean[] = base.map(
+    (_line, index) => oursMatches.has(index) && theirsMatches.has(index),
+  );
+  // A base line matched on both sides only anchors a stable region when the two
+  // matches agree on position order; LCS guarantees monotonicity per side, and a
+  // line matched to different positions on the two sides is still a valid anchor
+  // because the chunks between anchors are re-derived from the slices below.
+  const regions: MergeRegion[] = [];
+  let conflicted = false;
+  let baseIndex = 0;
+  let oursIndex = 0;
+  let theirsIndex = 0;
+
+  const pushStable = (lines: string[]): void => {
+    if (lines.length === 0) return;
+    const last = regions[regions.length - 1];
+    if (last && last.kind === 'stable') last.lines.push(...lines);
+    else regions.push({ kind: 'stable', lines: [...lines] });
+  };
+
+  const emitChunk = (baseEnd: number, oursEnd: number, theirsEnd: number): void => {
+    const baseChunk = base.slice(baseIndex, baseEnd);
+    const oursChunk = ours.slice(oursIndex, oursEnd);
+    const theirsChunk = theirs.slice(theirsIndex, theirsEnd);
+    if (equalLines(oursChunk, theirsChunk)) {
+      pushStable(oursChunk);
+      return;
+    }
+    if (equalLines(oursChunk, baseChunk)) {
+      pushStable(theirsChunk);
+      return;
+    }
+    if (equalLines(theirsChunk, baseChunk)) {
+      pushStable(oursChunk);
+      return;
+    }
+    conflicted = true;
+    regions.push({
+      kind: 'conflict',
+      hunk: { base: baseChunk, ours: oursChunk, theirs: theirsChunk },
+    });
+  };
+
+  while (baseIndex < base.length) {
+    if (stable[baseIndex]) {
+      const target = oursMatches.get(baseIndex)!;
+      const second = theirsMatches.get(baseIndex)!;
+      emitChunk(baseIndex, target, second);
+      pushStable([base[baseIndex]!]);
+      baseIndex += 1;
+      oursIndex = target + 1;
+      theirsIndex = second + 1;
+      continue;
+    }
+    // Consume the whole unstable run before emitting it once.
+    let end = baseIndex;
+    while (end < base.length && !stable[end]) end += 1;
+    const oursEnd = end < base.length ? oursMatches.get(end)! : ours.length;
+    const theirsEnd = end < base.length ? theirsMatches.get(end)! : theirs.length;
+    emitChunk(end, oursEnd, theirsEnd);
+    baseIndex = end;
+    oursIndex = oursEnd;
+    theirsIndex = theirsEnd;
+  }
+  // Trailing additions on either side.
+  emitChunk(base.length, ours.length, theirs.length);
+  return { regions, conflict: conflicted };
+}
+
 /**
  * Three-way line merge (diff3): `base` is the common ancestor, `ours` the current
  * branch, `theirs` the state to restore. Regions only one side changed take that
@@ -198,63 +295,13 @@ export function mergeLines(
   ours: string[],
   theirs: string[],
 ): { lines: string[] | null; conflict: boolean } {
-  const oursMatches = lcsMatches(base, ours);
-  const theirsMatches = lcsMatches(base, theirs);
-  const stable: boolean[] = base.map(
-    (_line, index) => oursMatches.has(index) && theirsMatches.has(index),
-  );
-  // A base line matched on both sides only anchors a stable region when the two
-  // matches agree on position order; LCS guarantees monotonicity per side, and a
-  // line matched to different positions on the two sides is still a valid anchor
-  // because the chunks between anchors are re-derived from the slices below.
-  const output: string[] = [];
-  let baseIndex = 0;
-  let oursIndex = 0;
-  let theirsIndex = 0;
-
-  const emitChunk = (baseEnd: number, oursEnd: number, theirsEnd: number): boolean => {
-    const baseChunk = base.slice(baseIndex, baseEnd);
-    const oursChunk = ours.slice(oursIndex, oursEnd);
-    const theirsChunk = theirs.slice(theirsIndex, theirsEnd);
-    if (equalLines(oursChunk, theirsChunk)) {
-      output.push(...oursChunk);
-      return true;
-    }
-    if (equalLines(oursChunk, baseChunk)) {
-      output.push(...theirsChunk);
-      return true;
-    }
-    if (equalLines(theirsChunk, baseChunk)) {
-      output.push(...oursChunk);
-      return true;
-    }
-    return false;
-  };
-
-  while (baseIndex < base.length) {
-    if (stable[baseIndex]) {
-      const target = oursMatches.get(baseIndex)!;
-      const second = theirsMatches.get(baseIndex)!;
-      if (!emitChunk(baseIndex, target, second)) return { lines: null, conflict: true };
-      output.push(base[baseIndex]!);
-      baseIndex += 1;
-      oursIndex = target + 1;
-      theirsIndex = second + 1;
-      continue;
-    }
-    // Consume the whole unstable run before emitting it once.
-    let end = baseIndex;
-    while (end < base.length && !stable[end]) end += 1;
-    const oursEnd = end < base.length ? oursMatches.get(end)! : ours.length;
-    const theirsEnd = end < base.length ? theirsMatches.get(end)! : theirs.length;
-    if (!emitChunk(end, oursEnd, theirsEnd)) return { lines: null, conflict: true };
-    baseIndex = end;
-    oursIndex = oursEnd;
-    theirsIndex = theirsEnd;
+  const { regions, conflict } = mergeLineRegions(base, ours, theirs);
+  if (conflict) return { lines: null, conflict: true };
+  const lines: string[] = [];
+  for (const region of regions) {
+    if (region.kind === 'stable') lines.push(...region.lines);
   }
-  // Trailing additions on either side.
-  if (!emitChunk(base.length, ours.length, theirs.length)) return { lines: null, conflict: true };
-  return { lines: output, conflict: false };
+  return { lines, conflict: false };
 }
 
 function equalLines(left: string[], right: string[]): boolean {
@@ -371,29 +418,82 @@ export function resolvesToRevertedLines(input: {
   tip: string[];
   head: string[];
 }): boolean {
-  const post = lineCounts(input.post);
-  const pre = lineCounts(input.pre);
-  const tip = lineCounts(input.tip);
-  const head = lineCounts(input.head);
+  // The merge decides what a resolution may touch. Everything outside a
+  // conflicted region is already settled, so those lines must appear unchanged
+  // and in order; only the conflicted regions are a person's to write.
+  const { regions } = mergeLineRegions(input.post, input.tip, input.pre);
+  if (!regions.some((region) => region.kind === 'conflict')) return false;
 
-  // 1. No line the source PR introduced may survive. A line that also existed
-  //    before the PR is not "introduced", so it is allowed up to its old count.
-  for (const line of post.keys()) {
-    const allowed = pre.get(line) ?? 0;
-    if ((head.get(line) ?? 0) > allowed) return false;
+  let index = 0;
+  let pending: ConflictHunk | null = null;
+  for (const region of regions) {
+    if (region.kind === 'conflict') {
+      pending = region.hunk;
+      continue;
+    }
+    const chunk = region.lines;
+    if (chunk.length === 0) continue;
+    if (pending) {
+      // The head's text up to the next settled chunk is this region's resolution.
+      const end = findChunk(input.head, index, chunk);
+      if (end < 0) return false;
+      if (!resolvesHunk(input.head.slice(index, end), pending)) return false;
+      pending = null;
+      index = end + chunk.length;
+    } else {
+      // No conflict here: these lines must be present verbatim, in order.
+      if (!equalLines(input.head.slice(index, index + chunk.length), chunk)) return false;
+      index += chunk.length;
+    }
   }
+  if (pending) return resolvesHunk(input.head.slice(index), pending);
+  return index === input.head.length;
+}
 
-  // 2. Every line the branch gained after the PR must still be present. This is
-  //    what rejects a resolution that simply discards the later work.
-  for (const [line, count] of tip) {
-    const atSquash = post.get(line) ?? 0;
-    if (count > atSquash && (head.get(line) ?? 0) < count) return false;
+/** Index of `chunk` in `head` at or after `from`, or -1 when it is absent. */
+function findChunk(head: string[], from: number, chunk: string[]): number {
+  if (chunk.length === 0) return from;
+  for (let start = from; start + chunk.length <= head.length; start += 1) {
+    let matched = true;
+    for (let offset = 0; offset < chunk.length; offset += 1) {
+      if (head[start + offset] !== chunk[offset]) {
+        matched = false;
+        break;
+      }
+    }
+    if (matched) return start;
   }
+  return -1;
+}
 
-  // 3. The resolution must not invent content nothing ever had.
-  for (const [line, count] of head) {
-    const known = Math.max(tip.get(line) ?? 0, pre.get(line) ?? 0, post.get(line) ?? 0);
-    if (count > known) return false;
+/**
+ * Accepts the replacement text for one conflicted region.
+ *
+ * A region conflicts because both the PR and later work rewrote it, so there is no
+ * single correct text. What is provable, per line:
+ * - a line the PR added here must not survive (that is the change being reverted);
+ * - everything the region had before the PR and still has at the tip must stay;
+ * - the PR's deletions may come back, but are not mandatory, because later work
+ *   may legitimately have replaced them;
+ * - nothing may be invented.
+ * Everything outside this region is checked by the caller against the merge.
+ */
+function resolvesHunk(lines: string[], hunk: ConflictHunk): boolean {
+  const base = lineCounts(hunk.base);
+  const ours = lineCounts(hunk.ours);
+  const theirs = lineCounts(hunk.theirs);
+  const produced = lineCounts(lines);
+  const universe = new Set([...base.keys(), ...ours.keys(), ...theirs.keys(), ...produced.keys()]);
+  for (const line of universe) {
+    const atBase = base.get(line) ?? 0;
+    const atOurs = ours.get(line) ?? 0;
+    const atTheirs = theirs.get(line) ?? 0;
+    const count = produced.get(line) ?? 0;
+    const addedByPr = Math.max(0, atBase - atTheirs);
+    const removedByPr = Math.max(0, atTheirs - atBase);
+    const mustKeep = Math.max(0, atOurs - addedByPr);
+    const allowed = mustKeep + removedByPr;
+    if (count < mustKeep || count > allowed) return false;
   }
   return true;
 }

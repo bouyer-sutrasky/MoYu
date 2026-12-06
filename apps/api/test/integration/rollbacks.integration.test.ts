@@ -75,8 +75,8 @@ const PARENT = 'd'.repeat(40);
 
 type Entry = TreeEntry;
 
-function entry(path: string, sha: string, mode = '100644'): Entry {
-  return { path, sha, mode, type: 'blob' };
+function entry(path: string, sha: string, mode = '100644', type = 'blob'): Entry {
+  return { path, sha, mode, type };
 }
 
 /**
@@ -1864,6 +1864,153 @@ describe('member-initiated rollback', () => {
       .where(eq(publicationMergeOperations.id, created[0]!.id));
     expect(refused?.state).toBe('failed');
     expect(harness.publisher.rollbackMergeCalls).toHaveLength(0);
+  });
+
+  it('accepts a rollback inside a subdirectory although the directory tree id changed', async () => {
+    // GitHub's recursive tree lists `type=tree` directory entries, and a directory's
+    // object id changes whenever a file below it changes. Judging those entries as
+    // "unrelated paths" would reject every rollback inside a subdirectory.
+    const cookie = harness.cookies.get('Rikkanary') ?? '';
+    const dir = (sha: string): Entry => ({ path: 'src', sha, mode: '040000', type: 'tree' });
+    harness.publisher.sourceFiles = [
+      {
+        filename: 'src/a.ts',
+        previousFilename: null,
+        status: 'modified',
+        additions: 1,
+        deletions: 1,
+        changes: 2,
+        patch: '@@ -1 +1 @@\n-export const a = 1;\n+export const a = 2;',
+      },
+    ];
+    for (const ref of [PARENT, SOURCE_MERGED, TIP]) {
+      harness.publisher.contents[ref] = {
+        ...harness.publisher.contents[ref],
+        'src/a.ts':
+          ref === SOURCE_MERGED || ref === TIP ? 'export const a = 2;\n' : 'export const a = 1;\n',
+        'src/b.ts': 'export const b = 1;\n',
+      };
+    }
+    // The same directory id on all three inputs, so the reverse application is
+    // clean and the only directory change comes from the rollback itself.
+    harness.publisher.trees[PARENT] = [
+      dir('tree-src-old'),
+      entry('src/a.ts', 'a-old', '100644'),
+      entry('src/b.ts', 'b-1', '100644'),
+    ];
+    harness.publisher.trees[SOURCE_MERGED] = [
+      dir('tree-src-pr'),
+      entry('src/a.ts', 'a-pr', '100644'),
+      entry('src/b.ts', 'b-1', '100644'),
+    ];
+    harness.publisher.trees[TIP] = [
+      dir('tree-src-pr'),
+      entry('src/a.ts', 'a-pr', '100644'),
+      entry('src/b.ts', 'b-1', '100644'),
+    ];
+    for (const [sha, entries] of Object.entries(harness.publisher.trees)) {
+      harness.publisher.treeBySha.set(sha, entries);
+    }
+
+    await initiate(cookie);
+    // Whatever head the worker created, GitHub will report a directory id that
+    // changed because src/a.ts changed: model exactly that.
+    const rollbackHead = ROLLBACK_HEAD;
+    harness.publisher.treeBySha.set(rollbackHead, [
+      dir('tree-src-rollback'),
+      entry('src/a.ts', 'a-old', '100644'),
+      entry('src/b.ts', 'b-1', '100644'),
+    ]);
+    await runRollbackWorker();
+    const row = await latestRollback();
+    // The parent directory id changed, but only src/a.ts is content: rollback ok.
+    expect(row?.completeness, JSON.stringify(row?.missingFiles)).toBe('complete');
+
+    // The same directory, but src/b.ts was also reverted: refused.
+    const strayHead = '3'.repeat(40);
+    await harness.publisher.updateBranch('acme/widgets', row!.branch!, strayHead);
+    harness.publisher.setHead(
+      strayHead,
+      {
+        ...harness.publisher.contents[rollbackHead],
+        'src/a.ts': 'export const a = 1;\n',
+        'src/b.ts': 'export const b = 0;\n',
+      },
+      [
+        dir('tree-src-rollback'),
+        entry('src/a.ts', 'a-old', '100644'),
+        entry('src/b.ts', 'b-0', '100644'),
+      ],
+    );
+    await harness.database
+      .update(rollbackRequests)
+      .set({ updatedAt: new Date(Date.now() - 60_000) })
+      .where(eq(rollbackRequests.publicationId, harness.publicationId));
+    await runRollbackWorker();
+    const stray = await latestRollback();
+    expect(stray?.completeness).toBe('partial');
+    expect(stray?.missingFiles).toContain('src/b.ts');
+  });
+
+  it('unblocks a resolution head whose first measurement failed', async () => {
+    const cookie = harness.cookies.get('Rikkanary') ?? '';
+    harness.publisher.moveTip('login.tsx', 'header-pr\nbody\nlater-line\n', 'later-edit');
+    harness.publisher.revertMode = 'conflict';
+    await initiate(cookie);
+    await runRollbackWorker();
+    const conflicted = await latestRollback();
+    expect(conflicted?.state).toBe('conflict');
+    const conflictedAt = conflicted!.prHeadSha!;
+
+    // The resolution is pushed, but the first read of it fails: the head is stored
+    // as `unknown` and the conflict must stand.
+    const resolvedHead = '6'.repeat(40);
+    await harness.publisher.updateBranch('acme/widgets', conflicted!.branch!, resolvedHead);
+    harness.publisher.setHead(
+      resolvedHead,
+      {
+        'login.tsx': 'header-old\nbody\nlater-line\n',
+        'readme.md': 'r2\n',
+        'later.ts': 'later1\n',
+      },
+      [
+        entry('login.tsx', 'resolved', '100644'),
+        entry('readme.md', 'r2', '100644'),
+        entry('later.ts', 'later1', '100644'),
+      ],
+    );
+    harness.publisher.unreadableRefs.add(resolvedHead);
+    await harness.database
+      .update(rollbackRequests)
+      .set({
+        updatedAt: new Date(Date.now() - 60_000),
+        completenessCheckedAt: new Date(Date.now() - 60_000),
+      })
+      .where(eq(rollbackRequests.publicationId, harness.publicationId));
+    await runRollbackWorker();
+    const unproven = await latestRollback();
+    expect(unproven?.prHeadSha).toBe(resolvedHead);
+    expect(unproven?.completeness).toBe('unknown');
+    expect(unproven?.state).toBe('conflict');
+    expect((await rollbacks(cookie)).data?.rollbacks[0]?.canRequestMerge).toBe(false);
+
+    // Reading works again on the SAME head — no new push is needed to unblock.
+    harness.publisher.unreadableRefs.delete(resolvedHead);
+    await harness.database
+      .update(rollbackRequests)
+      .set({
+        updatedAt: new Date(Date.now() - 60_000),
+        completenessCheckedAt: new Date(Date.now() - 60_000),
+      })
+      .where(eq(rollbackRequests.publicationId, harness.publicationId));
+    await runRollbackWorker();
+    const recovered = await latestRollback();
+    expect(recovered?.state).toBe('open');
+    expect(recovered?.conflictFiles).toEqual([]);
+    expect(recovered?.completeness).toBe('complete');
+    expect(recovered?.completenessHeadSha).toBe(resolvedHead);
+    expect(resolvedHead).not.toBe(conflictedAt);
+    expect((await rollbacks(cookie)).data?.rollbacks[0]?.canRequestMerge).toBe(true);
   });
 
   it('refuses a head that keeps an executable bit the source PR added', async () => {

@@ -37,7 +37,12 @@ const ROLLBACK_0035 = path.join(
   ROOT,
   'packages/db/migrations/rollback/0035_rollback_completeness_head.down.sql',
 );
+const ROLLBACK_0036 = path.join(
+  ROOT,
+  'packages/db/migrations/rollback/0036_rollback_conflict_head.down.sql',
+);
 const FORWARD_0035 = path.join(ROOT, 'packages/db/migrations/0035_rollback_completeness_head.sql');
+const FORWARD_0036 = path.join(ROOT, 'packages/db/migrations/0036_rollback_conflict_head.sql');
 const ROLLBACK_0034 = path.join(
   ROOT,
   'packages/db/migrations/rollback/0034_rollback_merge_link.down.sql',
@@ -49,6 +54,7 @@ let hash0032 = '';
 let hash0033 = '';
 let hash0034 = '';
 let hash0035 = '';
+let hash0036 = '';
 const databases: TestDatabase[] = [];
 
 function runScript(database: TestDatabase) {
@@ -140,6 +146,9 @@ describe('0031 rollback guards the merge audit', () => {
     hash0035 = createHash('sha256')
       .update(await readFile(FORWARD_0035))
       .digest('hex');
+    hash0036 = createHash('sha256')
+      .update(await readFile(FORWARD_0036))
+      .digest('hex');
   });
 
   it('refuses while any merge operation exists', async () => {
@@ -188,6 +197,13 @@ describe('0031 rollback guards the merge audit', () => {
     const database = await createTestDatabase();
     databases.push(database);
 
+    // 0036 (conflict head) is newer than 0035 and is reversed first.
+    const conflictHeadDown = spawnSync(
+      'psql',
+      [database.url, '-v', 'ON_ERROR_STOP=1', '-v', `hash=${hash0036}`, '-f', ROLLBACK_0036],
+      { encoding: 'utf8' },
+    );
+    expect(conflictHeadDown.stderr).toBe('');
     // 0035 (head-bound completeness) is later than 0034 and reversed first.
     const completenessDown = spawnSync(
       'psql',

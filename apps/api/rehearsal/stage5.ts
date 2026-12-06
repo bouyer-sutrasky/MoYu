@@ -1578,7 +1578,17 @@ async function main(): Promise<void> {
     overlapResolved.completenessHeadSha === resolvedHead,
     'the measurement is not bound to the resolution head',
   );
-  const resolvedEligibility = await eligibility(context.publisher, overlapResolved.prNumber!);
+  // A CI run for the freshly pushed resolution head can take a moment to appear;
+  // poll a bounded window instead of failing on the first pending read.
+  let resolvedEligibility = await eligibility(context.publisher, overlapResolved.prNumber!);
+  for (let tick = 0; tick < 60 && !resolvedEligibility.eligible; tick += 1) {
+    const pendingOnly = resolvedEligibility.reasons.every(
+      (reason) => reason.code === 'checks_pending' || reason.code === 'approvals_pending',
+    );
+    if (!pendingOnly) break;
+    await new Promise((resolve) => setTimeout(resolve, 5000));
+    resolvedEligibility = await eligibility(context.publisher, overlapResolved.prNumber!);
+  }
   assert(
     resolvedEligibility.eligible,
     `resolved overlap was refused: ${JSON.stringify(resolvedEligibility.reasons)}`,

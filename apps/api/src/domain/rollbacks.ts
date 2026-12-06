@@ -777,6 +777,8 @@ async function markRollback(
     missingFiles: string[];
     unverifiedFiles: string[];
     conflictFiles: string[];
+    /** The head a conflict was first observed at; null once no conflict stands. */
+    conflictHeadSha: string | null;
     baseCommit: string | null;
     message: string | null;
     response: unknown;
@@ -813,7 +815,14 @@ function authorOf(label: string): { name: string; email: string; date: string } 
 
 function treeMap(entries: TreeEntry[]): TreeMap {
   const map: TreeMap = new Map();
-  for (const entry of entries) map.set(entry.path, entry);
+  for (const entry of entries) {
+    // GitHub's recursive listing includes `type=tree` directory entries, whose
+    // object ids are derived from the files below them. A directory is not content:
+    // keeping it would make every changed directory look like a changed path (and
+    // every rollback inside one look like it touched an unrelated path).
+    if (entry.type === 'tree') continue;
+    map.set(entry.path, entry);
+  }
   return map;
 }
 
@@ -1178,10 +1187,18 @@ async function measureCompleteness(
 
   // 2. Nothing outside that set may change between the tip and the head. A
   //    rollback that also rewrites an unrelated file is not a rollback of this PR.
+  //
+  //    GitHub's recursive tree also lists `type=tree` directory entries, and a
+  //    directory's object id changes whenever any file below it changes. Those
+  //    entries are derived, not content: judging them would reject every rollback
+  //    inside a subdirectory. Only leaf entries (blobs, gitlinks, symlinks) count.
   const outsidePaths = new Set<string>();
   for (const map of [tipEntries, headEntries]) {
-    for (const path of map.keys()) {
-      if (!sourcePaths.has(path)) outsidePaths.add(path);
+    for (const [path, entry] of map) {
+      if (sourcePaths.has(path)) continue;
+      // Directories are derived from their contents, not content themselves.
+      if (entry.type === 'tree') continue;
+      outsidePaths.add(path);
     }
   }
   for (const path of outsidePaths) {
@@ -1195,6 +1212,9 @@ async function measureCompleteness(
         before.mode === after.mode &&
         before.type === after.type);
     if (same) continue;
+    // A directory that only changed because a source path below it changed is
+    // expected; a leaf change is not.
+    if (before?.type === 'tree' || after?.type === 'tree') continue;
     // Report it as an unexpected change, not as a missing source file: the
     // distinction tells the member which kind of defect to fix.
     verdicts.push({ path, verdict: 'not-restored' });
@@ -1235,6 +1255,12 @@ async function recordCreatedPullRequest(
       prTitle: input.prTitle,
       prState: 'open',
       conflictFiles: input.conflictFiles ?? [],
+      // Remember the head this conflict was first observed at, so clearing it can
+      // require a genuinely different head (see reconcileOpenRollback).
+      conflictHeadSha:
+        (input.conflictFiles ?? []).length > 0
+          ? (input.completenessHeadSha ?? input.prHeadSha)
+          : null,
       missingFiles: input.missingFiles ?? [],
       unverifiedFiles: input.unverifiedFiles ?? [],
       completeness: input.completeness ?? 'unknown',
@@ -1512,11 +1538,21 @@ async function reconcileOpenRollback(
       patch.completenessCheckedAt = new Date();
       patch.missingFiles = measured.missingFiles;
       patch.unverifiedFiles = measured.unverifiedFiles;
-      // A conflict only clears when a *new* head arrives that measures complete:
-      // the member or Superagent must actually push a resolution. Merely
-      // re-measuring the conflicting head must not unblock it.
-      if (measured.completeness === 'complete' && headMoved) {
+      // A conflict only clears on a head that differs from the one the conflict
+      // was observed at, and only once that head measures complete.
+      //
+      // Comparing with `conflictHeadSha` (not with the previously stored head)
+      // matters: if the first read of a resolution head fails, that head is stored
+      // as `unknown`. A later successful retry sees `headMoved === false`, so a
+      // head-movement test would keep the conflict forever even though the very
+      // same head now proves a complete restore.
+      const conflictedAt = row.conflictHeadSha ?? null;
+      const headIsNewer = conflictedAt === null || conflictedAt !== detail.headSha;
+      if (measured.completeness === 'complete' && headIsNewer) {
         patch.conflictFiles = [];
+        patch.conflictHeadSha = null;
+        // The conflict message described a state that no longer holds.
+        if (row.state === 'conflict') patch.message = null;
       }
     } catch (error) {
       // Could not measure: bind the head anyway and refuse merging until proven.

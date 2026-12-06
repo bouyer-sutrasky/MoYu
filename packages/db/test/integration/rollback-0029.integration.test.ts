@@ -48,7 +48,12 @@ const ROLLBACK_0035 = path.join(
   ROOT,
   'packages/db/migrations/rollback/0035_rollback_completeness_head.down.sql',
 );
+const ROLLBACK_0036 = path.join(
+  ROOT,
+  'packages/db/migrations/rollback/0036_rollback_conflict_head.down.sql',
+);
 const FORWARD_0035 = path.join(ROOT, 'packages/db/migrations/0035_rollback_completeness_head.sql');
+const FORWARD_0036 = path.join(ROOT, 'packages/db/migrations/0036_rollback_conflict_head.sql');
 const ROLLBACK_0034 = path.join(
   ROOT,
   'packages/db/migrations/rollback/0034_rollback_merge_link.down.sql',
@@ -62,6 +67,7 @@ let hash0032 = '';
 let hash0033 = '';
 let hash0034 = '';
 let hash0035 = '';
+let hash0036 = '';
 const databases: TestDatabase[] = [];
 
 function runScript(database: TestDatabase, file = ROLLBACK_0029, hash = hash0029) {
@@ -157,6 +163,9 @@ describe('0029 rollback guards the publication log', () => {
     hash0035 = createHash('sha256')
       .update(await readFile(FORWARD_0035))
       .digest('hex');
+    hash0036 = createHash('sha256')
+      .update(await readFile(FORWARD_0036))
+      .digest('hex');
   });
 
   it('refuses while a publication still has an unresolved remote outcome', async () => {
@@ -232,6 +241,12 @@ describe('0029 rollback guards the publication log', () => {
     databases.push(database);
 
     // 0035 adds the head-bound completeness columns and must be reversed first.
+
+    // 0036 (conflict head) is newer than 0035 and must be reversed before it.
+    const conflictHead = runScript(database, ROLLBACK_0036, hash0036);
+    if (conflictHead.status !== 0) {
+      return conflictHead;
+    }
 
     const completenessHead = runScript(database, ROLLBACK_0035, hash0035);
 

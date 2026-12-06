@@ -253,6 +253,13 @@
       "when": 1796541153101,
       "tag": "0035_rollback_completeness_head",
       "breakpoints": true
+    },
+    {
+      "idx": 36,
+      "version": "7",
+      "when": 1796541155101,
+      "tag": "0036_rollback_conflict_head",
+      "breakpoints": true
     }
   ]
 }

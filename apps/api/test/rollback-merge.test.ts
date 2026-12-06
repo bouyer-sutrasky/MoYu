@@ -158,6 +158,63 @@ describe('rollback completeness per path', () => {
     );
   });
 
+  it('refuses a resolution that loses pre-PR content or unrelated lines', () => {
+    // The reviewer's minimal example: header/old/footer, the PR swaps `old` for
+    // `new`, a later commit swaps it for `later`. The merge conflicts in the middle
+    // line only — so `header` and `footer` are settled and must survive verbatim.
+    const pre = ['header', 'old', 'footer'].join('\n');
+    const post = ['header', 'new', 'footer'].join('\n');
+    const tip = ['header', 'later', 'footer'].join('\n');
+
+    // Correct: PR's line gone, later line kept, settled lines intact.
+    expect(judgeRestored({ pre, post, tip, head: ['header', 'later', 'footer'].join('\n') })).toBe(
+      'restored',
+    );
+    // Drops the content the settled region already fixed.
+    expect(judgeRestored({ pre, post, tip, head: 'later' })).toBe('not-restored');
+    // Drops only the unrelated trailing line.
+    expect(judgeRestored({ pre, post, tip, head: ['header', 'later'].join('\n') })).toBe(
+      'not-restored',
+    );
+    // Deletes only the unrelated leading line.
+    expect(judgeRestored({ pre, post, tip, head: ['later', 'footer'].join('\n') })).toBe(
+      'not-restored',
+    );
+    // Reorders lines outside the conflicted region.
+    expect(judgeRestored({ pre, post, tip, head: ['footer', 'later', 'header'].join('\n') })).toBe(
+      'not-restored',
+    );
+    // Keeps the line the PR introduced next to the later one.
+    expect(
+      judgeRestored({ pre, post, tip, head: ['header', 'new', 'later', 'footer'].join('\n') }),
+    ).toBe('not-restored');
+  });
+
+  it('only lets a resolution rewrite the conflicted region, not the whole file', () => {
+    // Two separated conflicts with a settled block between them: the block must
+    // come back unchanged and in order even when both conflicts are resolved.
+    const pre = ['a-old', 'keep-1', 'keep-2', 'b-old'].join('\n');
+    const post = ['a-pr', 'keep-1', 'keep-2', 'b-pr'].join('\n');
+    const tip = ['a-later', 'keep-1', 'keep-2', 'b-later'].join('\n');
+    expect(
+      judgeRestored({
+        pre,
+        post,
+        tip,
+        head: ['a-later', 'keep-1', 'keep-2', 'b-later'].join('\n'),
+      }),
+    ).toBe('restored');
+    // The settled block moved: not a resolution of the conflicts.
+    expect(
+      judgeRestored({
+        pre,
+        post,
+        tip,
+        head: ['a-later', 'keep-2', 'keep-1', 'b-later'].join('\n'),
+      }),
+    ).toBe('not-restored');
+  });
+
   it('rejects a wholesale revert that drops the later edit', () => {
     expect(judgeRestored({ pre, post, tip, head: pre })).toBe('not-restored');
   });

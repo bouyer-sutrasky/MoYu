@@ -84,6 +84,13 @@ export const rollbackRequests = pgTable(
     unverifiedFiles: jsonb('unverified_files').$type<string[]>().notNull().default([]),
     /** Candidate conflict files: source files also touched after the squash commit. */
     conflictFiles: jsonb('conflict_files').$type<string[]>().notNull().default([]),
+    /**
+     * The rollback head that first showed these conflicts. Clearing them requires a
+     * *different* head, compared with this value rather than with the previous
+     * stored head — otherwise a resolution head whose first measurement failed
+     * would never be able to unblock.
+     */
+    conflictHeadSha: text('conflict_head_sha'),
     /** Private follow-up task asking Superagent to resolve a conflict on the branch. */
     resolutionConversationId: uuid('resolution_conversation_id').references(
       () => conversations.id,
