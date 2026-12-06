@@ -42,6 +42,21 @@ const ROLLBACK_0031 = path.join(
   'packages/db/migrations/rollback/0031_worried_morph.down.sql',
 );
 const FORWARD_0031 = path.join(ROOT, 'packages/db/migrations/0031_worried_morph.sql');
+const ROLLBACK_0032 = path.join(
+  ROOT,
+  'packages/db/migrations/rollback/0032_rollback_requests.down.sql',
+);
+const FORWARD_0032 = path.join(ROOT, 'packages/db/migrations/0032_rollback_requests.sql');
+const ROLLBACK_0033 = path.join(
+  ROOT,
+  'packages/db/migrations/rollback/0033_rollback_projection.down.sql',
+);
+const ROLLBACK_0034 = path.join(
+  ROOT,
+  'packages/db/migrations/rollback/0034_rollback_merge_link.down.sql',
+);
+const FORWARD_0033 = path.join(ROOT, 'packages/db/migrations/0033_rollback_projection.sql');
+const FORWARD_0034 = path.join(ROOT, 'packages/db/migrations/0034_rollback_merge_link.sql');
 
 let hash0026 = '';
 let hash0027 = '';
@@ -49,6 +64,9 @@ let hash0028 = '';
 let hash0029 = '';
 let hash0030 = '';
 let hash0031 = '';
+let hash0032 = '';
+let hash0033 = '';
+let hash0034 = '';
 const databases: TestDatabase[] = [];
 
 function runScript(database: TestDatabase, file: string, scriptHash: string) {
@@ -105,6 +123,15 @@ describe('0026 rollback guard and authorised purge path', () => {
       .digest('hex');
     hash0031 = createHash('sha256')
       .update(await readFile(FORWARD_0031))
+      .digest('hex');
+    hash0032 = createHash('sha256')
+      .update(await readFile(FORWARD_0032))
+      .digest('hex');
+    hash0033 = createHash('sha256')
+      .update(await readFile(FORWARD_0033))
+      .digest('hex');
+    hash0034 = createHash('sha256')
+      .update(await readFile(FORWARD_0034))
       .digest('hex');
   });
 
@@ -235,6 +262,15 @@ describe('0026 rollback guard and authorised purge path', () => {
 
     // Documented reverse order: 0029, 0028, then 0027, then 0026. Stage 1 still
     // needs 0025, so the stage-1 stop point is here; do not reverse 0025.
+    const rollbackLinkDown = runScript(database, ROLLBACK_0034, hash0034);
+    expect(rollbackLinkDown.stderr).toBe('');
+    expect(rollbackLinkDown.status).toBe(0);
+    const rollbackProjectionDown = runScript(database, ROLLBACK_0033, hash0033);
+    expect(rollbackProjectionDown.stderr).toBe('');
+    expect(rollbackProjectionDown.status).toBe(0);
+    const rollbackRequestsDown = runScript(database, ROLLBACK_0032, hash0032);
+    expect(rollbackRequestsDown.stderr).toBe('');
+    expect(rollbackRequestsDown.status).toBe(0);
     const mergeAuditDown = runScript(database, ROLLBACK_0031, hash0031);
     expect(mergeAuditDown.stderr).toBe('');
     expect(mergeAuditDown.status).toBe(0);

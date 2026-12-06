@@ -1,0 +1,47 @@
+{
+  "variant": "after",
+  "baseUrl": "http://127.0.0.1:4340",
+  "checkedAt": "2026-12-06T08:37:03.563Z",
+  "checks": {
+    "apiHealthy": true,
+    "rollbackEntryVisible": true,
+    "rollbackPrCreated": true,
+    "rollbackDiffRendered": true,
+    "rollbackCiDisablesMerge": true,
+    "secondMemberMergedRollback": true,
+    "rollbackMergeShaAndIdentity": true,
+    "mobileInlineRollback": true,
+    "mobileNoHorizontalOverflow": true,
+    "conflictScenarioRendered": true,
+    "conflictAssistanceOffered": true
+  },
+  "mock": {
+    "mode": "conflict",
+    "sourceMerged": true,
+    "sourceRolledBack": false,
+    "revertCalls": 2,
+    "rollbackChecks": "passed",
+    "rollbackMergeable": true,
+    "rollbackMerged": true,
+    "rollbackMergedSha": "ffffffffffffffffffffffffffffffffffffffff",
+    "rollbackMergedAt": "2026-12-06T08:36:52.750Z",
+    "rollbackChecksIgnored": 0,
+    "mergeCalls": [
+      {
+        "sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "method": "squash",
+        "authorization": "Bearer installation-token",
+        "at": "2026-12-06T08:36:52.750Z"
+      }
+    ]
+  },
+  "publication": {
+    "pr_state": "merged",
+    "pr_head_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "merged_sha": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+    "rollback_state": "merged",
+    "rollback_pr_number": 78,
+    "rollback_merged_sha": "ffffffffffffffffffffffffffffffffffffffff"
+  },
+  "note": "GitHub is a local controllable API double; the App token path, API, rollback worker, merge worker and browser are real. The real remediation rehearsal (real GitHub + real PostgreSQL) is recorded in real-rehearsal.json; an App installation on the owner test repository remains unverified."
+}

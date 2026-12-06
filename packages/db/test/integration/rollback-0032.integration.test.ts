@@ -1,0 +1,261 @@
+import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { readFile } from 'node:fs/promises';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+import { eq } from 'drizzle-orm';
+import { afterEach, beforeAll, describe, expect, it } from 'vitest';
+
+import { migrateDatabase } from '../../src/migrate';
+import {
+  organizationPublications,
+  organizations,
+  owners,
+  publicationMergeOperations,
+  repositories,
+  rollbackRequests,
+} from '../../src/schema';
+import { createTestDatabase, type TestDatabase } from './helpers';
+
+const ROOT = fileURLToPath(new URL('../../../../', import.meta.url));
+
+const FORWARD_0032 = path.join(ROOT, 'packages/db/migrations/0032_rollback_requests.sql');
+const ROLLBACK_0032 = path.join(
+  ROOT,
+  'packages/db/migrations/rollback/0032_rollback_requests.down.sql',
+);
+const FORWARD_0033 = path.join(ROOT, 'packages/db/migrations/0033_rollback_projection.sql');
+const ROLLBACK_0033 = path.join(
+  ROOT,
+  'packages/db/migrations/rollback/0033_rollback_projection.down.sql',
+);
+const FORWARD_0034 = path.join(ROOT, 'packages/db/migrations/0034_rollback_merge_link.sql');
+const ROLLBACK_0034 = path.join(
+  ROOT,
+  'packages/db/migrations/rollback/0034_rollback_merge_link.down.sql',
+);
+
+let hash0032 = '';
+let hash0033 = '';
+let hash0034 = '';
+const databases: TestDatabase[] = [];
+
+function runScript(database: TestDatabase, file: string, hash: string) {
+  return spawnSync(
+    'psql',
+    [database.url, '-v', 'ON_ERROR_STOP=1', '-v', `hash=${hash}`, '-f', file],
+    { encoding: 'utf8' },
+  );
+}
+
+/** Reverse order is 0034 → 0033 → 0032; each later migration depends on the earlier one. */
+function reverseAll(database: TestDatabase) {
+  const link = runScript(database, ROLLBACK_0034, hash0034);
+  if (link.status !== 0) return link;
+  const projection = runScript(database, ROLLBACK_0033, hash0033);
+  if (projection.status !== 0) return projection;
+  return runScript(database, ROLLBACK_0032, hash0032);
+}
+
+async function stageFiveState(database: TestDatabase): Promise<{
+  table: boolean;
+  projectionColumns: string[];
+  mergeLinkColumn: boolean;
+}> {
+  const table = await database.pool.query<{ table_name: string }>(
+    `select table_name from information_schema.tables
+      where table_schema = 'public' and table_name = 'rollback_requests'`,
+  );
+  const projectionColumns = await database.pool.query<{ column_name: string }>(
+    `select column_name from information_schema.columns
+      where table_schema = 'public' and table_name = 'organization_publications'
+        and column_name like 'rollback_%'
+      order by column_name`,
+  );
+  const mergeLink = await database.pool.query<{ column_name: string }>(
+    `select column_name from information_schema.columns
+      where table_schema = 'public' and table_name = 'publication_merge_operations'
+        and column_name = 'rollback_request_id'`,
+  );
+  return {
+    table: (table.rowCount ?? 0) > 0,
+    projectionColumns: projectionColumns.rows.map((row) => row.column_name),
+    mergeLinkColumn: (mergeLink.rowCount ?? 0) > 0,
+  };
+}
+
+async function seedScope(database: TestDatabase) {
+  const [owner] = await database.db
+    .insert(owners)
+    .values({ displayName: 'Stage Five Owner', loginName: 'Xero-Blip' })
+    .returning();
+  const [organization] = await database.db
+    .insert(organizations)
+    .values({ displayName: 'back in panheadGG' })
+    .returning();
+  const [repository] = await database.db
+    .insert(repositories)
+    .values({
+      ownerId: owner!.id,
+      organizationId: organization!.id,
+      fullName: 'acme/widgets',
+      githubRepositoryId: 900,
+      status: 'active',
+    })
+    .returning();
+  const [publication] = await database.db
+    .insert(organizationPublications)
+    .values({
+      organizationId: organization!.id,
+      repositoryId: repository!.id,
+      issueNumber: 42,
+      issueUrl: 'https://github.com/acme/widgets/issues/42',
+      issueTitle: 'Login focus',
+      sourceOwnerId: owner!.id,
+      prNumber: 77,
+      prId: 8001,
+      prUrl: 'https://github.com/acme/widgets/pull/77',
+      prHeadSha: 'a'.repeat(40),
+      prState: 'merged',
+      mergedSha: 'e'.repeat(40),
+      mergedAt: new Date(),
+    })
+    .returning();
+  return {
+    owner: owner!,
+    organization: organization!,
+    repository: repository!,
+    publication: publication!,
+  };
+}
+
+afterEach(async () => {
+  while (databases.length > 0) await databases.pop()?.drop();
+});
+
+describe('0032–0034 rollback guards the rollback history', () => {
+  beforeAll(async () => {
+    hash0032 = createHash('sha256')
+      .update(await readFile(FORWARD_0032))
+      .digest('hex');
+    hash0033 = createHash('sha256')
+      .update(await readFile(FORWARD_0033))
+      .digest('hex');
+    hash0034 = createHash('sha256')
+      .update(await readFile(FORWARD_0034))
+      .digest('hex');
+  });
+
+  it('refuses to drop the rollback link while a merge operation uses it', async () => {
+    const database = await createTestDatabase();
+    databases.push(database);
+    const scope = await seedScope(database);
+    const [rollback] = await database.db
+      .insert(rollbackRequests)
+      .values({
+        organizationId: scope.organization.id,
+        repositoryId: scope.repository.id,
+        publicationId: scope.publication.id,
+        sourcePrNumber: 77,
+        sourcePrUrl: 'https://github.com/acme/widgets/pull/77',
+        sourceMergedSha: 'e'.repeat(40),
+        sourceBaseBranch: 'main',
+        requestedBy: scope.owner.id,
+        clientRequestId: 'rollback-request',
+        state: 'open',
+        prNumber: 78,
+        prUrl: 'https://github.com/acme/widgets/pull/78',
+        prState: 'open',
+      })
+      .returning();
+    await database.db.insert(publicationMergeOperations).values({
+      organizationId: scope.organization.id,
+      repositoryId: scope.repository.id,
+      publicationId: scope.publication.id,
+      kind: 'rollback',
+      rollbackRequestId: rollback!.id,
+      prNumber: 78,
+      sourceOwnerId: scope.owner.id,
+      requestedBy: scope.owner.id,
+      clientRequestId: 'merge-rollback',
+      expectedHeadSha: 'b'.repeat(40),
+      state: 'pending',
+    });
+
+    const down = runScript(database, ROLLBACK_0034, hash0034);
+    expect(down.status).not.toBe(0);
+    expect(down.stderr).toContain('rollback merge operation(s) exist');
+    expect((await stageFiveState(database)).mergeLinkColumn).toBe(true);
+  });
+
+  it('refuses to drop the projection while a publication records a rollback', async () => {
+    const database = await createTestDatabase();
+    databases.push(database);
+    const scope = await seedScope(database);
+    await database.db
+      .update(organizationPublications)
+      .set({ rollbackState: 'open', rollbackPrNumber: 78 })
+      .where(eq(organizationPublications.id, scope.publication.id));
+
+    const link = runScript(database, ROLLBACK_0034, hash0034);
+    expect(link.status).toBe(0);
+    const down = runScript(database, ROLLBACK_0033, hash0033);
+    expect(down.status).not.toBe(0);
+    expect(down.stderr).toContain('record a rollback');
+    expect((await stageFiveState(database)).projectionColumns).toContain('rollback_state');
+  });
+
+  it('refuses to drop the request history while a rollback exists', async () => {
+    const database = await createTestDatabase();
+    databases.push(database);
+    const scope = await seedScope(database);
+    await database.db.insert(rollbackRequests).values({
+      organizationId: scope.organization.id,
+      repositoryId: scope.repository.id,
+      publicationId: scope.publication.id,
+      sourcePrNumber: 77,
+      sourcePrUrl: 'https://github.com/acme/widgets/pull/77',
+      sourceMergedSha: 'e'.repeat(40),
+      sourceBaseBranch: 'main',
+      requestedBy: scope.owner.id,
+      clientRequestId: 'rollback-request',
+      state: 'closed',
+    });
+
+    expect(runScript(database, ROLLBACK_0034, hash0034).status).toBe(0);
+    expect(runScript(database, ROLLBACK_0033, hash0033).status).toBe(0);
+    const down = runScript(database, ROLLBACK_0032, hash0032);
+    expect(down.status).not.toBe(0);
+    expect(down.stderr).toContain('rollback request(s) exist');
+    expect((await stageFiveState(database)).table).toBe(true);
+  });
+
+  it('reverses cleanly and can be re-applied', async () => {
+    const database = await createTestDatabase();
+    databases.push(database);
+
+    const down = reverseAll(database);
+    expect(down.stderr).toBe('');
+    expect(down.status).toBe(0);
+    expect(await stageFiveState(database)).toEqual({
+      table: false,
+      projectionColumns: [],
+      mergeLinkColumn: false,
+    });
+
+    await migrateDatabase(database.db);
+    const reapplied = await stageFiveState(database);
+    expect(reapplied.table).toBe(true);
+    expect(reapplied.mergeLinkColumn).toBe(true);
+    expect(reapplied.projectionColumns).toEqual([
+      'rollback_completeness',
+      'rollback_merged_at',
+      'rollback_merged_sha',
+      'rollback_pr_number',
+      'rollback_pr_url',
+      'rollback_requested_by',
+      'rollback_state',
+    ]);
+  });
+});

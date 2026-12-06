@@ -32,12 +32,14 @@ import { registerConversationRoutes } from './routes/conversations';
 import { registerEventRoutes } from './routes/events';
 import { registerHistoryRoutes } from './routes/history';
 import { registerMergeRoutes } from './routes/merges';
+import { registerRollbackRoutes } from './routes/rollbacks';
 import { registerOrganizationRoutes } from './routes/organizations';
 import { registerPublicationRoutes } from './routes/publications';
 import { registerPreferenceRoutes } from './routes/preferences';
 import { registerRuntimeRoutes } from './routes/runtime';
 import { processPublishingOperations, reconcilePublishedPullRequests } from './domain/publications';
 import { processPublicationMergeOperations } from './domain/merges';
+import { processRollbackOperations } from './domain/rollbacks';
 import { createGitHubPublisher, type GitHubPublisher } from './github/publish';
 import { registerRepositoryRoutes } from './routes/repositories';
 import { registerSuperagentSettingsRoutes } from './routes/superagent-settings';
@@ -93,6 +95,7 @@ export function buildApp({
   let publicationTimer: NodeJS.Timeout | undefined;
   let publicationReconcileTimer: NodeJS.Timeout | undefined;
   let mergeTimer: NodeJS.Timeout | undefined;
+  let rollbackTimer: NodeJS.Timeout | undefined;
   if (database) {
     // A removal is a supervisor call plus two durable writes. A service restart
     // between them must not leave the repository permanently "deleting": mark it
@@ -127,6 +130,7 @@ export function buildApp({
     if (publicationTimer) clearInterval(publicationTimer);
     if (publicationReconcileTimer) clearInterval(publicationReconcileTimer);
     if (mergeTimer) clearInterval(mergeTimer);
+    if (rollbackTimer) clearInterval(rollbackTimer);
     if (ownsEventBus) {
       eventBus.close();
     }
@@ -257,6 +261,30 @@ export function buildApp({
         if (backgroundWorkers) void runMergeCycle();
       },
     });
+    let rollingBack = false;
+    const runRollbackCycle = async () => {
+      if (rollingBack) return;
+      rollingBack = true;
+      try {
+        await processRollbackOperations(publicationDependencies, app.log);
+      } catch (error) {
+        app.log.warn(
+          { err: error, event: 'publication.rollback_worker_failed' },
+          'rollback worker iteration failed',
+        );
+      } finally {
+        rollingBack = false;
+      }
+    };
+    registerRollbackRoutes(app, {
+      config,
+      database,
+      authenticate,
+      publisher,
+      kick: () => {
+        if (backgroundWorkers) void runRollbackCycle();
+      },
+    });
     // Resume interrupted publication attempts after a restart and keep
     // refreshing open published PRs from GitHub. Both are bounded ticks; the
     // request path only queues work and never waits for GitHub.
@@ -274,6 +302,10 @@ export function buildApp({
         void runMergeCycle();
       }, 2_000);
       mergeTimer.unref();
+      rollbackTimer = setInterval(() => {
+        void runRollbackCycle();
+      }, 2_000);
+      rollbackTimer.unref();
       await runPublicationCycle();
     });
     registerPreferenceRoutes(app, { config, database, authenticate });

@@ -23,8 +23,26 @@ const ROLLBACK_0031 = path.join(
   'packages/db/migrations/rollback/0031_worried_morph.down.sql',
 );
 const FORWARD_0031 = path.join(ROOT, 'packages/db/migrations/0031_worried_morph.sql');
+const ROLLBACK_0032 = path.join(
+  ROOT,
+  'packages/db/migrations/rollback/0032_rollback_requests.down.sql',
+);
+const FORWARD_0032 = path.join(ROOT, 'packages/db/migrations/0032_rollback_requests.sql');
+const ROLLBACK_0033 = path.join(
+  ROOT,
+  'packages/db/migrations/rollback/0033_rollback_projection.down.sql',
+);
+const FORWARD_0033 = path.join(ROOT, 'packages/db/migrations/0033_rollback_projection.sql');
+const ROLLBACK_0034 = path.join(
+  ROOT,
+  'packages/db/migrations/rollback/0034_rollback_merge_link.down.sql',
+);
+const FORWARD_0034 = path.join(ROOT, 'packages/db/migrations/0034_rollback_merge_link.sql');
 
 let hash0031 = '';
+let hash0032 = '';
+let hash0033 = '';
+let hash0034 = '';
 const databases: TestDatabase[] = [];
 
 function runScript(database: TestDatabase) {
@@ -104,6 +122,15 @@ describe('0031 rollback guards the merge audit', () => {
     hash0031 = createHash('sha256')
       .update(await readFile(FORWARD_0031))
       .digest('hex');
+    hash0032 = createHash('sha256')
+      .update(await readFile(FORWARD_0032))
+      .digest('hex');
+    hash0033 = createHash('sha256')
+      .update(await readFile(FORWARD_0033))
+      .digest('hex');
+    hash0034 = createHash('sha256')
+      .update(await readFile(FORWARD_0034))
+      .digest('hex');
   });
 
   it('refuses while any merge operation exists', async () => {
@@ -152,6 +179,24 @@ describe('0031 rollback guards the merge audit', () => {
     const database = await createTestDatabase();
     databases.push(database);
 
+    const laterDown = spawnSync(
+      'psql',
+      [database.url, '-v', 'ON_ERROR_STOP=1', '-v', `hash=${hash0034}`, '-f', ROLLBACK_0034],
+      { encoding: 'utf8' },
+    );
+    expect(laterDown.stderr).toBe('');
+    const projectionDown = spawnSync(
+      'psql',
+      [database.url, '-v', 'ON_ERROR_STOP=1', '-v', `hash=${hash0033}`, '-f', ROLLBACK_0033],
+      { encoding: 'utf8' },
+    );
+    expect(projectionDown.stderr).toBe('');
+    const requestsDown = spawnSync(
+      'psql',
+      [database.url, '-v', 'ON_ERROR_STOP=1', '-v', `hash=${hash0032}`, '-f', ROLLBACK_0032],
+      { encoding: 'utf8' },
+    );
+    expect(requestsDown.stderr).toBe('');
     const down = runScript(database);
     expect(down.stderr).toBe('');
     expect(down.status).toBe(0);

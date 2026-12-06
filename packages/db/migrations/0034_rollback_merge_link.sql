@@ -1,0 +1,2 @@
+ALTER TABLE "publication_merge_operations" ADD COLUMN "rollback_request_id" uuid;--> statement-breakpoint
+ALTER TABLE "publication_merge_operations" ADD CONSTRAINT "publication_merge_operations_rollback_request_id_rollback_requests_id_fk" FOREIGN KEY ("rollback_request_id") REFERENCES "public"."rollback_requests"("id") ON DELETE cascade ON UPDATE no action;

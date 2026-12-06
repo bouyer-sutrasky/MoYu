@@ -16,6 +16,7 @@ import { organizationPublications } from './organization-publications';
 import { organizations } from './organizations';
 import { owners } from './owners';
 import { repositories } from './repositories';
+import { rollbackRequests } from './rollback-requests';
 
 /**
  * One member-confirmed merge attempt for exactly one rendered head SHA.
@@ -43,8 +44,12 @@ export const publicationMergeOperations = pgTable(
     publicationId: uuid('publication_id')
       .notNull()
       .references(() => organizationPublications.id, { onDelete: 'cascade' }),
-    /** `merge` for a task PR; `rollback` is reserved for the stage-5 path. */
+    /** `merge` for a task PR; `rollback` for the rollback PR's own merge. */
     kind: text('kind').notNull().default('merge'),
+    /** The rollback request whose PR this operation merges; null for task PRs. */
+    rollbackRequestId: uuid('rollback_request_id').references(() => rollbackRequests.id, {
+      onDelete: 'cascade',
+    }),
     prNumber: integer('pr_number').notNull(),
     prId: bigint('pr_id', { mode: 'number' }),
     /** Task initiator at request time, copied for the audit trail. */

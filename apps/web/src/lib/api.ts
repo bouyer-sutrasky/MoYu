@@ -38,7 +38,10 @@ import {
   repositoryRuntimeDataSchema,
   githubRepositoryListDataSchema,
   historySearchDataSchema,
+  recoveryGuideSchema,
   repositoryPreferencesDataSchema,
+  rollbackDataSchema,
+  rollbackListDataSchema,
   revokeSessionDataSchema,
   sessionListDataSchema,
   taskCommandDataSchema,
@@ -66,6 +69,9 @@ import {
   type MessageDetailData,
   type MessageListData,
   type MergeOperationData,
+  type RecoveryGuide,
+  type RollbackData,
+  type RollbackListData,
   type MergeRequestInput,
   type ModelListData,
   type NewTaskFromTaskData,
@@ -355,6 +361,62 @@ export const api = {
         activityId,
       )}/review`,
       activityReviewDataSchema,
+    );
+  },
+  organizationRollbacks(organizationId: string, activityId: string): Promise<RollbackListData> {
+    return request(
+      `/api/v1/organizations/${encodeURIComponent(organizationId)}/activity/${encodeURIComponent(
+        activityId,
+      )}/rollbacks`,
+      rollbackListDataSchema,
+    );
+  },
+  requestOrganizationRollback(
+    organizationId: string,
+    activityId: string,
+    input: { clientRequestId: string },
+  ): Promise<RollbackData> {
+    return request(
+      `/api/v1/organizations/${encodeURIComponent(organizationId)}/activity/${encodeURIComponent(
+        activityId,
+      )}/rollbacks`,
+      rollbackDataSchema,
+      { method: 'POST', body: input },
+    );
+  },
+  requestRollbackResolution(
+    organizationId: string,
+    activityId: string,
+    rollbackId: string,
+  ): Promise<RollbackData> {
+    return request(
+      `/api/v1/organizations/${encodeURIComponent(organizationId)}/activity/${encodeURIComponent(
+        activityId,
+      )}/rollbacks/${encodeURIComponent(rollbackId)}/resolution`,
+      rollbackDataSchema,
+      { method: 'POST', body: {} },
+    );
+  },
+  requestRollbackMerge(
+    organizationId: string,
+    activityId: string,
+    rollbackId: string,
+    input: MergeRequestInput,
+  ): Promise<MergeOperationData> {
+    return request(
+      `/api/v1/organizations/${encodeURIComponent(organizationId)}/activity/${encodeURIComponent(
+        activityId,
+      )}/rollbacks/${encodeURIComponent(rollbackId)}/merge`,
+      mergeOperationDataSchema,
+      { method: 'POST', body: input },
+    );
+  },
+  recoveryGuide(organizationId: string, activityId: string): Promise<RecoveryGuide> {
+    return request(
+      `/api/v1/organizations/${encodeURIComponent(organizationId)}/activity/${encodeURIComponent(
+        activityId,
+      )}/recovery-guide`,
+      recoveryGuideSchema,
     );
   },
   requestOrganizationMerge(

@@ -1,0 +1,28 @@
+{
+  "variant": "before",
+  "baseUrl": "http://127.0.0.1:4341",
+  "checkedAt": "2026-12-06T08:38:20.848Z",
+  "checks": {
+    "apiHealthy": true,
+    "beforeLacksRollback": true
+  },
+  "mock": {
+    "mode": "clean",
+    "sourceMerged": true,
+    "sourceRolledBack": false,
+    "revertCalls": 0,
+    "rollbackChecks": "passed",
+    "rollbackMergeable": true,
+    "rollbackMerged": false,
+    "rollbackMergedSha": null,
+    "rollbackMergedAt": null,
+    "rollbackChecksIgnored": 0,
+    "mergeCalls": []
+  },
+  "publication": {
+    "pr_state": "merged",
+    "pr_head_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "merged_sha": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+  },
+  "note": "GitHub is a local controllable API double; the App token path, API, rollback worker, merge worker and browser are real. The real remediation rehearsal (real GitHub + real PostgreSQL) is recorded in real-rehearsal.json; an App installation on the owner test repository remains unverified."
+}

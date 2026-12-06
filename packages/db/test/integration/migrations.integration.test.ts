@@ -29,6 +29,7 @@ const EXPECTED_TABLES = [
   'repository_audit_events',
   'repository_instances',
   'repository_preferences',
+  'rollback_requests',
   'runtime_cursors',
   'runtime_lease_events',
   'runtime_leases',

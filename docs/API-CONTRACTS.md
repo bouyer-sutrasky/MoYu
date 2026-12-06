@@ -158,6 +158,47 @@ PR 返回 409，且不会改变第一条 PR 的已有（含失败）操作。重
 （GitHub 合并/入队应答）。团队动态投影同时保存 `merged_sha` 与 `merged_at`，供阶段 5 回滚
 定位真实源 PR 与落地 SHA。
 
+## 阶段 5 回滚、跨阶段验收与发布交接
+
+阶段 5 增加三张/组结构：`0032_rollback_requests` 新建 `rollback_requests`（一次成员发起的回滚
+及其完整历史），`0033_rollback_projection` 给 `organization_publications` 增加只读投影列，
+`0034_rollback_merge_link` 给 `publication_merge_operations` 增加 `rollback_request_id`。
+回滚 PR 的合并仍走阶段 4 的同一套资格判断、SHA 绑定、审批与机器人 squash 执行路径。
+
+| 接口 | 请求 | 响应/约束 |
+| --- | --- | --- |
+| GET /api/v1/organizations/:id/activity/:activityId/rollbacks | 无 | 仅组织成员。返回该 PR 的回滚历史（新的在前，包含已关闭未合入的记录）、`canInitiate` 与全部拒绝原因。每项含回滚状态、发起账号、原 PR 编号/URL、原合并 SHA、目标分支、回滚 PR、撤销完整性、未恢复文件、冲突文件、回滚 PR 自己的阶段 4 `eligibility` 与差异、最近一次回滚合并操作、Superagent 协助状态与是否已停止自动协助。 |
+| POST /api/v1/organizations/:id/activity/:activityId/rollbacks | `{clientRequestId}` | 仅组织成员。服务端从已发布行读取原 PR 与目标分支，并用 GitHub 重新确认原 PR 已合并、读取实际 squash 提交（`merge_commit_sha`）；浏览器不能传 PR、仓库或 SHA。已有进行中回滚（`pending/creating/conflict/open`）时复用同一记录并返回 `reused:true`；同一 `clientRequestId` 幂等；已关闭/失败的历史保留但不阻止新回滚；原 PR 已实际回滚后返回 409。返回 202。 |
+| POST /api/v1/organizations/:id/activity/:activityId/rollbacks/:rollbackId/resolution | `{}` | 仅组织成员。只为 `conflict` 状态创建一条私有 Superagent 后续任务（回滚分支为新任务 base branch），消息含原 PR、原合并 SHA 与冲突文件；重复请求返回同一任务，不重复建单。 |
+| POST /api/v1/organizations/:id/activity/:activityId/rollbacks/:rollbackId/merge | `{clientRequestId, headSha}` | 仅组织成员。回滚 PR 走阶段 4 完全相同的资格判断（必需 CI、SHA 绑定、审批、冲突、分支规则、merge queue），不满足时 409 且不创建操作；满足时创建 `kind='rollback'` 的操作，由同一 worker 以完整 head 请求 squash 合并。`headSha` 必须是回滚 PR 当前完整 head，不接受原 PR 的 SHA。 |
+| GET /api/v1/organizations/:id/activity/:activityId/recovery-guide | 无 | 仅组织成员。分别给出代码、数据库迁移、部署三类恢复说明；代码部分指向回滚 PR、分支与完整性；数据库部分读取原 squash 提交是否新增 `packages/db/migrations/*.sql`，读不到时明确写「无法确认」，不承诺可自动回退。 |
+
+回滚状态：`pending`（已接受，尚未创建）→ `creating`（正在调用 GitHub）→ `open`（回滚 PR 已存在）
+或 `conflict`（「需要处理冲突」）；`closed` 为回滚 PR 关闭未合入（保留历史，可重新发起）、
+`merged` 为回滚 PR 实际合入、`failed` 为创建失败。**只有 `merged` 才把原 PR 标为已回滚**；
+`organization_publications.rollback_state='merged'` 只由回滚 PR 的真实合并写入，
+`rollback_merged_sha` 是回滚 PR 的 squash SHA，原 `merged_sha` 保持不变。
+
+反向应用规则（`apps/api/src/domain/rollback-merge.ts`）：以原 squash 提交的父提交为 pre-PR 状态、
+当前目标分支 tip 为 ours、父提交为 theirs 做三路文件级合并。逐路径：ours 等于 base 时采用 theirs
+（撤销），theirs 等于 base 时保留 ours（后续提交不丢），两边都改则记为冲突并保留 ours。
+因此回滚分支**永远不会**因冲突而丢掉主分支上的后续提交；冲突路径进入 `conflict_files`，界面显示
+「需要处理冲突」，可由成员让 Superagent 在回滚分支解决。
+
+真实 GitHub 行为（2026-12-06 在独立测试仓库实测）：`revertPullRequest` 是真实 git 合并，
+无冲突时由 GitHub 创建 `revert-<n>-<branch>` 分支与 PR；冲突时返回
+`GraphQL: Merge conflict (revertPullRequest)`，此时服务端自建 `<revert-branch>-conflict` 分支。
+`revertPullRequest` 返回的 `id` 是 GraphQL node id，数字 ID 取 `databaseId`；丢失响应后按
+`revert-<n>-<branch>` 查找已有 PR 并认领，避免一次回滚产生两个 PR。
+
+审计与幂等：`rollback_requests` 保存 `requested_by`（发起回滚账号）、`source_pr_number`/
+`source_pr_url`/`source_merged_sha`/`source_base_branch`（原 PR 事实）、`base_commit`（反向应用
+起点）、`pr_*`（回滚 PR 事实）、`completeness`/`missing_files`/`conflict_files`、监督者协商
+（`resolution_*`）、`attempts`、`lease_token`/`lease_expires_at` 与 `merged_sha`/`merged_at`。
+部分唯一索引 `(repository_id, publication_id, source_merged_sha) WHERE state IN
+('pending','creating','conflict','open')` 保证同一原合并同时只有一个进行中回滚；
+`(requested_by, repository_id, client_request_id)` 保证同一请求键幂等。
+
 ## 仓库、任务与消息
 
 | 接口 | 主要字段与语义 |

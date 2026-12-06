@@ -20,7 +20,9 @@ import {
   owners,
   publicationMergeOperations,
   repositories,
+  rollbackRequests,
   type Database,
+  type DatabaseTransaction,
   type OrganizationPublication,
   type PublicationMergeOperation,
   type Repository,
@@ -1197,12 +1199,20 @@ async function insertOrReuseOperation(
     requestedBy: string;
     clientRequestId: string;
     headSha: string;
+    /** Set for a rollback PR; the publication stays the original task PR's row. */
+    rollbackRequestId?: string | null;
+    prNumber?: number;
+    prId?: number | null;
   },
 ): Promise<PublicationMergeOperation> {
+  const expectedPrNumber = input.prNumber ?? input.publication.prNumber ?? 0;
+  const expectedKind = input.rollbackRequestId ? 'rollback' : 'merge';
   const assertRequestScope = (row: PublicationMergeOperation, expected: typeof input): void => {
     if (
       row.publicationId !== expected.publication.id ||
-      row.prNumber !== (expected.publication.prNumber ?? 0)
+      row.prNumber !== expectedPrNumber ||
+      row.kind !== expectedKind ||
+      (expected.rollbackRequestId ?? null) !== (row.rollbackRequestId ?? null)
     ) {
       throw ApiProblem.conflict(
         'clientRequestId 已用于另一条发布记录或 PR 的合并请求；请使用新的请求 ID',
@@ -1268,9 +1278,10 @@ async function insertOrReuseOperation(
         organizationId: input.publication.organizationId,
         repositoryId: input.repository.id,
         publicationId: input.publication.id,
-        kind: 'merge',
-        prNumber: input.publication.prNumber ?? 0,
-        prId: input.publication.prId,
+        kind: expectedKind,
+        rollbackRequestId: input.rollbackRequestId ?? null,
+        prNumber: expectedPrNumber,
+        prId: input.prId ?? input.publication.prId,
         sourceOwnerId: input.publication.sourceOwnerId,
         requestedBy: input.requestedBy,
         clientRequestId: input.clientRequestId,
@@ -1318,7 +1329,7 @@ async function insertOrReuseOperation(
     .where(
       and(
         eq(publicationMergeOperations.repositoryId, input.repository.id),
-        eq(publicationMergeOperations.prNumber, input.publication.prNumber ?? 0),
+        eq(publicationMergeOperations.prNumber, expectedPrNumber),
         eq(publicationMergeOperations.expectedHeadSha, input.headSha),
       ),
     )
@@ -1365,6 +1376,123 @@ async function insertOrReuseOperation(
     return current ?? coalesced;
   }
   return coalesced;
+}
+
+export interface RollbackMergeTarget {
+  /** The rollback request being merged. */
+  rollbackRequestId: string;
+  prNumber: number;
+  prId: number | null;
+  /** The rollback PR's head as rendered to the member. */
+  headSha: string;
+  expectedRequestId: string;
+}
+
+/**
+ * Accepts a member-confirmed merge of a rollback PR.
+ *
+ * It is the stage-4 path with two changes: the operation is bound to the
+ * rollback request (so only that PR can be merged) and the required CI, SHA
+ * binding, approvals, rules and robot squash merge are exactly the same code, so
+ * a rollback PR can never take a softer path than a task PR. Only the worker's
+ * real merge marks the original PR 「已回滚」.
+ */
+export async function requestRollbackMerge(
+  dependencies: MergeServiceDependencies,
+  auth: AuthContext,
+  organizationId: string,
+  publicationId: string,
+  rollbackId: string,
+  input: MergeRequestInput,
+): Promise<MergeOperationData> {
+  const { database } = dependencies;
+  await requireOrganizationMember(database, organizationId, auth.owner.id);
+  const [publication] = await database
+    .select()
+    .from(organizationPublications)
+    .where(
+      and(
+        eq(organizationPublications.id, publicationId),
+        eq(organizationPublications.organizationId, organizationId),
+      ),
+    )
+    .limit(1);
+  if (!publication) throw ApiProblem.notFound('Team activity row not found');
+  const [rollback] = await database
+    .select()
+    .from(rollbackRequests)
+    .where(
+      and(
+        eq(rollbackRequests.id, rollbackId),
+        eq(rollbackRequests.publicationId, publicationId),
+        eq(rollbackRequests.organizationId, organizationId),
+      ),
+    )
+    .limit(1);
+  if (!rollback) throw ApiProblem.notFound('Rollback request not found');
+  if (rollback.prNumber === null || rollback.prUrl === null) {
+    throw ApiProblem.conflict('回滚 PR 还没有创建完成，不能合并；请等待回滚分支就绪。');
+  }
+  if (rollback.state === 'closed' || rollback.state === 'failed') {
+    throw ApiProblem.conflict(
+      rollback.state === 'closed'
+        ? '回滚 PR 已关闭且未合入；请重新发起回滚。'
+        : '回滚创建失败；请重新发起回滚。',
+    );
+  }
+  if (rollback.state === 'merged') {
+    throw ApiProblem.conflict('该回滚 PR 已经合入。');
+  }
+  const [repository] = await database
+    .select()
+    .from(repositories)
+    .where(eq(repositories.id, publication.repositoryId))
+    .limit(1);
+  if (!repository || repository.organizationId !== organizationId) {
+    throw ApiProblem.conflict('共享仓库已移除或未绑定到该组织，合并保持关闭');
+  }
+  if (repository.deletionState !== 'none') {
+    throw ApiProblem.conflict('共享仓库正在移除或已移除，不能合并');
+  }
+  const mergePublisher = asMergePublisher(dependencies.publisher);
+  if (!mergePublisher) {
+    throw ApiProblem.conflict('GitHub App 机器人安装身份尚未配置；无法读取检查、审批和执行合并');
+  }
+
+  const facts = await readMergeFacts(mergePublisher, repository, rollback.prNumber, input.headSha);
+  if (facts.pull.headSha !== input.headSha) {
+    throw ApiProblem.conflict('回滚 PR 已更新，请查看新版后重新发起合并');
+  }
+  const assessed = assessMergeEligibility({
+    pull: facts.pull,
+    protection: facts.protection,
+    checks: facts.checks,
+    reviews: facts.reviews,
+    branchRulesError: facts.branchRulesError,
+    checksError: facts.checksError,
+    reviewsError: facts.reviewsError,
+    queue: facts.queue,
+    queueError: facts.queueError,
+    expectedHeadSha: input.headSha,
+  });
+  if (!assessed.eligibility.eligible) {
+    const detail = assessed.eligibility.reasons.map((item) => item.message).join('；');
+    throw ApiProblem.conflict(`当前回滚版本不能合并：${detail}`);
+  }
+
+  const operation = await insertOrReuseOperation(database, {
+    publication,
+    repository,
+    requestedBy: auth.owner.id,
+    clientRequestId: input.clientRequestId,
+    headSha: input.headSha,
+    rollbackRequestId: rollback.id,
+    prNumber: rollback.prNumber,
+    prId: rollback.prId,
+  });
+  const requester = await ownerAccount(database, operation.requestedBy);
+  const source = await ownerAccount(database, operation.sourceOwnerId);
+  return { operation: operationToContract(operation, requester, source) };
 }
 
 /**
@@ -1509,7 +1637,12 @@ async function recordExternalMerge(
   database: Database,
   publication: OrganizationPublication,
   pull: GitHubPullRequestDetail,
+  operation?: PublicationMergeOperation,
 ): Promise<void> {
+  if (operation && isRollbackOperation(operation)) {
+    await recordExternalRollbackMerge(database, operation, pull);
+    return;
+  }
   await database
     .update(organizationPublications)
     .set({
@@ -1586,28 +1719,80 @@ async function markMerged(
       // state); a late response must not overwrite that result.
       return false;
     }
-    await transaction
-      .update(organizationPublications)
-      .set({
-        prState: 'merged',
-        prHeadSha: pull.headSha,
-        prId: pull.id,
-        prUrl: pull.url,
-        prBaseBranch: pull.baseBranch || context.repository.defaultBranch,
-        prMergeable: pull.mergeable,
-        prMergeStateStatus: pull.mergeStateStatus,
-        prAuthorLogin: pull.authorLogin,
-        prAuthorId: pull.authorId,
-        mergedSha,
-        mergedAt,
-        checksState: 'passed',
-        checksCheckedAt: new Date(),
-        requestedMergeBy: context.operation.requestedBy,
-        updatedAt: new Date(),
-      })
-      .where(eq(organizationPublications.id, context.publication.id));
+    if (context.operation.kind === 'rollback') {
+      // A rollback PR merging updates the published PR it reverts, not the
+      // rollback PR's own projection. Keep it in the same transaction so a
+      // partial write can never claim "已回滚" without the audit row.
+      await markRollbackMergedInTransaction(transaction, context.operation, mergedSha, mergedAt);
+    } else {
+      await transaction
+        .update(organizationPublications)
+        .set({
+          prState: 'merged',
+          prHeadSha: pull.headSha,
+          prId: pull.id,
+          prUrl: pull.url,
+          prBaseBranch: pull.baseBranch || context.repository.defaultBranch,
+          prMergeable: pull.mergeable,
+          prMergeStateStatus: pull.mergeStateStatus,
+          prAuthorLogin: pull.authorLogin,
+          prAuthorId: pull.authorId,
+          mergedSha,
+          mergedAt,
+          checksState: 'passed',
+          checksCheckedAt: new Date(),
+          requestedMergeBy: context.operation.requestedBy,
+          updatedAt: new Date(),
+        })
+        .where(eq(organizationPublications.id, context.publication.id));
+    }
     return true;
   });
+}
+
+/** True when this operation merges a rollback PR rather than the task PR. */
+export function isRollbackOperation(operation: PublicationMergeOperation): boolean {
+  return operation.kind === 'rollback' && operation.rollbackRequestId !== null;
+}
+
+/**
+ * Records a merge of the rollback PR that happened outside this member request
+ * (a different head, or an external merge). The source publication's own PR
+ * columns must never be overwritten with the rollback PR's facts.
+ */
+async function recordExternalRollbackMerge(
+  database: Database,
+  operation: PublicationMergeOperation,
+  pull: GitHubPullRequestDetail,
+): Promise<void> {
+  if (!operation.rollbackRequestId) return;
+  const [rollback] = await database
+    .update(rollbackRequests)
+    .set({
+      state: 'merged',
+      prState: 'merged',
+      prHeadSha: pull.headSha,
+      mergedSha: pull.mergeCommitSha,
+      mergedAt: pull.mergedAt ? new Date(pull.mergedAt) : new Date(),
+      message: '回滚 PR 已由其他操作合入；已按 GitHub 事实更新记录。',
+      updatedAt: new Date(),
+    })
+    .where(eq(rollbackRequests.id, operation.rollbackRequestId))
+    .returning();
+  if (!rollback) return;
+  await database
+    .update(organizationPublications)
+    .set({
+      rollbackState: 'merged',
+      rollbackPrNumber: rollback.prNumber,
+      rollbackPrUrl: rollback.prUrl,
+      rollbackRequestedBy: rollback.requestedBy,
+      rollbackCompleteness: rollback.completeness,
+      rollbackMergedSha: pull.mergeCommitSha,
+      rollbackMergedAt: rollback.mergedAt,
+      updatedAt: new Date(),
+    })
+    .where(eq(organizationPublications.id, rollback.publicationId));
 }
 
 /** The final remote facts required before a merge can become the audit base. */
@@ -1640,9 +1825,14 @@ async function backfillMergedAudit(
   context: ProcessContext,
 ): Promise<void> {
   const { operation, repository } = context;
+  const target = await operationTarget(database, operation);
+  if (!target) {
+    await failOperation(database, context, '回滚 PR 尚未创建完成；稍后核对。');
+    return;
+  }
   let detail: GitHubPullRequestDetail | null = null;
   try {
-    detail = await publisher.getPullRequestDetail(repository.fullName, operation.prNumber);
+    detail = await publisher.getPullRequestDetail(repository.fullName, target.pullNumber);
   } catch {
     detail = null;
   }
@@ -1723,6 +1913,13 @@ async function verifyAndMerge(
   const { database } = dependencies;
   const { operation, publication, repository } = context;
 
+  const target = await operationTarget(database, operation);
+  if (!target) {
+    await failOperation(database, context, '回滚 PR 尚未创建完成，不能合并；请等待回滚分支就绪。');
+    return;
+  }
+  const prNumber = target.pullNumber;
+
   if (!(await activeMergeMembership(database, publication.organizationId, operation.requestedBy))) {
     await failOperation(database, context, '请求合并的账号已停用或不再是组织成员；未执行合并。');
     return;
@@ -1737,12 +1934,7 @@ async function verifyAndMerge(
 
   let facts: MergeFacts;
   try {
-    facts = await readMergeFacts(
-      publisher,
-      repository,
-      operation.prNumber,
-      operation.expectedHeadSha,
-    );
+    facts = await readMergeFacts(publisher, repository, prNumber, operation.expectedHeadSha);
   } catch (error) {
     if (operation.attempts >= MERGE_MAX_ATTEMPTS) {
       await failOperation(
@@ -1763,9 +1955,28 @@ async function verifyAndMerge(
   // The audit is bound to the member-approved head. Check the head before the
   // merged flag: a different head merged by someone else must invalidate A's
   // request and must never inherit B's squash SHA.
+  // A rollback PR whose reverse application is known to be incomplete must not be
+  // merged by the robot even if a member somehow submits it: the team feed would
+  // claim a rollback while part of the change is still on the branch.
+  if (isRollbackOperation(operation)) {
+    const [rollback] = await database
+      .select({ completeness: rollbackRequests.completeness })
+      .from(rollbackRequests)
+      .where(eq(rollbackRequests.id, operation.rollbackRequestId!))
+      .limit(1);
+    if (rollback?.completeness === 'partial') {
+      await failOperation(
+        database,
+        context,
+        '回滚只恢复了部分文件；机器人拒绝合并。请先在回滚分支补齐被撤销的改动。',
+      );
+      return;
+    }
+  }
+
   if (pull.headSha !== operation.expectedHeadSha) {
     if (pull.state === 'merged') {
-      await recordExternalMerge(database, publication, pull);
+      await recordExternalMerge(database, publication, pull, context.operation);
       await failOperation(
         database,
         context,
@@ -1834,13 +2045,18 @@ async function verifyAndMerge(
   }
   if (queue.headSha !== operation.expectedHeadSha) {
     if (queue.state === 'merged') {
-      await recordExternalMerge(database, publication, {
-        ...pull,
-        state: 'merged',
-        headSha: queue.headSha,
-        mergeCommitSha: queue.mergeCommitSha,
-        mergedAt: queue.mergedAt,
-      });
+      await recordExternalMerge(
+        database,
+        publication,
+        {
+          ...pull,
+          state: 'merged',
+          headSha: queue.headSha,
+          mergeCommitSha: queue.mergeCommitSha,
+          mergedAt: queue.mergedAt,
+        },
+        context.operation,
+      );
     }
     await failOperation(
       database,
@@ -1880,7 +2096,7 @@ async function verifyAndMerge(
     try {
       enqueued = await publisher.enqueuePullRequest(
         repository.fullName,
-        operation.prNumber,
+        prNumber,
         operation.expectedHeadSha,
       );
     } catch (error) {
@@ -1889,10 +2105,7 @@ async function verifyAndMerge(
         // queue entry before retrying, then bound the attempts.
         let confirmed: GitHubPullRequestQueueState | null = null;
         try {
-          confirmed = await publisher.getPullRequestQueueState(
-            repository.fullName,
-            operation.prNumber,
-          );
+          confirmed = await publisher.getPullRequestQueueState(repository.fullName, prNumber);
         } catch {
           confirmed = null;
         }
@@ -1900,15 +2113,12 @@ async function verifyAndMerge(
           if (confirmed.state === 'merged') {
             let detail: GitHubPullRequestDetail | null = null;
             try {
-              detail = await publisher.getPullRequestDetail(
-                repository.fullName,
-                operation.prNumber,
-              );
+              detail = await publisher.getPullRequestDetail(repository.fullName, prNumber);
             } catch {
               detail = null;
             }
             if (detail && detail.headSha === confirmed.headSha) {
-              await recordExternalMerge(database, publication, detail);
+              await recordExternalMerge(database, publication, detail, context.operation);
             } else {
               await database
                 .update(organizationPublications)
@@ -1937,13 +2147,13 @@ async function verifyAndMerge(
           // a failed merge.
           let final: GitHubPullRequestDetail | null = null;
           try {
-            final = await publisher.getPullRequestDetail(repository.fullName, operation.prNumber);
+            final = await publisher.getPullRequestDetail(repository.fullName, prNumber);
           } catch {
             final = null;
           }
           if (final && final.headSha !== operation.expectedHeadSha) {
             if (final.state === 'merged') {
-              await recordExternalMerge(database, publication, final);
+              await recordExternalMerge(database, publication, final, context.operation);
             }
             await failOperation(
               database,
@@ -2014,7 +2224,7 @@ async function verifyAndMerge(
       {
         event: 'publication.merge_enqueued',
         publicationId: publication.id,
-        prNumber: operation.prNumber,
+        prNumber: prNumber,
         expectedHeadSha: operation.expectedHeadSha,
         queueEntry: enqueued.entry,
       },
@@ -2026,7 +2236,7 @@ async function verifyAndMerge(
   // No merge queue: squash exactly the confirmed SHA.
   let result: GitHubMergeResult;
   try {
-    result = await publisher.mergePullRequest(repository.fullName, operation.prNumber, {
+    result = await publisher.mergePullRequest(repository.fullName, prNumber, {
       sha: operation.expectedHeadSha,
       mergeMethod: 'squash',
     });
@@ -2036,14 +2246,14 @@ async function verifyAndMerge(
     // was lost. Head first, then merged.
     let after: GitHubPullRequestDetail | null = null;
     try {
-      after = await publisher.getPullRequestDetail(repository.fullName, operation.prNumber);
+      after = await publisher.getPullRequestDetail(repository.fullName, prNumber);
     } catch {
       after = null;
     }
     if (after) {
       if (after.headSha !== operation.expectedHeadSha) {
         if (after.state === 'merged') {
-          await recordExternalMerge(database, publication, after);
+          await recordExternalMerge(database, publication, after, context.operation);
         }
         await failOperation(
           database,
@@ -2088,7 +2298,7 @@ async function verifyAndMerge(
 
   let after: GitHubPullRequestDetail | null = null;
   try {
-    after = await publisher.getPullRequestDetail(repository.fullName, operation.prNumber);
+    after = await publisher.getPullRequestDetail(repository.fullName, prNumber);
   } catch {
     after = null;
   }
@@ -2101,7 +2311,7 @@ async function verifyAndMerge(
         {
           event: 'publication.merge_completed',
           publicationId: publication.id,
-          prNumber: operation.prNumber,
+          prNumber: prNumber,
           expectedHeadSha: operation.expectedHeadSha,
           mergedSha: after.mergeCommitSha ?? result.sha,
         },
@@ -2133,6 +2343,12 @@ async function pollEnqueued(
 ): Promise<void> {
   const { database } = dependencies;
   const { operation, publication, repository } = context;
+  const target = await operationTarget(database, operation);
+  if (!target) {
+    await failOperation(database, context, '回滚 PR 尚未创建完成；稍后核对。');
+    return;
+  }
+  const prNumber = target.pullNumber;
   // A remotely confirmed merge is one-way and must not depend on the GraphQL
   // queue endpoint: backfill from the REST PR detail before any queue read.
   if (hasConfirmedRemoteMerge(operation)) {
@@ -2141,7 +2357,7 @@ async function pollEnqueued(
   }
   let queue: GitHubPullRequestQueueState;
   try {
-    queue = await publisher.getPullRequestQueueState(repository.fullName, operation.prNumber);
+    queue = await publisher.getPullRequestQueueState(repository.fullName, prNumber);
   } catch (error) {
     await markOperation(database, operation.id, context.leaseToken, {
       state: 'enqueued',
@@ -2157,12 +2373,25 @@ async function pollEnqueued(
     if (queue.state === 'merged') {
       let detail: GitHubPullRequestDetail | null = null;
       try {
-        detail = await publisher.getPullRequestDetail(repository.fullName, operation.prNumber);
+        detail = await publisher.getPullRequestDetail(repository.fullName, prNumber);
       } catch {
         detail = null;
       }
       if (detail && detail.headSha === queue.headSha) {
-        await recordExternalMerge(database, publication, detail);
+        await recordExternalMerge(database, publication, detail, context.operation);
+      } else if (isRollbackOperation(context.operation)) {
+        // Never write the rollback PR's facts onto the original published PR.
+        await database
+          .update(rollbackRequests)
+          .set({
+            state: 'merged',
+            prHeadSha: queue.headSha,
+            mergedSha: queue.mergeCommitSha,
+            mergedAt: queue.mergedAt ? new Date(queue.mergedAt) : new Date(),
+            message: '回滚 PR 已由其他操作合入；已按 GitHub 事实更新记录。',
+            updatedAt: new Date(),
+          })
+          .where(eq(rollbackRequests.id, context.operation.rollbackRequestId!));
       } else {
         await database
           .update(organizationPublications)
@@ -2188,13 +2417,13 @@ async function pollEnqueued(
   if (queue.state === 'merged') {
     let detail: GitHubPullRequestDetail | null = null;
     try {
-      detail = await publisher.getPullRequestDetail(repository.fullName, operation.prNumber);
+      detail = await publisher.getPullRequestDetail(repository.fullName, prNumber);
     } catch {
       detail = null;
     }
     if (detail && detail.headSha !== operation.expectedHeadSha) {
       if (detail.state === 'merged') {
-        await recordExternalMerge(database, publication, detail);
+        await recordExternalMerge(database, publication, detail, context.operation);
       }
       await failOperation(
         database,
@@ -2247,6 +2476,78 @@ async function pollEnqueued(
     `已从合并队列移出（${reason}）；请处理失败检查或分支规则后重新请求合并。`,
     'dequeued',
   );
+}
+
+/**
+ * Records the real merge of a rollback PR inside the audit transaction. Only here
+ * does the original published PR become 「已回滚」: the rollback request's state,
+ * its merged SHA and the team-activity projection change together with the merge
+ * audit, so a partial write can never claim a rollback that did not happen.
+ */
+async function markRollbackMergedInTransaction(
+  transaction: DatabaseTransaction,
+  operation: PublicationMergeOperation,
+  mergedSha: string | null,
+  mergedAt: Date,
+): Promise<boolean> {
+  if (!operation.rollbackRequestId) return false;
+  const [rollback] = await transaction
+    .update(rollbackRequests)
+    .set({
+      state: 'merged',
+      mergedSha,
+      mergedAt,
+      message: null,
+      leaseToken: null,
+      leaseExpiresAt: null,
+      updatedAt: new Date(),
+    })
+    .where(
+      and(
+        eq(rollbackRequests.id, operation.rollbackRequestId),
+        sql`${rollbackRequests.state} <> 'merged'`,
+      ),
+    )
+    .returning();
+  if (!rollback) return false;
+  await transaction
+    .update(organizationPublications)
+    .set({
+      rollbackState: 'merged',
+      rollbackPrNumber: rollback.prNumber,
+      rollbackPrUrl: rollback.prUrl,
+      rollbackRequestedBy: rollback.requestedBy,
+      rollbackCompleteness: rollback.completeness,
+      rollbackMergedSha: mergedSha,
+      rollbackMergedAt: mergedAt,
+      updatedAt: new Date(),
+    })
+    .where(eq(organizationPublications.id, rollback.publicationId));
+  return true;
+}
+
+/**
+ * Resolves the pull request an operation actually points at. A task PR reads the
+ * published row; a rollback operation (`kind='rollback'`) reads the rollback row's
+ * own PR, because that PR — not the original task PR — is what a member merges.
+ */
+async function operationTarget(
+  database: Database,
+  operation: PublicationMergeOperation,
+): Promise<{ pullNumber: number; baseBranch: string | null } | null> {
+  if (operation.kind === 'rollback' && operation.rollbackRequestId) {
+    const [rollback] = await database
+      .select({
+        prNumber: rollbackRequests.prNumber,
+        baseBranch: rollbackRequests.sourceBaseBranch,
+      })
+      .from(rollbackRequests)
+      .where(eq(rollbackRequests.id, operation.rollbackRequestId))
+      .limit(1);
+    if (!rollback?.prNumber) return null;
+    return { pullNumber: rollback.prNumber, baseBranch: rollback.baseBranch };
+  }
+  return { pullNumber: operation.prNumber, baseBranch: null };
 }
 
 async function claimOperation(

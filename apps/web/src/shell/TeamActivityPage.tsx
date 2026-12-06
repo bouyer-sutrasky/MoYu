@@ -7,6 +7,7 @@ import { api, ApiClientError } from '../lib/api';
 import { describeApiError } from '../lib/errors';
 import { formatUpdatedAt } from '../lib/format';
 import { TeamActivityReview } from './TeamActivityReview';
+import { TeamActivityRollback } from './TeamActivityRollback';
 import styles from './WorkspaceShell.module.css';
 
 const ACTIVITY_LIMIT = 50;
@@ -22,6 +23,16 @@ const PR_STATE_LABELS: Record<NonNullable<TeamActivityItem['pullRequest']>['stat
   open: '开启中',
   merged: '已合并',
   closed: '已关闭',
+};
+
+const ROLLBACK_BADGE_LABELS: Record<NonNullable<TeamActivityItem['rollback']>['state'], string> = {
+  pending: '回滚准备中',
+  creating: '正在创建回滚 PR',
+  conflict: '回滚需要处理冲突',
+  open: '回滚 PR 待审查',
+  closed: '回滚已关闭未合入',
+  merged: '已回滚',
+  failed: '回滚创建失败',
 };
 
 const CHECK_LABELS: Record<NonNullable<TeamActivityItem['pullRequest']>['checks'], string> = {
@@ -537,6 +548,12 @@ function TeamActivityRow({
         ) : (
           <span>PR 未创建</span>
         )}
+        {item.rollback ? (
+          <span className={styles.teamRollback} data-rollback={item.rollback.state}>
+            {ROLLBACK_BADGE_LABELS[item.rollback.state]}
+            {item.rollback.prNumber ? ` · #${item.rollback.prNumber}` : ''}
+          </span>
+        ) : null}
         <span>更新于 {formatUpdatedAt(item.updatedAt)}</span>
         <button
           type="button"
@@ -566,6 +583,17 @@ function TeamActivityRow({
             onSessionLost={onSessionLost}
             onMerged={onChanged}
           />
+          {/* Rollback is offered only for a PR that really merged; an open or
+              closed PR has nothing to reverse. */}
+          {pullRequest?.state === 'merged' ? (
+            <TeamActivityRollback
+              organizationId={organizationId}
+              activityId={item.id}
+              issueNumber={item.issue.number}
+              onSessionLost={onSessionLost}
+              onChanged={onChanged}
+            />
+          ) : null}
         </div>
       ) : null}
     </li>

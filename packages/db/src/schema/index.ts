@@ -20,6 +20,7 @@ export * from './repositories';
 export * from './repository-audit-events';
 export * from './repository-instances';
 export * from './repository-preferences';
+export * from './rollback-requests';
 export * from './runtime-cursors';
 export * from './runtime-lease-events';
 export * from './runtime-leases';

@@ -42,6 +42,21 @@ const ROLLBACK_0031 = path.join(
   'packages/db/migrations/rollback/0031_worried_morph.down.sql',
 );
 const FORWARD_0031 = path.join(ROOT, 'packages/db/migrations/0031_worried_morph.sql');
+const ROLLBACK_0032 = path.join(
+  ROOT,
+  'packages/db/migrations/rollback/0032_rollback_requests.down.sql',
+);
+const FORWARD_0032 = path.join(ROOT, 'packages/db/migrations/0032_rollback_requests.sql');
+const ROLLBACK_0033 = path.join(
+  ROOT,
+  'packages/db/migrations/rollback/0033_rollback_projection.down.sql',
+);
+const FORWARD_0033 = path.join(ROOT, 'packages/db/migrations/0033_rollback_projection.sql');
+const ROLLBACK_0034 = path.join(
+  ROOT,
+  'packages/db/migrations/rollback/0034_rollback_merge_link.down.sql',
+);
+const FORWARD_0034 = path.join(ROOT, 'packages/db/migrations/0034_rollback_merge_link.sql');
 
 let hash = '';
 let hash0026 = '';
@@ -50,6 +65,9 @@ let hash0028 = '';
 let hash0029 = '';
 let hash0030 = '';
 let hash0031 = '';
+let hash0032 = '';
+let hash0033 = '';
+let hash0034 = '';
 let latestLedgerTotal = 0;
 const databases: TestDatabase[] = [];
 
@@ -104,7 +122,19 @@ function runRollbackFile(database: TestDatabase, file: string, fileHash: string)
  */
 function runRollback(database: TestDatabase) {
   // Later stages reference organisations; the documented reverse order
-  // reverses 0031, 0030 and 0029 before 0026 can drop them.
+  // reverses 0034, 0033, 0032, 0031, 0030 and 0029 before 0026 can drop them.
+  const rollbackLink = runRollbackFile(database, ROLLBACK_0034, hash0034);
+  if (rollbackLink.status !== 0) {
+    return rollbackLink;
+  }
+  const rollbackProjection = runRollbackFile(database, ROLLBACK_0033, hash0033);
+  if (rollbackProjection.status !== 0) {
+    return rollbackProjection;
+  }
+  const rollbackRequestsDown = runRollbackFile(database, ROLLBACK_0032, hash0032);
+  if (rollbackRequestsDown.status !== 0) {
+    return rollbackRequestsDown;
+  }
   const mergeAudit = runRollbackFile(database, ROLLBACK_0031, hash0031);
   if (mergeAudit.status !== 0) {
     return mergeAudit;
@@ -161,6 +191,15 @@ describe('0025 rollback and re-apply on real PostgreSQL', () => {
     hash0031 = createHash('sha256')
       .update(await readFile(FORWARD_0031))
       .digest('hex');
+    hash0032 = createHash('sha256')
+      .update(await readFile(FORWARD_0032))
+      .digest('hex');
+    hash0033 = createHash('sha256')
+      .update(await readFile(FORWARD_0033))
+      .digest('hex');
+    hash0034 = createHash('sha256')
+      .update(await readFile(FORWARD_0034))
+      .digest('hex');
     latestLedgerTotal = await expectedMigrationCount();
   });
 
@@ -185,7 +224,7 @@ describe('0025 rollback and re-apply on real PostgreSQL', () => {
     expect(rolledBack.columns).toEqual([]);
     expect(rolledBack.enums).toEqual([]);
     expect(rolledBack.enrollmentCount).toBe(1);
-    expect(rolledBack.ledgerTotal).toBe(latestLedgerTotal - 7);
+    expect(rolledBack.ledgerTotal).toBe(latestLedgerTotal - 10);
 
     await migrateDatabase(database.db);
     const reapplied = await readState(database);
