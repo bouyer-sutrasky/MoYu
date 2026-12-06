@@ -1,7 +1,7 @@
 {
   "variant": "after",
   "baseUrl": "http://127.0.0.1:4340",
-  "checkedAt": "2026-12-06T11:57:16.667Z",
+  "checkedAt": "2026-12-06T13:32:16.148Z",
   "checks": {
     "apiHealthy": true,
     "rollbackEntryVisible": true,
@@ -25,14 +25,14 @@
     "rollbackMergeable": true,
     "rollbackMerged": true,
     "rollbackMergedSha": "ffffffffffffffffffffffffffffffffffffffff",
-    "rollbackMergedAt": "2026-12-06T11:57:05.987Z",
+    "rollbackMergedAt": "2026-12-06T13:32:05.419Z",
     "rollbackChecksIgnored": 0,
     "mergeCalls": [
       {
         "sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
         "method": "squash",
         "authorization": "Bearer installation-token",
-        "at": "2026-12-06T11:57:05.987Z"
+        "at": "2026-12-06T13:32:05.419Z"
       }
     ]
   },
