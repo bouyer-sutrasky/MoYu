@@ -773,12 +773,27 @@ interface RehearsalContext {
 }
 
 async function eligibility(publisher: RehearsalGitHub, prNumber: number) {
-  const detail = await publisher.getPullRequestDetail(fullName, prNumber);
+  // GitHub occasionally returns a 5xx for a read; retry a few times so a blip
+  // does not look like a permission failure in the evidence.
+  const withRetry = async <T>(read: () => Promise<T>, attempts = 5): Promise<T> => {
+    let lastError: unknown;
+    for (let attempt = 0; attempt < attempts; attempt += 1) {
+      try {
+        return await read();
+      } catch (error) {
+        lastError = error;
+        if (!(error instanceof GitHubPublishError) || !error.options.retryable) throw error;
+        await new Promise((resolve) => setTimeout(resolve, 2000 * (attempt + 1)));
+      }
+    }
+    throw lastError;
+  };
+  const detail = await withRetry(() => publisher.getPullRequestDetail(fullName, prNumber));
   const [protection, checks, reviews, queue] = await Promise.all([
-    publisher.getBranchProtection(fullName, detail.baseBranch),
-    publisher.getCommitChecks(fullName, detail.headSha),
-    publisher.listPullRequestReviews(fullName, prNumber),
-    publisher.getPullRequestQueueState(fullName, prNumber),
+    withRetry(() => publisher.getBranchProtection(fullName, detail.baseBranch)),
+    withRetry(() => publisher.getCommitChecks(fullName, detail.headSha)),
+    withRetry(() => publisher.listPullRequestReviews(fullName, prNumber)),
+    withRetry(() => publisher.getPullRequestQueueState(fullName, prNumber)),
   ]);
   const assessed = assessMergeEligibility({
     pull: detail,
@@ -1377,6 +1392,239 @@ async function main(): Promise<void> {
     sharedRow.completeness === 'complete',
     `correct same-file rollback reported ${sharedRow.completeness}`,
   );
+
+  // --- genuine overlap scenario from the review -------------------------------
+  // E and F both rewrite the SAME line of one file, so the three-way reverse
+  // application genuinely conflicts: no textual answer exists. The flow must go
+  // conflict -> Superagent pushes a resolution -> re-review -> merge.
+  const overlap = `stage5-overlap-${stamp}.txt`;
+  const writeOverlap = (value: string) =>
+    writeFileSync(path.join(scratch, overlap), `line-1\n${value}\nline-3\n`);
+
+  const branchSetup2 = `stage5/e-setup-${stamp}`;
+  git(scratch, ['checkout', '-q', '-B', branchSetup2, 'origin/main']);
+  git(scratch, ['pull', '-q', 'origin', 'main']);
+  writeFileSync(path.join(scratch, overlap), 'line-1\nline-2\nline-3\n');
+  git(scratch, ['add', overlap]);
+  git(scratch, ['commit', '-qm', 'stage5 rehearsal: add the overlap file']);
+  git(scratch, ['push', '-q', 'origin', branchSetup2]);
+  const prSetup2 = await context.publisher.createPullRequest(fullName, {
+    title: 'stage5 rehearsal: add the overlap file',
+    body: 'This is by an automated agent, not a human. Rehearsal setup for the overlap scenario.',
+    head: branchSetup2,
+    base: 'main',
+  });
+  await waitForCheck(context.publisher, prSetup2.number, 'success');
+  const publicationSetup2 = await insertPublication(
+    db,
+    seeded.organization.id,
+    repository.id,
+    source.id,
+    prSetup2.number,
+    'stage5 overlap file setup',
+  );
+  await mergeThroughWorker(
+    context,
+    authOf(fourth.id),
+    seeded.organization.id,
+    publicationSetup2,
+    prSetup2.number,
+  );
+
+  const branchE = `stage5/e-${stamp}`;
+  git(scratch, ['checkout', '-q', '-B', branchE, 'origin/main']);
+  git(scratch, ['pull', '-q', 'origin', 'main']);
+  writeOverlap('value-from-E');
+  git(scratch, ['add', overlap]);
+  git(scratch, ['commit', '-qm', 'stage5 rehearsal: rewrite the overlap line (E)']);
+  git(scratch, ['push', '-q', 'origin', branchE]);
+  const prE = await context.publisher.createPullRequest(fullName, {
+    title: 'stage5 rehearsal: rewrite the overlap line (E)',
+    body: 'This is by an automated agent, not a human. Rehearsal PR E (overlap scenario).',
+    head: branchE,
+    base: 'main',
+  });
+  await waitForCheck(context.publisher, prE.number, 'success');
+  const publicationE = await insertPublication(
+    db,
+    seeded.organization.id,
+    repository.id,
+    source.id,
+    prE.number,
+    'stage5 overlap source edit',
+  );
+  await mergeThroughWorker(
+    context,
+    authOf(fourth.id),
+    seeded.organization.id,
+    publicationE,
+    prE.number,
+  );
+  const mergedE = await context.publisher.getPullRequestDetail(fullName, prE.number);
+  assert(mergedE.state === 'merged', 'PR E did not merge');
+
+  // F keeps E's line and adds one of its own next to it. The three-way merge of
+  // (squash, tip, pre) therefore conflicts on that region, and the only correct
+  // resolution removes E's introduced line while keeping F's added one — a real
+  // edit, never a no-op on the conflicting branch head.
+  const branchF = `stage5/f-${stamp}`;
+  git(scratch, ['checkout', '-q', '-B', branchF, 'origin/main']);
+  git(scratch, ['pull', '-q', 'origin', 'main']);
+  writeFileSync(path.join(scratch, overlap), 'line-1\nvalue-from-E\nline-from-F\nline-3\n');
+  git(scratch, ['add', overlap]);
+  git(scratch, ['commit', '-qm', 'stage5 rehearsal: rewrite the same overlap line (F)']);
+  git(scratch, ['push', '-q', 'origin', branchF]);
+  const prF = await context.publisher.createPullRequest(fullName, {
+    title: 'stage5 rehearsal: rewrite the same overlap line (F)',
+    body: 'This is by an automated agent, not a human. Rehearsal PR F (overlap scenario).',
+    head: branchF,
+    base: 'main',
+  });
+  await waitForCheck(context.publisher, prF.number, 'success');
+  const publicationF = await insertPublication(
+    db,
+    seeded.organization.id,
+    repository.id,
+    source.id,
+    prF.number,
+    'stage5 overlap later edit',
+  );
+  await mergeThroughWorker(
+    context,
+    authOf(fourth.id),
+    seeded.organization.id,
+    publicationF,
+    prF.number,
+  );
+
+  // Roll back E: the reverse application conflicts with F's rewrite of the same line.
+  await requestRollback(context, authOf(third.id), seeded.organization.id, publicationE, {
+    clientRequestId: `rehearsal-overlap-${stamp}`,
+  });
+  // A transient GitHub timeout leaves the row `pending` for a retry; the worker
+  // is the retry loop, so drive it until the row reaches a settled state.
+  let overlapRow: typeof rollbackRequests.$inferSelect | undefined;
+  for (let tick = 0; tick < 30; tick += 1) {
+    await processRollbackOperations(context, logger);
+    [overlapRow] = await db
+      .select()
+      .from(rollbackRequests)
+      .where(eq(rollbackRequests.publicationId, publicationE));
+    if (overlapRow && overlapRow.state !== 'pending' && overlapRow.state !== 'creating') break;
+    await new Promise((resolve) => setTimeout(resolve, 2000));
+  }
+  assert(
+    overlapRow?.state === 'conflict',
+    `overlap rollback expected conflict, got ${overlapRow?.state} ${overlapRow?.message}`,
+  );
+  // The branch may already hold the right content (F rewrote the same line), but a
+  // genuine conflict still requires a pushed resolution: state stays `conflict`
+  // and the merge gate must refuse it until a new head arrives.
+  assert(
+    (overlapRow.conflictFiles ?? []).length > 0,
+    'a genuinely conflicting reverse application must record the conflicted path',
+  );
+  let conflictedMergeRefused = false;
+  try {
+    await requestRollbackMerge(
+      context,
+      authOf(fourth.id),
+      seeded.organization.id,
+      publicationE,
+      overlapRow.id,
+      { clientRequestId: `rehearsal-overlap-early-${stamp}`, headSha: overlapRow.prHeadSha! },
+    );
+  } catch {
+    conflictedMergeRefused = true;
+  }
+  assert(conflictedMergeRefused, 'the conflicted head was mergeable before a resolution');
+
+  // Superagent pushes the resolution on the rollback branch. Because both sides
+  // rewrote the same line there is no unique text: what must hold is that E's
+  // introduced value is gone and F's later value survives.
+  const resolvedContent = 'line-1\nline-from-F\nline-3\n';
+  git(scratch, [
+    'fetch',
+    '-q',
+    'origin',
+    `refs/heads/${overlapRow.branch}:refs/heads/${overlapRow.branch}`,
+  ]);
+  git(scratch, ['checkout', '-q', overlapRow.branch!]);
+  writeFileSync(path.join(scratch, overlap), resolvedContent);
+  git(scratch, ['add', overlap]);
+  git(scratch, ['commit', '-qm', 'stage5 rehearsal: resolve the overlapping rollback']);
+  git(scratch, ['push', '-q', 'origin', overlapRow.branch!]);
+  const resolvedHead = git(scratch, ['rev-parse', 'HEAD']).trim();
+  await waitForCheck(context.publisher, overlapRow.prNumber!, 'success');
+
+  await db
+    .update(rollbackRequests)
+    .set({ updatedAt: new Date(Date.now() - 60_000) })
+    .where(eq(rollbackRequests.id, overlapRow.id));
+  await processRollbackOperations(context, logger);
+  const [overlapResolved] = await db
+    .select()
+    .from(rollbackRequests)
+    .where(eq(rollbackRequests.id, overlapRow.id));
+  assert(
+    overlapResolved?.state === 'open',
+    `resolved overlap should be reviewable, got ${overlapResolved?.state} ${overlapResolved?.message}`,
+  );
+  assert(
+    overlapResolved.completeness === 'complete',
+    `resolved overlap reported ${overlapResolved.completeness} (${JSON.stringify(overlapResolved.missingFiles)})`,
+  );
+  assert(
+    overlapResolved.completenessHeadSha === resolvedHead,
+    'the measurement is not bound to the resolution head',
+  );
+  const resolvedEligibility = await eligibility(context.publisher, overlapResolved.prNumber!);
+  assert(
+    resolvedEligibility.eligible,
+    `resolved overlap was refused: ${JSON.stringify(resolvedEligibility.reasons)}`,
+  );
+  await requestRollbackMerge(
+    context,
+    authOf(fourth.id),
+    seeded.organization.id,
+    publicationE,
+    overlapResolved.id,
+    { clientRequestId: `rehearsal-overlap-merge-${stamp}`, headSha: resolvedHead },
+  );
+  for (let tick = 0; tick < 40; tick += 1) {
+    await processPublicationMergeOperations(context, logger);
+    await processRollbackOperations(context, logger);
+    const [row] = await db
+      .select()
+      .from(rollbackRequests)
+      .where(eq(rollbackRequests.id, overlapRow.id));
+    if (row?.state === 'merged') break;
+    await new Promise((resolve) => setTimeout(resolve, 1500));
+  }
+  const [overlapMerged] = await db
+    .select()
+    .from(rollbackRequests)
+    .where(eq(rollbackRequests.id, overlapRow.id));
+  assert(
+    overlapMerged?.state === 'merged',
+    `resolved overlap did not merge: ${overlapMerged?.state} ${overlapMerged?.message}`,
+  );
+  evidence.overlap = {
+    sourcePr: prE.number,
+    sourceSquash: mergedE.mergeCommitSha,
+    laterPr: prF.number,
+    laterSquash: (await context.publisher.getPullRequestDetail(fullName, prF.number))
+      .mergeCommitSha,
+    rollbackPr: overlapRow.prNumber,
+    conflictFiles: overlapRow.conflictFiles,
+    conflictedCompleteness: overlapRow.completeness,
+    conflictedMergeRefused,
+    resolutionHead: resolvedHead,
+    resolvedCompleteness: overlapResolved.completeness,
+    resolvedState: overlapResolved.state,
+    mergedSha: overlapMerged.mergedSha,
+    keptLaterValue: resolvedContent.includes('line-from-F'),
+  };
 
   evidence.finishedAt = new Date().toISOString();
   evidence.note =

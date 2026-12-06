@@ -1,7 +1,7 @@
 {
   "variant": "before",
   "baseUrl": "http://127.0.0.1:4341",
-  "checkedAt": "2026-12-06T10:20:53.400Z",
+  "checkedAt": "2026-12-06T11:59:16.933Z",
   "checks": {
     "apiHealthy": true,
     "beforeLacksRollback": true

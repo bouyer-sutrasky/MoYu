@@ -1481,6 +1481,11 @@ export async function requestRollbackMerge(
   }
   // The reverse application must be proven complete for exactly this head. The
   // button already reflects this, but a direct API call must not bypass it.
+  if ((rollback.conflictFiles ?? []).length > 0) {
+    throw ApiProblem.conflict(
+      '需要处理冲突：请先由 Superagent 或成员在回滚分支解决冲突并推送新的 head，再请求合并。',
+    );
+  }
   if (
     rollback.completeness !== 'complete' ||
     rollback.completenessHeadSha === null ||
@@ -1976,6 +1981,7 @@ async function verifyAndMerge(
       .select({
         completeness: rollbackRequests.completeness,
         completenessHeadSha: rollbackRequests.completenessHeadSha,
+        conflictFiles: rollbackRequests.conflictFiles,
       })
       .from(rollbackRequests)
       .where(eq(rollbackRequests.id, operation.rollbackRequestId!))
@@ -1986,7 +1992,8 @@ async function verifyAndMerge(
     const proven =
       rollback?.completeness === 'complete' &&
       rollback.completenessHeadSha !== null &&
-      rollback.completenessHeadSha === operation.expectedHeadSha;
+      rollback.completenessHeadSha === operation.expectedHeadSha &&
+      (rollback.conflictFiles ?? []).length === 0;
     if (!proven) {
       await failOperation(
         database,

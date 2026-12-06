@@ -274,7 +274,7 @@ function startMockGitHub() {
       const sha = url.pathname.split('/').pop();
       const table = {
         ['c'.repeat(40)]: {
-          tree: { sha: 'tree-base' },
+          tree: { sha: 'tree-tip' },
           parents: [{ sha: '5'.repeat(40) }],
           message: 'main tip',
         },
@@ -293,6 +293,11 @@ function startMockGitHub() {
           tree: { sha: 'tree-main-squash' },
           parents: [{ sha: '5'.repeat(40) }],
           message: 'login focus change (#77)',
+        },
+        [ROLLBACK_HEAD]: {
+          tree: { sha: 'tree-rollback' },
+          parents: [{ sha: 'c'.repeat(40) }],
+          message: 'revert login focus change',
         },
         ['5'.repeat(40)]: {
           tree: { sha: 'tree-parent' },
@@ -334,6 +339,12 @@ function startMockGitHub() {
         'tree-main-squash': [
           { path: 'apps/web/src/Login.tsx', mode: '100644', type: 'blob', sha: 'blob-pr' },
         ],
+        'tree-tip': [
+          { path: 'apps/web/src/Login.tsx', mode: '100644', type: 'blob', sha: 'blob-later' },
+        ],
+        'tree-rollback': [
+          { path: 'apps/web/src/Login.tsx', mode: '100644', type: 'blob', sha: 'blob-before' },
+        ],
         'tree-conflict': [
           { path: 'settings.tsx', mode: '100644', type: 'blob', sha: 'blob-later' },
           { path: 'readme.md', mode: '100644', type: 'blob', sha: 'blob-readme' },
@@ -342,14 +353,17 @@ function startMockGitHub() {
       // The rollback code reads trees by commit SHA in some places (the tip, the
       // squash commit, the parent); resolve a commit SHA to its tree first.
       const commitToTree = {
-        ['c'.repeat(40)]: 'tree-base',
+        ['c'.repeat(40)]: 'tree-tip',
+        ['5'.repeat(40)]: 'tree-parent',
+        ['e'.repeat(40)]: 'tree-main-squash',
         ['9'.repeat(40)]: 'tree-squash',
-        ['5'.repeat(40)]: 'tree-base',
         ['6'.repeat(40)]: 'tree-parent',
         ['7'.repeat(40)]: 'tree-conflict',
         ['d'.repeat(40)]: 'tree-squash',
+        [ROLLBACK_HEAD]: 'tree-rollback',
       };
-      const tree = commitToTree[requested] ?? requested;
+      const bare = requested.startsWith('tree:') ? requested.slice(5) : requested;
+      const tree = commitToTree[bare] ?? bare;
       const entries = table[tree];
       if (!entries) {
         send(404, { message: 'Not Found' });
@@ -895,9 +909,13 @@ async function main() {
       await secondPage.getByRole('button', { name: 'Issue #42 查看改动' }).click();
       const mergePanel = secondPage.getByRole('region', { name: 'Issue #42 的回滚' });
       // The gate must reflect the proven completeness of this exact head.
-      await mergePanel
-        .getByRole('button', { name: '请求合并回滚 PR' })
-        .waitFor({ timeout: 40_000 });
+      try {
+        await mergePanel
+          .getByRole('button', { name: '请求合并回滚 PR' })
+          .waitFor({ timeout: 40_000 });
+      } catch {
+        throw new Error(`merge button missing; panel=${JSON.stringify(await mergePanel.innerText())}`);
+      }
       await mergePanel.getByRole('button', { name: '请求合并回滚 PR' }).click({ timeout: 40_000 });
       await mergePanel.getByText('已回滚').first().waitFor({ timeout: 60_000 });
       checks.rollbackCompletenessProven = (await mergePanel.innerText()).includes('已完整撤销');

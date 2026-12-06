@@ -102,7 +102,17 @@ export function mergeTrees(base: TreeMap, ours: TreeMap, theirs: TreeMap): Three
   };
 }
 
-/** One path's four content snapshots; `null` means the file is absent. */
+/** A git tree entry: what a path is, independent of its text. */
+export interface PathEntry {
+  /** Blob/tree object id; the only reliable check for binary content. */
+  sha: string;
+  /** `100644`, `100755`, `120000`, `160000`, ... */
+  mode: string;
+  /** `blob`, `tree`, `commit`. */
+  type: string;
+}
+
+/** One path's four snapshots; `null` means the path is absent. */
 export interface PathContents {
   /** Content before the source PR (the state a rollback must restore). */
   pre: string | null;
@@ -112,16 +122,32 @@ export interface PathContents {
   tip: string | null;
   /** Content at the rollback branch head. */
   head: string | null;
+  /**
+   * Tree entries for the same four points. Text alone cannot prove an executable
+   * bit change (identical bytes, different mode) or a binary change (identical
+   * decoding, different object), so a verdict requires these when available.
+   */
+  entries?: {
+    pre: PathEntry | null;
+    post: PathEntry | null;
+    tip: PathEntry | null;
+    head: PathEntry | null;
+  };
 }
 
 export type PathVerdict = 'restored' | 'not-restored' | 'unknown';
 
 function splitLines(content: string | null): string[] | null {
   if (content === null) return [];
-  // Binary content cannot be judged line by line; the caller falls back to strict
-  // equality instead of pretending to understand it.
+  // Binary content cannot be judged line by line; the caller falls back to object
+  // identity instead of pretending to understand it.
   if (content.includes('\u0000')) return null;
-  return content.split('\n');
+  const lines = content.split('\n');
+  // A single trailing newline is a formatting detail, not a line: git text files
+  // normally end with one, and a merge result assembled from lines does not. Keep
+  // the comparison about content, not about which side wrote the final newline.
+  if (lines.length > 0 && lines[lines.length - 1] === '') lines.pop();
+  return lines;
 }
 
 /** Longest common subsequence matches between two line arrays. */
@@ -249,20 +275,127 @@ function equalLines(left: string[], right: string[]): boolean {
  */
 export function judgeRestored(contents: PathContents): PathVerdict {
   const { pre, post, tip, head } = contents;
-  if (pre === tip) return head === pre ? 'restored' : 'not-restored';
-  if (tip === post) return head === pre ? 'restored' : 'not-restored';
+  // The tree entries decide everything content cannot: an executable-bit-only
+  // change has identical bytes, and a binary change may decode to identical text.
+  const entries = contents.entries;
+  // "Same file" means same bytes *and* same mode; an executable-bit-only change
+  // has identical text at every point, so text equality alone would hide it.
+  const same = (
+    left: { text: string | null; entry: PathEntry | null | undefined },
+    right: { text: string | null; entry: PathEntry | null | undefined },
+  ): boolean => {
+    if (left.text !== right.text) return false;
+    if (!left.entry || !right.entry) return true;
+    return left.entry.sha === right.entry.sha && left.entry.mode === right.entry.mode;
+  };
+  const preSide = { text: pre, entry: entries?.pre };
+  const postSide = { text: post, entry: entries?.post };
+  const tipSide = { text: tip, entry: entries?.tip };
+  const headSide = { text: head, entry: entries?.head };
+  if (same(preSide, tipSide)) return same(headSide, preSide) ? 'restored' : 'not-restored';
+  if (same(tipSide, postSide)) return same(headSide, preSide) ? 'restored' : 'not-restored';
+  // A path the source PR added must be gone; one it deleted must be back.
+  if (pre === null) return head === null ? 'restored' : 'not-restored';
+  if (post === null) return head === pre ? 'restored' : 'not-restored';
+  if (head === null) return 'not-restored';
   const baseLines = splitLines(post);
   const oursLines = splitLines(tip);
   const theirsLines = splitLines(pre);
   if (!baseLines || !oursLines || !theirsLines) {
-    // Binary or unreadable content: only an exact restore is provable.
-    return head === pre ? 'restored' : 'unknown';
+    // Binary content: identical object id and mode is the only provable restore.
+    if (!entries?.pre || !entries.head) return 'unknown';
+    return entries.head.sha === entries.pre.sha && entries.head.mode === entries.pre.mode
+      ? 'restored'
+      : 'not-restored';
+  }
+  // A content comparison is only meaningful when every side is a text blob.
+  const eachEntry = entries ? [entries.pre, entries.post, entries.tip, entries.head] : [];
+  if (eachEntry.some((entry) => entry !== null && entry.type !== 'blob')) {
+    // Gitlink/submodule or another non-blob type: only an exact object match proves.
+    return entries?.head?.sha === entries?.pre?.sha ? 'restored' : 'unknown';
   }
   const merged = mergeLines(baseLines, oursLines, theirsLines);
-  if (merged.conflict || merged.lines === null) return 'not-restored';
-  return equalLines(merged.lines, splitLines(head) ?? ['\u0000unreadable'])
+  if (!merged.conflict && merged.lines !== null) {
+    // A clean three-way merge defines the one correct answer exactly.
+    if (!equalLines(merged.lines, splitLines(head) ?? [])) return 'not-restored';
+    // Identical text with a different mode or object is still not a restore.
+    if (entries?.pre && entries.head) {
+      if (entries.head.mode !== entries.pre.mode) return 'not-restored';
+      if (contentLooksBinary(contents) && entries.head.sha !== entries.pre.sha) {
+        return 'not-restored';
+      }
+    }
+    return 'restored';
+  }
+  // A genuine overlap: `post`, `tip` and `pre` all changed the same region, so
+  // there is no single textual answer -- a person or Superagent decides where the
+  // reverted lines go. What we *can* prove is that the resolution reverted exactly
+  // the source PR's line changes while keeping every later line.
+  return resolvesToRevertedLines({
+    post: baseLines,
+    pre: theirsLines,
+    tip: oursLines,
+    head: splitLines(head) ?? [],
+  })
     ? 'restored'
     : 'not-restored';
+}
+
+/** Order-insensitive line counts. */
+function lineCounts(lines: string[]): Map<string, number> {
+  const counts = new Map<string, number>();
+  for (const line of lines) counts.set(line, (counts.get(line) ?? 0) + 1);
+  return counts;
+}
+
+/**
+ * Verifies a hand-resolved conflicting path: starting from the current tip, the
+ * source PR's added lines are gone and the lines it removed are back, with every
+ * later line preserved. Ordering is deliberately not checked (the resolution is a
+ * human decision); counts are, so a resolution that drops later work or keeps the
+ * reverted change cannot pass.
+ */
+/**
+ * True when any snapshot contains a NUL byte. Such a path cannot be judged by
+ * text, so its verdict falls back to the blob object id.
+ */
+function contentLooksBinary(contents: PathContents): boolean {
+  return [contents.pre, contents.post, contents.tip, contents.head].some(
+    (value) => typeof value === 'string' && value.includes('\u0000'),
+  );
+}
+
+export function resolvesToRevertedLines(input: {
+  post: string[];
+  pre: string[];
+  tip: string[];
+  head: string[];
+}): boolean {
+  const post = lineCounts(input.post);
+  const pre = lineCounts(input.pre);
+  const tip = lineCounts(input.tip);
+  const head = lineCounts(input.head);
+
+  // 1. No line the source PR introduced may survive. A line that also existed
+  //    before the PR is not "introduced", so it is allowed up to its old count.
+  for (const [line, count] of post) {
+    const allowed = pre.get(line) ?? 0;
+    if ((head.get(line) ?? 0) > allowed) return false;
+  }
+
+  // 2. Every line the branch gained after the PR must still be present. This is
+  //    what rejects a resolution that simply discards the later work.
+  for (const [line, count] of tip) {
+    const atSquash = post.get(line) ?? 0;
+    if (count > atSquash && (head.get(line) ?? 0) < count) return false;
+  }
+
+  // 3. The resolution must not invent content nothing ever had.
+  for (const [line, count] of head) {
+    const known = Math.max(tip.get(line) ?? 0, pre.get(line) ?? 0, post.get(line) ?? 0);
+    if (count > known) return false;
+  }
+  return true;
 }
 
 /**

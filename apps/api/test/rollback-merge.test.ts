@@ -131,19 +131,29 @@ describe('rollback completeness per path', () => {
     expect(judgeRestored({ pre, post, tip, head: correct })).toBe('restored');
   });
 
-  it('stays conservative when the two edits are adjacent with no anchor between them', () => {
-    // Adjacent lines leave no unchanged line to anchor on, so this is a real
-    // conflict region: the result is never claimed as a proven restore. Being
-    // conservative here is what stops a silent loss; a person resolves it.
+  it('accepts a hand-resolved genuine overlap that reverts the PR and keeps later work', () => {
+    // Adjacent edits leave no anchor, so the three-way merge genuinely conflicts
+    // and a person or Superagent chooses the resolution. That resolution must be
+    // provable, otherwise a conflicted rollback could never become mergeable.
     const nearPre = ['a-old', 'b-old', 'c'].join('\n');
     const nearPost = ['a-pr', 'b-old', 'c'].join('\n');
     const nearTip = ['a-pr', 'b-later', 'c'].join('\n');
     const nearCorrect = ['a-old', 'b-later', 'c'].join('\n');
     expect(judgeRestored({ pre: nearPre, post: nearPost, tip: nearTip, head: nearCorrect })).toBe(
+      'restored',
+    );
+    // Dropping the later edit is not a resolution of this rollback.
+    expect(judgeRestored({ pre: nearPre, post: nearPost, tip: nearTip, head: nearPre })).toBe(
       'not-restored',
     );
-    // Crucially, dropping the later edit is refused for the same reason.
-    expect(judgeRestored({ pre: nearPre, post: nearPost, tip: nearTip, head: nearPre })).toBe(
+  });
+
+  it('refuses a resolution that keeps the reverted line alongside the later one', () => {
+    const nearPre = ['a-old', 'b-old', 'c'].join('\n');
+    const nearPost = ['a-pr', 'b-old', 'c'].join('\n');
+    const nearTip = ['a-pr', 'b-later', 'c'].join('\n');
+    const keepsBoth = ['a-old', 'a-pr', 'b-later', 'c'].join('\n');
+    expect(judgeRestored({ pre: nearPre, post: nearPost, tip: nearTip, head: keepsBoth })).toBe(
       'not-restored',
     );
   });
@@ -168,13 +178,71 @@ describe('rollback completeness per path', () => {
     );
   });
 
-  it('cannot prove binary content line by line but still accepts an exact restore', () => {
+  it('proves binary content by object identity, never by decoded text', () => {
+    const entry = (sha: string, mode = '100644') => ({ sha, mode, type: 'blob' });
     expect(
-      judgeRestored({ pre: 'a\u0000b', post: 'a\u0000c', tip: 'a\u0000d', head: 'a\u0000b' }),
+      judgeRestored({
+        pre: 'a\u0000b',
+        post: 'a\u0000c',
+        tip: 'a\u0000d',
+        head: 'a\u0000b',
+        entries: {
+          pre: entry('blob-pre'),
+          post: entry('blob-post'),
+          tip: entry('blob-tip'),
+          head: entry('blob-pre'),
+        },
+      }),
     ).toBe('restored');
+    // Identical decoded text but a different object is a different file.
     expect(
-      judgeRestored({ pre: 'a\u0000b', post: 'a\u0000c', tip: 'a\u0000d', head: 'a\u0000e' }),
-    ).toBe('unknown');
+      judgeRestored({
+        pre: 'a\u0000b',
+        post: 'a\u0000c',
+        tip: 'a\u0000d',
+        head: 'a\u0000b',
+        entries: {
+          pre: entry('blob-pre'),
+          post: entry('blob-post'),
+          tip: entry('blob-tip'),
+          head: entry('blob-other'),
+        },
+      }),
+    ).toBe('not-restored');
+  });
+
+  it('refuses a head that keeps an executable bit the PR added', () => {
+    // The bytes are identical, so only the tree mode shows the difference.
+    const same = 'run\n';
+    const entry = (sha: string, mode: string) => ({ sha, mode, type: 'blob' });
+    expect(
+      judgeRestored({
+        pre: same,
+        post: same,
+        tip: same,
+        head: same,
+        entries: {
+          pre: entry('blob-a', '100644'),
+          post: entry('blob-a', '100755'),
+          tip: entry('blob-a', '100755'),
+          head: entry('blob-a', '100755'),
+        },
+      }),
+    ).toBe('not-restored');
+    expect(
+      judgeRestored({
+        pre: same,
+        post: same,
+        tip: same,
+        head: same,
+        entries: {
+          pre: entry('blob-a', '100644'),
+          post: entry('blob-a', '100755'),
+          tip: entry('blob-a', '100755'),
+          head: entry('blob-a', '100644'),
+        },
+      }),
+    ).toBe('restored');
   });
 
   it('marks a conflicting same-region merge as not restored', () => {

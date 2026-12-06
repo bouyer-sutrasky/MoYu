@@ -44,6 +44,7 @@ import { ApiProblem } from '../lib/errors';
 import { isUniqueViolation } from '../lib/pg';
 import {
   judgeRestored,
+  type PathEntry,
   mergeTrees,
   summarizeVerdicts,
   type PathVerdict,
@@ -632,6 +633,21 @@ async function reviewFacts(
   // comes back complete.
   const measuredHead = row.completenessHeadSha;
   const measurementCurrent = measuredHead !== null && measuredHead === detail.headSha;
+  const unresolvedConflicts = (row.conflictFiles ?? []).length > 0;
+  if (unresolvedConflicts) {
+    assessed.eligibility = {
+      ...assessed.eligibility,
+      eligible: false,
+      reasons: [
+        ...assessed.eligibility.reasons,
+        {
+          code: 'rollback_incomplete',
+          message:
+            '需要处理冲突：请先由 Superagent 或成员在回滚分支解决冲突，并推送新的 head 后再审查合并。',
+        },
+      ],
+    };
+  }
   if (!measurementCurrent || row.completeness !== 'complete') {
     assessed.eligibility = {
       ...assessed.eligibility,
@@ -681,6 +697,7 @@ async function reviewFacts(
     canRequestMerge:
       assessed.eligibility.eligible &&
       row.completeness === 'complete' &&
+      !unresolvedConflicts &&
       measurementCurrent &&
       !live &&
       !row.mergedSha &&
@@ -1041,15 +1058,20 @@ async function handleCreationFailure(
 
 /**
  * Measures whether the rollback branch really restored what the source PR changed
- * on `rollbackHeadSha`.
+ * on `rollbackHeadSha`, and nothing else.
  *
- * Per path the source PR touched we read four snapshots (pre-PR, at the squash
- * commit, at the target tip, at the rollback head) and judge restoration against
- * the correct three-way merge, not against the old blob. That distinction
- * matters: if the source PR edited the top of a file and a later commit edited
- * the bottom, the correct rollback keeps the later edit and can never equal the
- * old blob. Any path we cannot read stays `unknown`, and `unknown` blocks the
- * robot merge exactly like `partial`.
+ * Two independent checks, both bound to this head:
+ *
+ * 1. For every path the source PR touched, the head must equal the correct
+ *    reverse application. Content alone is not enough — an executable-bit-only
+ *    change has identical bytes — so the git tree entries (mode/type/object id)
+ *    are read too, which also covers binary paths by object identity.
+ * 2. The head must not change any path outside that set. Otherwise a rollback
+ *    that correctly restores `a.ts` while also reverting `b.ts` (or that inherited
+ *    stray commits from a reused branch) would look complete.
+ *
+ * Anything unreadable stays `unknown`, and `unknown` blocks the robot merge the
+ * same way `partial` does.
  */
 async function measureCompleteness(
   publisher: GitHubRollbackPublisher,
@@ -1084,12 +1106,26 @@ async function measureCompleteness(
   const tipSha = baseCommit;
   if (!tipSha) return unreadable;
 
+  // The tree entries are the authority for mode, type and binary identity.
+  const [preTree, postTree, tipTree, headTree] = await Promise.all([
+    publisher.getTree(repository.fullName, parent.treeSha),
+    publisher.getTree(repository.fullName, squash.treeSha),
+    publisher.getTree(repository.fullName, tipSha),
+    publisher.getTree(repository.fullName, rollbackHeadSha),
+  ]);
+  if (preTree.truncated || postTree.truncated || tipTree.truncated || headTree.truncated) {
+    return unreadable;
+  }
+  const preEntries = treeMap(preTree.entries);
+  const postEntries = treeMap(postTree.entries);
+  const tipEntries = treeMap(tipTree.entries);
+  const headEntries = treeMap(headTree.entries);
+
   const readAt = async (ref: string, path: string): Promise<string | null | undefined> => {
     try {
       const file = await publisher.getFileContent(repository.fullName, path, ref);
       if (!file) return null;
-      // GitHub wraps base64 content at 60 characters; the decoder would otherwise
-      // see stray newlines. Normalise before decoding.
+      // GitHub wraps base64 content at 60 characters; normalise before decoding.
       if (file.encoding === 'base64') {
         return Buffer.from(file.content.replace(/\s+/g, ''), 'base64').toString('utf8');
       }
@@ -1099,26 +1135,71 @@ async function measureCompleteness(
       return undefined;
     }
   };
+  const entryAt = (map: TreeMap, path: string): PathEntry | null => {
+    const entry = map.get(path);
+    return entry ? { sha: entry.sha, mode: entry.mode, type: entry.type } : null;
+  };
 
   const verdicts: Array<{ path: string; verdict: PathVerdict }> = [];
+
+  // 1. Every path the source PR touched, judged on content *and* tree entry.
+  const sourcePaths = new Set<string>();
   for (const file of comparison.files) {
-    // A rename is judged as "the new path must be gone and the old one restored".
-    const paths = [file.filename];
-    if (file.previousFilename) paths.push(file.previousFilename);
-    for (const path of paths) {
-      const [pre, post, tip, head] = await Promise.all([
-        readAt(parent.sha, path),
-        readAt(row.sourceMergedSha, path),
-        readAt(tipSha, path),
-        readAt(rollbackHeadSha, path),
-      ]);
-      if (pre === undefined || post === undefined || tip === undefined || head === undefined) {
-        verdicts.push({ path, verdict: 'unknown' });
-        continue;
-      }
-      verdicts.push({ path, verdict: judgeRestored({ pre, post, tip, head }) });
+    sourcePaths.add(file.filename);
+    if (file.previousFilename) sourcePaths.add(file.previousFilename);
+  }
+  for (const path of sourcePaths) {
+    const [pre, post, tip, head] = await Promise.all([
+      readAt(parent.sha, path),
+      readAt(row.sourceMergedSha, path),
+      readAt(tipSha, path),
+      readAt(rollbackHeadSha, path),
+    ]);
+    if (pre === undefined || post === undefined || tip === undefined || head === undefined) {
+      verdicts.push({ path, verdict: 'unknown' });
+      continue;
+    }
+    verdicts.push({
+      path,
+      verdict: judgeRestored({
+        pre,
+        post,
+        tip,
+        head,
+        entries: {
+          pre: entryAt(preEntries, path),
+          post: entryAt(postEntries, path),
+          tip: entryAt(tipEntries, path),
+          head: entryAt(headEntries, path),
+        },
+      }),
+    });
+  }
+
+  // 2. Nothing outside that set may change between the tip and the head. A
+  //    rollback that also rewrites an unrelated file is not a rollback of this PR.
+  const outsidePaths = new Set<string>();
+  for (const map of [tipEntries, headEntries]) {
+    for (const path of map.keys()) {
+      if (!sourcePaths.has(path)) outsidePaths.add(path);
     }
   }
+  for (const path of outsidePaths) {
+    const before = tipEntries.get(path);
+    const after = headEntries.get(path);
+    const same =
+      (before === undefined && after === undefined) ||
+      (before !== undefined &&
+        after !== undefined &&
+        before.sha === after.sha &&
+        before.mode === after.mode &&
+        before.type === after.type);
+    if (same) continue;
+    // Report it as an unexpected change, not as a missing source file: the
+    // distinction tells the member which kind of defect to fix.
+    verdicts.push({ path, verdict: 'not-restored' });
+  }
+
   const summary = summarizeVerdicts(verdicts);
   return { ...summary, headSha: rollbackHeadSha };
 }
@@ -1431,9 +1512,10 @@ async function reconcileOpenRollback(
       patch.completenessCheckedAt = new Date();
       patch.missingFiles = measured.missingFiles;
       patch.unverifiedFiles = measured.unverifiedFiles;
-      // A conflict only stands while the measured head still needs a person. Once
-      // a head proves a complete restore, the old conflict must not keep blocking.
-      if (measured.completeness === 'complete' && row.state === 'conflict') {
+      // A conflict only clears when a *new* head arrives that measures complete:
+      // the member or Superagent must actually push a resolution. Merely
+      // re-measuring the conflicting head must not unblock it.
+      if (measured.completeness === 'complete' && headMoved) {
         patch.conflictFiles = [];
       }
     } catch (error) {

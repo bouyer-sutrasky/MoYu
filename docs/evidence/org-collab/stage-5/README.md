@@ -20,6 +20,10 @@
   原 PR 才标记已回滚、原 squash SHA 不变 → 在 `main` 上断言 A 的文件已撤销、B 的文件仍在。
   同文件场景：先合并共享文件，再让 C 改文件开头、D 改同一文件结尾，回滚 C 后断言 D 的改动
   仍在、C 的改动已撤销，且完整性判定为 `complete`（`evidence.sameFile`）。
+  真冲突场景：E 改写某行，F 在同一区域保留 E 的值并新增一行，因此三路反向合并真冲突；
+  回滚 E 进入「需要处理冲突」（`partial`，且请求合并被拒）。在回滚分支上推送解冲突提交
+  （撤销 E 引入的行、保留 F 新增的行）后，新 head 重新测量为 `complete` 并绑定该 head，
+  再经同一门禁真实合入（`evidence.overlap`）。
 - **限制**：本机没有 GitHub App 安装，publisher 用部署管理员 token 认证。真实 GitHub
   REST/GraphQL 调用与身份以外的链路都是真的；App 安装身份与 App-only 权限仍未验证。
 

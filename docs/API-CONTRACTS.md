@@ -174,9 +174,20 @@ PR 返回 409，且不会改变第一条 PR 的已有（含失败）操作。重
 | GET /api/v1/organizations/:id/activity/:activityId/recovery-guide | 无 | 仅组织成员。分别给出代码、数据库迁移、部署三类恢复说明；代码部分指向回滚 PR、分支与完整性；数据库部分读取原 squash 提交是否新增 `packages/db/migrations/*.sql`，读不到时明确写「无法确认」，不承诺可自动回退。 |
 
 撤销完整性按**实际 head** 判定并绑定：`completeness_head_sha` 记录测量针对的 head。每路径读取
-PR 前、squash 提交、目标 tip、回滚 head 四份内容，用 (squash, tip, pre) 的三路行合并结果判定
-`restored`/`not-restored`/`unknown`——因此「PR 改文件开头、后续提交改同一文件结尾」的**正确**
-回滚判为完整，而把整份文件退回旧内容的错误回滚判为不完整。任一路径读不到即整条 `unknown`。
+PR 前、squash 提交、目标 tip、回滚 head 四份**内容与 Git 树条目**（mode/type/blob SHA），据此
+判定 `restored`/`not-restored`/`unknown`：
+
+- 三路行合并无冲突时，head 必须**恰好等于**该合并结果——「PR 改文件开头、后续提交改同一文件
+  结尾」的**正确**回滚判为完整，而把整份文件退回旧内容的错误回滚判为不完整。
+- 三路行合并**真冲突**（同一区域都被改）时没有唯一文本答案，此时判定 head 是否「恰好撤销了
+  原 PR 的行、并保留全部后续行」：满足即为 `restored`，因此 Superagent 推送的解冲突提交可以
+  变成可合并；保留原改动行或丢掉后续行的解法判为 `not-restored`。
+- **mode 与二进制**：仅改执行位时字节完全相同，靠树条目的 mode 判定；二进制路径按 blob 对象
+  SHA 判定，不靠解码后的文本。
+- **范围**：除上述路径外，回滚 head 相对目标 tip **不得改动任何其他路径**；否则判为不完整
+  （例如正确恢复 `a.ts` 的同时误撤销 `b.ts`，或复用同名分支带入的额外改动）。
+
+任一路径读不到即整条 `unknown`。
 `complete` 只在该 head 上成立；head 变化立即重新测量，旧结果不再有效。`partial`/`unknown`/
 未绑定当前 head 一律禁用机器人合并（`rollback_incomplete`），按钮、直接 API 与 worker 三处
 一致；`unknown` 会按间隔重试测量，复核为 `complete` 后清除旧冲突并恢复可合并。
