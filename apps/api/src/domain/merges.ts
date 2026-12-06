@@ -630,6 +630,7 @@ function operationToContract(
     mergedSha: row.mergedSha,
     message: row.message,
     enqueued: row.enqueuedAt !== null,
+    confirmingMerge: hasConfirmedRemoteMerge(row),
     createdAt: row.createdAt.toISOString(),
     updatedAt: row.updatedAt.toISOString(),
     mergedAt: row.mergedAt?.toISOString() ?? null,
@@ -1642,7 +1643,10 @@ async function backfillMergedAudit(
   } catch {
     detail = null;
   }
-  if (detail && detail.headSha !== operation.expectedHeadSha) {
+  // Only consistent remote evidence may end this operation. A stale open
+  // snapshot for another head does not disprove the confirmed merge; keep the
+  // fact and keep re-reading.
+  if (detail && detail.state === 'merged' && detail.headSha !== operation.expectedHeadSha) {
     await failOperation(
       database,
       context,
@@ -1668,7 +1672,6 @@ async function backfillMergedAudit(
 }
 
 /**
- * GitHub has confirmed the merge, but the final PR facts are incomplete./**
  * GitHub has confirmed the merge, but the final PR facts are incomplete.
  * Persist the confirmed fact in a retryable state. `pollEnqueued` only reads
  * remote state; it never calls the merge API, so this cannot merge twice.

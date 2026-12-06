@@ -381,7 +381,9 @@ export function TeamActivityReview({
             {operation ? (
               <div className={styles.operation} data-state={operation.state}>
                 <p className={styles.operationState}>
-                  {OPERATION_LABELS[operation.state]}
+                  {operation.confirmingMerge
+                    ? '已合入，正在核对最终审计信息'
+                    : OPERATION_LABELS[operation.state]}
                   {operation.mergedSha ? (
                     <code className={styles.operationSha}> {operation.mergedSha.slice(0, 7)}</code>
                   ) : null}

@@ -138,6 +138,8 @@ export const mergeOperationSchema = z.object({
   mergedSha: z.string().nullable(),
   message: z.string().nullable(),
   enqueued: z.boolean(),
+  /** GitHub confirmed the merge; only the final audit fields are pending. */
+  confirmingMerge: z.boolean(),
   createdAt: isoTimestampSchema,
   updatedAt: isoTimestampSchema,
   mergedAt: isoTimestampSchema.nullable(),

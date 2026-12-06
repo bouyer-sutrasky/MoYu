@@ -111,6 +111,8 @@ class FakeMergePublisher implements GitHubMergePublisher {
   enqueueError: Error | null = null;
   detailReads = 0;
   detailUnavailableOnRead: number | null = null;
+  staleDetailOnReads: number[] = [];
+  staleDetailHeadSha: string | null = null;
   mergedByLogin: string | null = 'moyu-publisher[bot]';
   mergedById: number | null = 9001;
   mergedAt: string | null = '2026-12-05T10:30:00.000Z';
@@ -177,6 +179,8 @@ class FakeMergePublisher implements GitHubMergePublisher {
     this.enqueueError = null;
     this.detailReads = 0;
     this.detailUnavailableOnRead = null;
+    this.staleDetailOnReads = [];
+    this.staleDetailHeadSha = null;
     this.mergedByLogin = 'moyu-publisher[bot]';
     this.mergedById = 9001;
     this.mergedAt = '2026-12-05T10:30:00.000Z';
@@ -202,6 +206,17 @@ class FakeMergePublisher implements GitHubMergePublisher {
     this.detailReads += 1;
     if (this.detailUnavailableOnRead === this.detailReads) {
       throw new GitHubPublishError('HTTP 502', { status: 502, retryable: true });
+    }
+    if (this.staleDetailOnReads.includes(this.detailReads)) {
+      return {
+        ...this.detail(),
+        state: 'open',
+        headSha: this.staleDetailHeadSha ?? this.headSha,
+        mergedAt: null,
+        mergeCommitSha: null,
+        mergedByLogin: null,
+        mergedById: null,
+      };
     }
     return this.detail();
   }
@@ -1714,6 +1729,88 @@ describe('shared PR review and merge', () => {
     expect(merged?.executionId).toBe(9001);
     expect(harness.publisher.queueStateCalls).toBe(0);
     expect(harness.publisher.mergeCalls).toHaveLength(1);
+  });
+
+  it('keeps a confirmed merge when REST first returns a stale open snapshot of another head', async () => {
+    const cookie = harness.cookies.get('Rikkanary') ?? '';
+    expect((await requestMerge(cookie, { headSha: HEAD_A })).statusCode).toBe(202);
+    harness.publisher.detailUnavailableOnRead = harness.publisher.detailReads + 2;
+    await processPublicationMergeOperations(
+      { config: harness.config, database: harness.database, publisher: harness.publisher },
+      logger,
+    );
+    const [pending] = await operations();
+    expect(pending?.state).toBe('enqueued');
+    expect(pending?.message).toContain('重试读取');
+    expect(harness.publisher.mergeCalls).toHaveLength(1);
+
+    // Next read returns an old open snapshot for B; that must not end the audit.
+    harness.publisher.staleDetailOnReads = [harness.publisher.detailReads + 1];
+    harness.publisher.staleDetailHeadSha = HEAD_B;
+    harness.publisher.merged = true;
+    harness.publisher.mergedSha = MERGED_SHA;
+    await harness.database
+      .update(publicationMergeOperations)
+      .set({ lastCheckedAt: new Date(Date.now() - 10_000) })
+      .where(eq(publicationMergeOperations.id, pending!.id));
+    await processPublicationMergeOperations(
+      { config: harness.config, database: harness.database, publisher: harness.publisher },
+      logger,
+    );
+    let [row] = await operations();
+    expect(row?.state).toBe('enqueued');
+    expect(row?.message).toContain('重试读取');
+
+    // A later read returns the real merged detail; the audit completes.
+    await harness.database
+      .update(publicationMergeOperations)
+      .set({ lastCheckedAt: new Date(Date.now() - 10_000) })
+      .where(eq(publicationMergeOperations.id, pending!.id));
+    await waitFor(async () => {
+      await processPublicationMergeOperations(
+        { config: harness.config, database: harness.database, publisher: harness.publisher },
+        logger,
+      );
+      const [current] = await operations();
+      return current?.state === 'merged';
+    });
+    [row] = await operations();
+    expect(row?.mergedSha).toBe(MERGED_SHA);
+    expect(row?.executionLogin).toBe('moyu-publisher[bot]');
+    expect(row?.executionId).toBe(9001);
+    expect(harness.publisher.mergeCalls).toHaveLength(1);
+  });
+
+  it('marks a confirmed merge as confirming rather than queued for both merge paths', async () => {
+    const cookie = harness.cookies.get('Rikkanary') ?? '';
+    expect((await requestMerge(cookie, { headSha: HEAD_A })).statusCode).toBe(202);
+    harness.publisher.detailUnavailableOnRead = harness.publisher.detailReads + 2;
+    await processPublicationMergeOperations(
+      { config: harness.config, database: harness.database, publisher: harness.publisher },
+      logger,
+    );
+    const listed = await review(cookie);
+    expect(listed.data?.operation?.state).toBe('enqueued');
+    expect(listed.data?.operation?.confirmingMerge).toBe(true);
+
+    // A genuine queue wait is not marked as a confirmed merge.
+    harness.publisher.reset();
+    await harness.database
+      .delete(publicationMergeOperations)
+      .where(eq(publicationMergeOperations.publicationId, harness.publicationId));
+    harness.publisher.queueEnabled = true;
+    expect((await requestMerge(cookie, { headSha: HEAD_A })).statusCode).toBe(202);
+    await waitFor(async () => {
+      await processPublicationMergeOperations(
+        { config: harness.config, database: harness.database, publisher: harness.publisher },
+        logger,
+      );
+      const [row] = await operations();
+      return row?.state === 'enqueued';
+    });
+    const queued = await review(cookie);
+    expect(queued.data?.operation?.state).toBe('enqueued');
+    expect(queued.data?.operation?.confirmingMerge).toBe(false);
   });
 
   it('rejects a direct call for a non-member and for another organisation', async () => {

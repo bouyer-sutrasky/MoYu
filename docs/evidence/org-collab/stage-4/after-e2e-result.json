@@ -1,7 +1,7 @@
 {
   "variant": "after",
   "baseUrl": "http://127.0.0.1:4391",
-  "checkedAt": "2026-12-06T05:13:02.620Z",
+  "checkedAt": "2026-12-06T05:24:52.277Z",
   "checks": {
     "apiHealthy": true,
     "failedChecksDisableUi": true,
@@ -20,7 +20,7 @@
     "mergeStateStatus": "clean",
     "merged": true,
     "mergedSha": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
-    "mergedAt": "2026-12-06T05:12:56.725Z",
+    "mergedAt": "2026-12-06T05:24:46.303Z",
     "queue": false,
     "mergeMode": "normal",
     "enqueued": false,
@@ -41,7 +41,7 @@
         "sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
         "mergeMethod": "squash",
         "authorization": "Bearer installation-token",
-        "at": "2026-12-06T05:12:56.725Z"
+        "at": "2026-12-06T05:24:46.303Z"
       }
     ]
   },
@@ -49,8 +49,8 @@
     "pr_state": "merged",
     "pr_head_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
     "merged_sha": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
-    "merged_at": "2026-12-06T05:12:56.725Z",
-    "requested_merge_by": "dd38015f-cae1-4719-bb78-28943aa99361"
+    "merged_at": "2026-12-06T05:24:46.303Z",
+    "requested_merge_by": "c2a53e2e-f73a-45ca-8f04-1225fc93fd19"
   },
   "note": "GitHub is a local controllable API double; the App token path, API, worker and browser are real. Real GitHub App installation and merge identity remain to be verified on the owner test repository."
 }
