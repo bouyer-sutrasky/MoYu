@@ -275,6 +275,10 @@ function startMockGitHub() {
       send(200, { total_count: runs.length, check_runs: runs });
       return;
     }
+    if (url.pathname.match(/^\/repos\/acme\/widgets\/commits\/[^/]+\/statuses$/)) {
+      send(200, []);
+      return;
+    }
     if (url.pathname.match(/^\/repos\/acme\/widgets\/commits\/[^/]+\/status$/)) {
       send(200, { state: 'success', statuses: [] });
       return;

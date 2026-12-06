@@ -109,6 +109,10 @@ class FakeMergePublisher implements GitHubMergePublisher {
   queueStateMergeCommitSha: string | null = null;
   extraCheckRuns: GitHubCheckRun[] = [];
   enqueueError: Error | null = null;
+  detailReads = 0;
+  detailUnavailableOnRead: number | null = null;
+  mergedByLogin: string | null = 'moyu-publisher[bot]';
+  mergedById: number | null = 9001;
   enqueueCalls = 0;
   private queueStateGate: Promise<void> | null = null;
   private releaseQueueGate: (() => void) | null = null;
@@ -170,6 +174,10 @@ class FakeMergePublisher implements GitHubMergePublisher {
     this.queueStateMergeCommitSha = null;
     this.extraCheckRuns = [];
     this.enqueueError = null;
+    this.detailReads = 0;
+    this.detailUnavailableOnRead = null;
+    this.mergedByLogin = 'moyu-publisher[bot]';
+    this.mergedById = 9001;
     this.enqueueCalls = 0;
     this.mergeShas = [];
     this.releaseNextMerge();
@@ -189,6 +197,10 @@ class FakeMergePublisher implements GitHubMergePublisher {
   }
 
   async getPullRequestDetail(): Promise<GitHubPullRequestDetail> {
+    this.detailReads += 1;
+    if (this.detailUnavailableOnRead === this.detailReads) {
+      throw new GitHubPublishError('HTTP 502', { status: 502, retryable: true });
+    }
     return this.detail();
   }
 
@@ -360,8 +372,8 @@ class FakeMergePublisher implements GitHubMergePublisher {
       createdAt: '2026-12-05T09:55:00.000Z',
       mergedAt: this.merged ? '2026-12-05T10:30:00.000Z' : null,
       mergeCommitSha: this.mergedSha,
-      mergedByLogin: this.merged ? 'moyu-publisher[bot]' : null,
-      mergedById: this.merged ? 9001 : null,
+      mergedByLogin: this.merged ? this.mergedByLogin : null,
+      mergedById: this.merged ? this.mergedById : null,
     };
   }
 }
@@ -1182,7 +1194,7 @@ describe('shared PR review and merge', () => {
     });
   });
 
-  it('reconciles a lost final enqueue response that already merged the approved head', async () => {
+  it('keeps a confirmed merge and fills final SHA and actor after a retryable read', async () => {
     harness.publisher.queueEnabled = true;
     const cookie = harness.cookies.get('Rikkanary') ?? '';
     expect((await requestMerge(cookie, { headSha: HEAD_A })).statusCode).toBe(202);
@@ -1198,12 +1210,31 @@ describe('shared PR review and merge', () => {
       })
       .where(eq(publicationMergeOperations.id, created!.id));
     harness.publisher.queueStateMerged = true;
-    harness.publisher.queueStateMergeCommitSha = 'e'.repeat(40);
+    harness.publisher.queueStateMergeCommitSha = null;
     harness.publisher.queueEntry = null;
+    harness.publisher.detailUnavailableOnRead = harness.publisher.detailReads + 2;
     harness.publisher.enqueueError = new GitHubPublishError('HTTP 502', {
       status: 502,
       retryable: true,
     });
+    await processPublicationMergeOperations(
+      { config: harness.config, database: harness.database, publisher: harness.publisher },
+      logger,
+    );
+    const [retry] = await operations();
+    expect(retry?.state).toBe('enqueued');
+    expect(retry?.message).toContain('重试读取');
+
+    // The final PR read now supplies the real commit and a different merge actor.
+    harness.publisher.queueStateMergeCommitSha = 'e'.repeat(40);
+    harness.publisher.merged = true;
+    harness.publisher.mergedSha = 'e'.repeat(40);
+    harness.publisher.mergedByLogin = 'other-merger';
+    harness.publisher.mergedById = 4242;
+    await harness.database
+      .update(publicationMergeOperations)
+      .set({ lastCheckedAt: new Date(Date.now() - 10_000) })
+      .where(eq(publicationMergeOperations.id, created!.id));
     await waitFor(async () => {
       await processPublicationMergeOperations(
         { config: harness.config, database: harness.database, publisher: harness.publisher },
@@ -1214,6 +1245,8 @@ describe('shared PR review and merge', () => {
     });
     const [merged] = await operations();
     expect(merged?.mergedSha).toBe('e'.repeat(40));
+    expect(merged?.executionLogin).toBe('other-merger');
+    expect(merged?.executionId).toBe(4242);
     expect(harness.publisher.mergeCalls).toHaveLength(0);
     const [publication] = await harness.database
       .select()
@@ -1352,6 +1385,8 @@ describe('shared PR review and merge', () => {
     harness.publisher.queueStateError = null;
     harness.publisher.queueStateMerged = true;
     harness.publisher.queueStateMergeCommitSha = 'e'.repeat(40);
+    harness.publisher.merged = true;
+    harness.publisher.mergedSha = 'e'.repeat(40);
     await harness.database
       .update(publicationMergeOperations)
       .set({ lastCheckedAt: new Date(Date.now() - 10_000) })

@@ -110,6 +110,7 @@ psql "$DATABASE_URL" -v ON_ERROR_STOP=1 \
 | `TEST_DATABASE_ADMIN_URL=... pnpm test:integration`（真实 PostgreSQL） | 通过：db 21 文件/75 测试、API 25 文件/220 测试、dispatcher 22 文件/131 通过 + 1 跳过、supervisor 1 文件/4 测试 |
 | `pnpm --filter @moyu/api exec vitest run test/merge-eligibility.test.ts` | 23/23 通过 |
 | `pnpm --filter @moyu/api exec vitest run test/merge-graphql-schema.test.ts` | 5/5 通过（对照官方 schema 抽取的 fixture 校验实际发送的查询与 mutation） |
+| `pnpm --filter @moyu/api exec vitest run test/publish-app.test.ts` | 8/8 通过（规则分页叠加、Check Runs/Statuses/reviews 分页及读取失败） |
 | `pnpm --filter @moyu/api exec vitest run test/integration/merges.integration.test.ts` | 25/25 通过（含 A→B 外部合并、CI 来源/结论/最新 rerun、经典保护+ruleset 叠加、真实队列入队/合并/出队重试、队列合并方式、双 worker 租约、慢响应租约、轮询释放租约、队列读取异常恢复、租约过期接管、跨 PR 幂等键、重试竞争、入队重试上限与丢响应/已合入核对，以及原有失败 CI/缺审批/冲突/超时/权限/成员越权） |
 | `pnpm --filter @moyu/db exec vitest run test/integration/rollback-0031.integration.test.ts` | 3/3 通过 |
 | 隔离浏览器验收 `node scripts/stage4/e2e.mjs` | 通过；结果见 `docs/evidence/org-collab/stage-4/after-e2e-result.json` |
@@ -131,6 +132,14 @@ psql "$DATABASE_URL" -v ON_ERROR_STOP=1 \
 - 需要在该仓库制造失败与通过的 CI、设置必需检查/审批/冲突，并实际启用或不启用 merge
   queue 各验证一次；用真实 PR 复核 GitHub 合并作者与落地 SHA。
 - 真实设备 Passkey 未在本阶段新增；沿用阶段 1 的既有验收。
+
+## 第五轮复审返修
+
+- 入队响应丢失且回读确认已合并时，不再因缺 SHA 写 `failed`；保留合并事实并重试最终 PR 回读，
+  只有拿到实际 merge commit、时间和 `merged_by` login/ID 才写 `merged`，外部身份合入也记录
+  实际执行者。
+- Check Runs、Commit Statuses 与 PR reviews 改为按 Link 遍历全部分页；任一页读取失败保持禁用。
+- 上述行为覆盖后页通过/失败、分页读取错误，以及后页审批覆盖旧 changes requested。
 
 ## 第四轮复审返修
 

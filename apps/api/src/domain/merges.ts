@@ -1503,6 +1503,7 @@ async function markMerged(
   pull: GitHubPullRequestDetail,
   fallbackSha: string | null,
   publisherLabel: string | null,
+  options: { fallbackIdentity?: boolean } = {},
 ): Promise<boolean> {
   if (pull.headSha !== context.operation.expectedHeadSha) {
     // The member approved A, but B is what actually merged. Keep B's fact on
@@ -1528,8 +1529,14 @@ async function markMerged(
         state: 'merged',
         mergedSha,
         mergedAt,
-        executionLogin: pull.mergedByLogin ?? context.operation.executionLogin ?? publisherLabel,
-        executionId: pull.mergedById ?? context.operation.executionId,
+        executionLogin:
+          pull.mergedByLogin ??
+          (options.fallbackIdentity === false
+            ? null
+            : (context.operation.executionLogin ?? publisherLabel)),
+        executionId:
+          pull.mergedById ??
+          (options.fallbackIdentity === false ? null : context.operation.executionId),
         message: null,
         updatedAt: new Date(),
         lastCheckedAt: new Date(),
@@ -1795,26 +1802,48 @@ async function verifyAndMerge(
           return;
         }
         if (confirmed?.state === 'merged') {
-          if (!confirmed.mergeCommitSha) {
+          // Preserve the confirmed merge fact, but mark the operation merged
+          // only after the final PR read supplies the actual commit, time and
+          // actor. A missing SHA or an unreadable final read is retryable, not
+          // a failed merge.
+          let final: GitHubPullRequestDetail | null = null;
+          try {
+            final = await publisher.getPullRequestDetail(repository.fullName, operation.prNumber);
+          } catch {
+            final = null;
+          }
+          if (final && final.headSha !== operation.expectedHeadSha) {
+            if (final.state === 'merged') {
+              await recordExternalMerge(database, publication, final);
+            }
             await failOperation(
               database,
               context,
-              'GitHub 报告 PR 已合并，但未返回实际 squash 提交；无法记录回滚依据。',
+              `PR 已更新为 ${final.headSha.slice(0, 7)}；成员批准的 head ${operation.expectedHeadSha.slice(0, 7)} 未被合并。`,
+              'superseded',
             );
             return;
           }
-          await markMerged(
-            database,
-            context,
-            {
-              ...facts.pull,
-              state: 'merged',
-              mergedAt: confirmed.mergedAt,
+          if (final?.state === 'merged' && final.mergeCommitSha && final.mergedByLogin) {
+            await markMerged(database, context, final, operation.mergedSha, publisher.label, {
+              fallbackIdentity: false,
+            });
+            return;
+          }
+          await markOperation(database, operation.id, context.leaseToken, {
+            state: 'enqueued',
+            enqueuedAt: operation.enqueuedAt ?? new Date(),
+            message:
+              'GitHub 已确认该 PR 合入；正在重试读取实际提交、时间与执行者，之后会完成审计。',
+            response: {
+              headSha: confirmed.headSha,
               mergeCommitSha: confirmed.mergeCommitSha,
+              mergedAt: confirmed.mergedAt,
             },
-            operation.mergedSha,
-            publisher.label,
-          );
+            lastCheckedAt: new Date(),
+            leaseToken: null,
+            leaseExpiresAt: null,
+          });
           return;
         }
         if (confirmed?.entry) {
@@ -2033,30 +2062,40 @@ async function pollEnqueued(
     } catch {
       detail = null;
     }
-    const mergedPull: GitHubPullRequestDetail =
-      detail && detail.headSha === operation.expectedHeadSha && detail.state === 'merged'
-        ? detail
-        : {
-            id: publication.prId ?? 0,
-            number: operation.prNumber,
-            url: publication.prUrl ?? '',
-            state: 'merged',
-            headSha: operation.expectedHeadSha,
-            authorLogin: publication.prAuthorLogin,
-            authorId: publication.prAuthorId,
-            title: publication.issueTitle,
-            baseBranch: queue.baseBranch || publication.prBaseBranch || repository.defaultBranch,
-            baseSha: '',
-            draft: false,
-            mergeable: true,
-            mergeStateStatus: queue.mergeStateStatus,
-            createdAt: publication.createdAt.toISOString(),
-            mergedAt: queue.mergedAt,
-            mergeCommitSha: queue.mergeCommitSha,
-            mergedByLogin: null,
-            mergedById: null,
-          };
-    await markMerged(database, context, mergedPull, operation.mergedSha, publisher.label);
+    if (detail && detail.headSha !== operation.expectedHeadSha) {
+      if (detail.state === 'merged') {
+        await recordExternalMerge(database, publication, detail);
+      }
+      await failOperation(
+        database,
+        context,
+        `PR 已更新为 ${detail.headSha.slice(0, 7)}；成员批准的 head ${operation.expectedHeadSha.slice(0, 7)} 未被合并。`,
+        'superseded',
+      );
+      return;
+    }
+    if (detail?.state === 'merged' && detail.mergeCommitSha && detail.mergedByLogin) {
+      await markMerged(database, context, detail, operation.mergedSha, publisher.label, {
+        fallbackIdentity: false,
+      });
+      return;
+    }
+    // The queue already reported merged, but the final PR facts (commit,
+    // timestamp, actor) are not readable yet. Keep retrying rather than
+    // inventing the actor or losing the merge.
+    await markOperation(database, operation.id, context.leaseToken, {
+      state: 'enqueued',
+      enqueuedAt: operation.enqueuedAt ?? new Date(),
+      message: 'GitHub 已确认该 PR 合入；正在重试读取实际提交、时间与执行者，之后会完成审计。',
+      response: {
+        headSha: queue.headSha,
+        mergeCommitSha: queue.mergeCommitSha,
+        mergedAt: queue.mergedAt,
+      },
+      lastCheckedAt: new Date(),
+      leaseToken: null,
+      leaseExpiresAt: null,
+    });
     return;
   }
 

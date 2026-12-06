@@ -18,6 +18,9 @@ let server: Server;
 let baseUrl = '';
 let pages: Record<string, unknown>[][] = [];
 let pageCount = 6;
+let checkRunsPageMode: 'passed' | 'failed' | 'error' = 'passed';
+let statusesPageMode: 'passed' | 'failed' | 'error' = 'passed';
+let reviewsPageMode: 'approved' | 'error' = 'approved';
 
 function issueRow(input: { id: number; number: number; body: string; createdAt: string }) {
   return {
@@ -103,6 +106,92 @@ beforeAll(async () => {
                 },
               ],
         ),
+      );
+      return;
+    }
+    if (url.pathname === '/repos/acme/widgets/commits/head/check-runs') {
+      const page = Number(url.searchParams.get('page') ?? '1');
+      if (page === 2 && checkRunsPageMode === 'error') {
+        response.statusCode = 500;
+        response.end(JSON.stringify({ message: 'check runs unavailable' }));
+        return;
+      }
+      response.setHeader(
+        'link',
+        page === 1
+          ? `<${baseUrl}/repos/acme/widgets/commits/head/check-runs?per_page=100&page=2>; rel="next"`
+          : '',
+      );
+      response.end(
+        JSON.stringify(
+          page === 1
+            ? []
+            : [
+                {
+                  id: 2,
+                  name: 'check',
+                  status: 'completed',
+                  conclusion: checkRunsPageMode === 'failed' ? 'failure' : 'success',
+                  app: { id: 11 },
+                  details_url: null,
+                  started_at: '2026-12-05T10:00:00Z',
+                  completed_at: '2026-12-05T10:05:00Z',
+                },
+              ],
+        ),
+      );
+      return;
+    }
+    if (url.pathname === '/repos/acme/widgets/commits/head/statuses') {
+      const page = Number(url.searchParams.get('page') ?? '1');
+      if (page === 2 && statusesPageMode === 'error') {
+        response.statusCode = 500;
+        response.end(JSON.stringify({ message: 'statuses unavailable' }));
+        return;
+      }
+      response.setHeader(
+        'link',
+        page === 1
+          ? `<${baseUrl}/repos/acme/widgets/commits/head/statuses?per_page=100&page=2>; rel="next"`
+          : '',
+      );
+      response.end(
+        JSON.stringify([
+          {
+            id: page,
+            context: 'check',
+            state: page === 2 && statusesPageMode === 'failed' ? 'failure' : 'success',
+            target_url: null,
+            description: 'status',
+            created_at: `2026-12-05T10:0${page}:00Z`,
+          },
+        ]),
+      );
+      return;
+    }
+    if (url.pathname === '/repos/acme/widgets/pulls/77/reviews') {
+      const page = Number(url.searchParams.get('page') ?? '1');
+      if (page === 2 && reviewsPageMode === 'error') {
+        response.statusCode = 500;
+        response.end(JSON.stringify({ message: 'reviews unavailable' }));
+        return;
+      }
+      response.setHeader(
+        'link',
+        page === 1
+          ? `<${baseUrl}/repos/acme/widgets/pulls/77/reviews?per_page=100&page=2>; rel="next"`
+          : '',
+      );
+      response.end(
+        JSON.stringify([
+          {
+            id: page,
+            user: { login: 'reviewer', id: 5 },
+            state: page === 2 ? 'APPROVED' : 'CHANGES_REQUESTED',
+            submitted_at: `2026-12-05T11:0${page}:00Z`,
+            commit_id: 'a'.repeat(40),
+          },
+        ]),
       );
       return;
     }
@@ -253,5 +342,55 @@ describe('layered branch rules', () => {
       { context: 'classic-check', appId: 11, origin: 'classic' },
       { context: 'ruleset-check', appId: 22, origin: 'ruleset' },
     ]);
+  });
+});
+
+describe('paginated checks, statuses and reviews', () => {
+  it('reads later check-run pages and preserves failures', async () => {
+    checkRunsPageMode = 'passed';
+    let checks = await publisherFor().getCommitChecks!('acme/widgets', 'head');
+    expect(checks.runs.map((run) => run.name)).toEqual(['check']);
+    expect(checks.runs[0]?.conclusion).toBe('success');
+
+    checkRunsPageMode = 'failed';
+    checks = await publisherFor().getCommitChecks!('acme/widgets', 'head');
+    expect(checks.runs[0]?.conclusion).toBe('failure');
+
+    checkRunsPageMode = 'error';
+    await expect(publisherFor().getCommitChecks!('acme/widgets', 'head')).rejects.toBeInstanceOf(
+      GitHubPublishError,
+    );
+  });
+
+  it('reads later status pages and keeps the newest same-named status', async () => {
+    checkRunsPageMode = 'passed';
+    statusesPageMode = 'passed';
+    const checks = await publisherFor().getCommitChecks!('acme/widgets', 'head');
+    expect(checks.statuses).toHaveLength(1);
+    expect(checks.statuses[0]?.state).toBe('success');
+
+    statusesPageMode = 'failed';
+    await expect(publisherFor().getCommitChecks!('acme/widgets', 'head')).resolves.toMatchObject({
+      statuses: [{ context: 'check', state: 'failure' }],
+    });
+
+    statusesPageMode = 'error';
+    await expect(publisherFor().getCommitChecks!('acme/widgets', 'head')).rejects.toBeInstanceOf(
+      GitHubPublishError,
+    );
+  });
+
+  it('reads later review pages so a later approval replaces an earlier rejection', async () => {
+    checkRunsPageMode = 'passed';
+    statusesPageMode = 'passed';
+    reviewsPageMode = 'approved';
+    const reviews = await publisherFor().listPullRequestReviews!('acme/widgets', 77);
+    expect(reviews).toHaveLength(2);
+    expect(reviews.at(-1)?.state).toBe('APPROVED');
+
+    reviewsPageMode = 'error';
+    await expect(publisherFor().listPullRequestReviews!('acme/widgets', 77)).rejects.toBeInstanceOf(
+      GitHubPublishError,
+    );
   });
 });

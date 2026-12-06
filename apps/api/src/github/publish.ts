@@ -85,6 +85,9 @@ export interface GitHubCheckRun {
 }
 
 export interface GitHubStatusContext {
+  /** Optional recency fields used when paging statuses; GitHub IDs increase. */
+  id?: number | null;
+  createdAt?: string | null;
   context: string;
   state: string;
   targetUrl: string | null;
@@ -397,8 +400,8 @@ function parseBranchProtection(row: Record<string, unknown>): GitHubBranchProtec
   };
 }
 
-function parseCheckRuns(row: Record<string, unknown>): GitHubCheckRun[] {
-  const rows = Array.isArray(row.check_runs) ? row.check_runs : [];
+function parseCheckRuns(row: Record<string, unknown> | unknown[]): GitHubCheckRun[] {
+  const rows = Array.isArray(row) ? row : Array.isArray(row.check_runs) ? row.check_runs : [];
   const runs: GitHubCheckRun[] = [];
   for (const item of rows) {
     if (typeof item !== 'object' || item === null) continue;
@@ -419,14 +422,16 @@ function parseCheckRuns(row: Record<string, unknown>): GitHubCheckRun[] {
   return runs;
 }
 
-function parseStatuses(row: Record<string, unknown>): GitHubStatusContext[] {
-  const rows = Array.isArray(row.statuses) ? row.statuses : [];
+function parseStatuses(row: Record<string, unknown> | unknown[]): GitHubStatusContext[] {
+  const rows = Array.isArray(row) ? row : Array.isArray(row.statuses) ? row.statuses : [];
   const statuses: GitHubStatusContext[] = [];
   for (const item of rows) {
     if (typeof item !== 'object' || item === null) continue;
     const record = item as Record<string, unknown>;
     if (typeof record.context !== 'string') continue;
     statuses.push({
+      id: nullableNumber(record.id),
+      createdAt: nullableString(record.created_at),
       context: record.context,
       state: typeof record.state === 'string' ? record.state : 'pending',
       targetUrl: nullableString(record.target_url),
@@ -890,21 +895,82 @@ class AppGitHubPublisher implements GitHubMergePublisher {
   }
 
   /** Pages through every repository rule that applies to the branch. */
+  /**
+   * Reads every page of a list endpoint. A missing page means the gate cannot
+   * prove the complete result, so it throws instead of silently accepting the
+   * first page; the caller keeps merging disabled.
+   */
+  private async requestPages<T>(path: string, token: string): Promise<T[]> {
+    let next = path;
+    const rows: T[] = [];
+    for (let page = 0; page < 100 && next; page += 1) {
+      const result = await this.request<T[]>(next, { token });
+      if (!Array.isArray(result.data)) {
+        throw new GitHubPublishError('GitHub returned an incomplete page', {
+          status: null,
+          retryable: true,
+        });
+      }
+      rows.push(...result.data);
+      const link = result.headers.get('link') ?? '';
+      const match = /<([^>]+)>;\s*rel="next"/.exec(link);
+      next = match?.[1]?.replace(this.config.githubApiBaseUrl, '') ?? '';
+    }
+    if (next) {
+      throw new GitHubPublishError('GitHub pagination did not complete', {
+        status: null,
+        retryable: true,
+      });
+    }
+    return rows;
+  }
+
+  /** Check-runs list pages are objects with a `check_runs` array. */
+  private async requestCheckRunPages(
+    path: string,
+    token: string,
+  ): Promise<Record<string, unknown>[]> {
+    let next = path;
+    const rows: Record<string, unknown>[] = [];
+    for (let page = 0; page < 100 && next; page += 1) {
+      const result = await this.request<unknown>(next, { token });
+      const data = result.data;
+      const pageRows = Array.isArray(data)
+        ? data
+        : typeof data === 'object' &&
+            data !== null &&
+            Array.isArray((data as { check_runs?: unknown }).check_runs)
+          ? (data as { check_runs: Record<string, unknown>[] }).check_runs
+          : null;
+      if (!pageRows) {
+        throw new GitHubPublishError('GitHub returned an incomplete check-run page', {
+          status: null,
+          retryable: true,
+        });
+      }
+      rows.push(...pageRows);
+      const link = result.headers.get('link') ?? '';
+      const match = /<([^>]+)>;\s*rel="next"/.exec(link);
+      next = match?.[1]?.replace(this.config.githubApiBaseUrl, '') ?? '';
+    }
+    if (next) {
+      throw new GitHubPublishError('GitHub check-run pagination did not complete', {
+        status: null,
+        retryable: true,
+      });
+    }
+    return rows;
+  }
+
   private async getBranchRules(
     fullName: string,
     branch: string,
     token: string,
   ): Promise<unknown[]> {
-    let path = `/repos/${fullName}/rules/branches/${encodeURIComponent(branch)}?per_page=100`;
-    const rules: unknown[] = [];
-    for (let page = 0; page < 100 && path; page += 1) {
-      const result = await this.request<unknown>(path, { token });
-      if (Array.isArray(result.data)) rules.push(...result.data);
-      const link = result.headers.get('link') ?? '';
-      const next = /<([^>]+)>;\s*rel="next"/.exec(link);
-      path = next?.[1]?.replace(this.config.githubApiBaseUrl, '') ?? '';
-    }
-    return rules;
+    return this.requestPages<unknown>(
+      `/repos/${fullName}/rules/branches/${encodeURIComponent(branch)}?per_page=100`,
+      token,
+    );
   }
 
   /**
@@ -949,16 +1015,27 @@ class AppGitHubPublisher implements GitHubMergePublisher {
 
   async getCommitChecks(fullName: string, ref: string): Promise<GitHubCommitChecks> {
     const token = await this.installationToken(fullName);
-    // Both APIs matter: branch protection may require either a Check Run or a
-    // legacy commit status with the same context name.
-    const [runs, statuses] = await Promise.all([
-      this.request<Record<string, unknown>>(
+    // Both APIs matter and both can be longer than one page. Read every page;
+    // an incomplete read throws so the caller stays disabled.
+    const [runRows, statusRows] = await Promise.all([
+      this.requestCheckRunPages(
         `/repos/${fullName}/commits/${ref}/check-runs?per_page=100&filter=all`,
-        { token },
+        token,
       ),
-      this.request<Record<string, unknown>>(`/repos/${fullName}/commits/${ref}/status`, { token }),
+      this.requestPages<Record<string, unknown>>(
+        `/repos/${fullName}/commits/${ref}/statuses?per_page=100`,
+        token,
+      ),
     ]);
-    return { runs: parseCheckRuns(runs.data), statuses: parseStatuses(statuses.data) };
+    const byContext = new Map<string, GitHubStatusContext>();
+    for (const status of parseStatuses(statusRows)) {
+      const previous = byContext.get(status.context);
+      const previousRank =
+        previous?.id ?? (previous?.createdAt ? Date.parse(previous.createdAt) : 0);
+      const rank = status.id ?? (status.createdAt ? Date.parse(status.createdAt) : 0);
+      if (!previous || rank >= previousRank) byContext.set(status.context, status);
+    }
+    return { runs: parseCheckRuns(runRows), statuses: [...byContext.values()] };
   }
 
   async listPullRequestReviews(
@@ -966,11 +1043,11 @@ class AppGitHubPublisher implements GitHubMergePublisher {
     number: number,
   ): Promise<GitHubPullRequestReview[]> {
     const token = await this.installationToken(fullName);
-    const result = await this.request<unknown>(
+    const rows = await this.requestPages<unknown>(
       `/repos/${fullName}/pulls/${number}/reviews?per_page=100`,
-      { token },
+      token,
     );
-    return parseReviews(result.data);
+    return parseReviews(rows);
   }
 
   async listPullRequestFiles(
