@@ -107,10 +107,10 @@ psql "$DATABASE_URL" -v ON_ERROR_STOP=1 \
 | --- | --- |
 | `pnpm check` | 通过（lint、format、typecheck、全部 unit tests） |
 | `pnpm build` | 通过（contracts/db/web/api/dispatcher/supervisor） |
-| `TEST_DATABASE_ADMIN_URL=... pnpm test:integration`（真实 PostgreSQL） | 通过：db 21 文件/75 测试、API 25 文件/218 测试、dispatcher 22 文件/131 通过 + 1 跳过、supervisor 1 文件/4 测试 |
-| `pnpm --filter @moyu/api exec vitest run test/merge-eligibility.test.ts` | 20/20 通过 |
+| `TEST_DATABASE_ADMIN_URL=... pnpm test:integration`（真实 PostgreSQL） | 通过：db 21 文件/75 测试、API 25 文件/220 测试、dispatcher 22 文件/131 通过 + 1 跳过、supervisor 1 文件/4 测试 |
+| `pnpm --filter @moyu/api exec vitest run test/merge-eligibility.test.ts` | 23/23 通过 |
 | `pnpm --filter @moyu/api exec vitest run test/merge-graphql-schema.test.ts` | 5/5 通过（对照官方 schema 抽取的 fixture 校验实际发送的查询与 mutation） |
-| `pnpm --filter @moyu/api exec vitest run test/integration/merges.integration.test.ts` | 23/23 通过（含 A→B 外部合并、CI 来源与结论、经典保护+ruleset 叠加、真实队列入队/合并/出队重试、队列合并方式、双 worker 租约、慢响应租约、轮询释放租约、租约过期接管、跨 PR 幂等键、重试竞争、入队重试上限与丢响应/已合入核对，以及原有失败 CI/缺审批/冲突/超时/权限/成员越权） |
+| `pnpm --filter @moyu/api exec vitest run test/integration/merges.integration.test.ts` | 25/25 通过（含 A→B 外部合并、CI 来源/结论/最新 rerun、经典保护+ruleset 叠加、真实队列入队/合并/出队重试、队列合并方式、双 worker 租约、慢响应租约、轮询释放租约、队列读取异常恢复、租约过期接管、跨 PR 幂等键、重试竞争、入队重试上限与丢响应/已合入核对，以及原有失败 CI/缺审批/冲突/超时/权限/成员越权） |
 | `pnpm --filter @moyu/db exec vitest run test/integration/rollback-0031.integration.test.ts` | 3/3 通过 |
 | 隔离浏览器验收 `node scripts/stage4/e2e.mjs` | 通过；结果见 `docs/evidence/org-collab/stage-4/after-e2e-result.json` |
 
@@ -131,6 +131,14 @@ psql "$DATABASE_URL" -v ON_ERROR_STOP=1 \
 - 需要在该仓库制造失败与通过的 CI、设置必需检查/审批/冲突，并实际启用或不启用 merge
   queue 各验证一次；用真实 PR 复核 GitHub 合并作者与落地 SHA。
 - 真实设备 Passkey 未在本阶段新增；沿用阶段 1 的既有验收。
+
+## 第四轮复审返修
+
+- `parseBranchRules` 对多条 `pull_request` 规则累计最大审批数并 OR 布尔约束；ruleset 读取按
+  Link 分页遍历，组织/仓库规则顺序和严格规则在下一页都不会丢失。
+- Check Run 以 GitHub run id 识别当前 run：旧成功不会满足新的 queued/in-progress rerun，
+  旧 run 晚完成也不会覆盖新 run。
+- 队列读取异常写回同样释放租约，恢复后按 5 秒轮询；慢请求互斥仍由租约保护。
 
 ## 第三轮复审返修
 

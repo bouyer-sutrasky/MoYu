@@ -72,6 +72,9 @@ export interface GitHubBranchProtection {
 }
 
 export interface GitHubCheckRun {
+  /** GitHub's monotonic run id: a rerun creates a newer id, so it is the
+   * reliable "current run" signal when started times are null or out of order. */
+  id: number | null;
   name: string;
   status: string;
   conclusion: string | null;
@@ -403,6 +406,7 @@ function parseCheckRuns(row: Record<string, unknown>): GitHubCheckRun[] {
     if (typeof record.name !== 'string') continue;
     const app = record.app as { id?: unknown } | undefined;
     runs.push({
+      id: nullableNumber(record.id),
       name: record.name,
       status: typeof record.status === 'string' ? record.status : 'queued',
       conclusion: nullableString(record.conclusion),
@@ -510,7 +514,7 @@ export function mergeBranchProtections(
   };
 }
 
-function parseBranchRules(row: unknown): GitHubBranchProtection | null {
+export function parseBranchRules(row: unknown): GitHubBranchProtection | null {
   if (!Array.isArray(row)) return null;
   let requiresStatusChecks = false;
   const requiredChecks: GitHubRequiredCheck[] = [];
@@ -542,12 +546,17 @@ function parseBranchRules(row: unknown): GitHubBranchProtection | null {
       }
     }
     if (rule.type === 'pull_request') {
+      // Multiple rulesets can each contribute a pull_request rule. GitHub
+      // applies all of them, so accumulate the strictest approval count and OR
+      // the boolean constraints instead of letting a later rule overwrite.
       requiredApprovingReviews = Math.max(
-        0,
+        requiredApprovingReviews,
         nullableNumber(parameters.required_approving_review_count) ?? 0,
       );
-      dismissStaleReviews = parameters.dismiss_stale_reviews_on_push === true;
+      dismissStaleReviews =
+        dismissStaleReviews || parameters.dismiss_stale_reviews_on_push === true;
       requireConversationResolution =
+        requireConversationResolution ||
         parameters.required_review_thread_resolution === true ||
         parameters.require_last_push_approval === true;
     }
@@ -880,6 +889,24 @@ class AppGitHubPublisher implements GitHubMergePublisher {
     return parsePullRequestDetail(result.data);
   }
 
+  /** Pages through every repository rule that applies to the branch. */
+  private async getBranchRules(
+    fullName: string,
+    branch: string,
+    token: string,
+  ): Promise<unknown[]> {
+    let path = `/repos/${fullName}/rules/branches/${encodeURIComponent(branch)}?per_page=100`;
+    const rules: unknown[] = [];
+    for (let page = 0; page < 100 && path; page += 1) {
+      const result = await this.request<unknown>(path, { token });
+      if (Array.isArray(result.data)) rules.push(...result.data);
+      const link = result.headers.get('link') ?? '';
+      const next = /<([^>]+)>;\s*rel="next"/.exec(link);
+      path = next?.[1]?.replace(this.config.githubApiBaseUrl, '') ?? '';
+    }
+    return rules;
+  }
+
   /**
    * The target branch's merged merge rules. GitHub layers classic branch
    * protection and repository rulesets: both can apply, and the stricter
@@ -897,9 +924,7 @@ class AppGitHubPublisher implements GitHubMergePublisher {
         `/repos/${fullName}/branches/${encodeURIComponent(branch)}/protection`,
         { token },
       ),
-      this.request<unknown>(`/repos/${fullName}/rules/branches/${encodeURIComponent(branch)}`, {
-        token,
-      }),
+      this.getBranchRules(fullName, branch, token),
     ]);
     let classic: GitHubBranchProtection | null = null;
     let ruleset: GitHubBranchProtection | null = null;
@@ -912,7 +937,7 @@ class AppGitHubPublisher implements GitHubMergePublisher {
       throw classicResult.reason;
     }
     if (rulesResult.status === 'fulfilled') {
-      ruleset = parseBranchRules(rulesResult.value.data);
+      ruleset = parseBranchRules(rulesResult.value);
     } else if (
       !(rulesResult.reason instanceof GitHubPublishError) ||
       rulesResult.reason.options.status !== 404

@@ -53,6 +53,59 @@ beforeAll(async () => {
       response.end(JSON.stringify({ id: 77 }));
       return;
     }
+    if (url.pathname === '/repos/acme/widgets/branches/main/protection') {
+      response.end(
+        JSON.stringify({
+          required_status_checks: {
+            strict: true,
+            contexts: [],
+            checks: [{ context: 'classic-check', app_id: 11 }],
+          },
+          required_pull_request_reviews: {
+            required_approving_review_count: 1,
+            dismiss_stale_reviews: false,
+          },
+          required_conversation_resolution: { enabled: false },
+        }),
+      );
+      return;
+    }
+    if (url.pathname === '/repos/acme/widgets/rules/branches/main') {
+      const page = Number(url.searchParams.get('page') ?? '1');
+      response.setHeader(
+        'link',
+        page === 1
+          ? `<${baseUrl}/repos/acme/widgets/rules/branches/main?per_page=100&page=2>; rel="next"`
+          : '',
+      );
+      response.end(
+        JSON.stringify(
+          page === 1
+            ? [
+                {
+                  type: 'pull_request',
+                  parameters: { required_approving_review_count: 1 },
+                },
+              ]
+            : [
+                {
+                  type: 'pull_request',
+                  parameters: {
+                    required_approving_review_count: 2,
+                    dismiss_stale_reviews_on_push: true,
+                  },
+                },
+                {
+                  type: 'required_status_checks',
+                  parameters: {
+                    required_status_checks: [{ context: 'ruleset-check', integration_id: 22 }],
+                  },
+                },
+              ],
+        ),
+      );
+      return;
+    }
     if (url.pathname === '/app/installations/77/access_tokens') {
       response.end(
         JSON.stringify({ token: 'test-installation-token', expires_at: '2099-01-01T00:00:00Z' }),
@@ -188,5 +241,17 @@ describe('App installation Issue recovery', () => {
         operationId: 'x',
       }),
     ).rejects.toBeInstanceOf(GitHubPublishError);
+  });
+});
+
+describe('layered branch rules', () => {
+  it('pages through rulesets and merges every applicable rule', async () => {
+    const protection = await publisherFor().getBranchProtection!('acme/widgets', 'main');
+    expect(protection?.requiredApprovingReviews).toBe(2);
+    expect(protection?.dismissStaleReviews).toBe(true);
+    expect(protection?.requiredChecks).toEqual([
+      { context: 'classic-check', appId: 11, origin: 'classic' },
+      { context: 'ruleset-check', appId: 22, origin: 'ruleset' },
+    ]);
   });
 });

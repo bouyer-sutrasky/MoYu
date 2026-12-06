@@ -107,12 +107,14 @@ Web 缓存的隔离：草稿、附件草稿、通知去重与活动已读标记�
 合并资格以目标分支实际规则为准：
 
 - 必需 CI 同时合并经典分支保护的 `required_status_checks` 和该分支的 repository rulesets：
-  GitHub 会叠加两者，同类规则取更严格者。必需检查取并集，审批数取最大值，其余布尔约束取
-  或；每项检查保留 `ruleSource`（`classic`/`ruleset`）。任一来源不可读、未配置必需检查、
+  GitHub 会叠加两者，同类规则取更严格者。ruleset 列表分页读取，多个 `pull_request` 规则
+  之间也累计最大审批数并 OR 布尔约束，不会因后出现的宽松规则覆盖严格规则。必需检查取并集，
+  每项检查保留 `ruleSource`（`classic`/`ruleset`）。任一来源不可读、未配置必需检查、
   尚未上报、运行中、失败或无法确认时禁用并返回原因。
-- 检查结论接受 GitHub 认可的成功状态（`success`、`skipped`、`neutral`）。规则未限定 App 时，
-  同名 Check Run 与 commit status 同时存在则两者都必须通过；规则指定 App 时只接受该 App 的
-  Check Run，同名 legacy status 不能顶替。
+- 检查结论接受 GitHub 认可的成功状态（`success`、`skipped`、`neutral`）。同名 Check Run
+  以最新 run（GitHub run id，re-run 产生新 id）为准：旧成功不会满足新的 queued/in-progress
+  rerun。规则未限定 App 时，同名 Check Run 与 commit status 同时存在则两者都必须通过；
+  规则指定 App 时只接受该 App 的 Check Run，同名 legacy status 不能顶替。
 - 缺少必需审批、审批因新提交失效、存在冲突、GitHub 尚未计算 mergeability、草稿/非开启 PR、
   分支落后或规则未满足（如未解决对话）时禁用。PR 作者与 bot 的批准不计入。
 - 读取检查、审批或分支规则的权限不足时返回 `permissions.missing` 并在界面说明缺项，合并保持禁用。

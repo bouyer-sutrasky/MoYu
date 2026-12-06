@@ -93,13 +93,19 @@ function checkStateFromRun(run: GitHubCheckRun): 'passed' | 'pending' | 'failed'
 }
 
 function latestRun(runs: GitHubCheckRun[]): GitHubCheckRun | null {
+  // GitHub uses the current run for a check name, not the most recently
+  // completed one. Re-runs get a newer run id; a queued run may have no
+  // started time and an older run may complete later, so id is authoritative.
   return (
     [...runs]
-      .sort((left, right) =>
-        (left.completedAt ?? left.startedAt ?? '').localeCompare(
-          right.completedAt ?? right.startedAt ?? '',
-        ),
-      )
+      .sort((left, right) => {
+        if (left.id !== null && right.id !== null && left.id !== right.id) {
+          return left.id - right.id;
+        }
+        return (left.startedAt ?? left.completedAt ?? '').localeCompare(
+          right.startedAt ?? right.completedAt ?? '',
+        );
+      })
       .at(-1) ?? null
   );
 }
@@ -1982,6 +1988,8 @@ async function pollEnqueued(
       state: 'enqueued',
       message: `合并队列状态核对失败，稍后重试：${errorMessage(error)}`,
       lastCheckedAt: new Date(),
+      leaseToken: null,
+      leaseExpiresAt: null,
     });
     return;
   }

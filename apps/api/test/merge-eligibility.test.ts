@@ -7,7 +7,7 @@ import type {
   GitHubPullRequestReview,
 } from '../src/github/publish';
 import { assessMergeEligibility } from '../src/domain/merges';
-import { mergeBranchProtections } from '../src/github/publish';
+import { mergeBranchProtections, parseBranchRules } from '../src/github/publish';
 
 const headSha = 'a'.repeat(40);
 
@@ -43,6 +43,7 @@ const protection: GitHubBranchProtection = {
 const passingChecks: GitHubCommitChecks = {
   runs: [
     {
+      id: 1,
       name: 'check',
       status: 'completed',
       conclusion: 'success',
@@ -114,6 +115,54 @@ describe('merge eligibility', () => {
       },
     });
     expect(result.eligibility.eligible).toBe(false);
+    expect(codes(result)).toContain('checks_pending');
+  });
+
+  it('does not let an old successful run satisfy a newer queued rerun', () => {
+    const result = assess({
+      checks: {
+        runs: [
+          { ...passingChecks.runs[0]!, id: 1 },
+          {
+            ...passingChecks.runs[0]!,
+            id: 2,
+            status: 'queued',
+            conclusion: null,
+            startedAt: null,
+            completedAt: null,
+          },
+        ],
+        statuses: [],
+      },
+    });
+    expect(result.eligibility.eligible).toBe(false);
+    expect(result.eligibility.requiredChecks.state).toBe('pending');
+    expect(codes(result)).toContain('checks_pending');
+  });
+
+  it('does not let an old run that completed later hide a newer running rerun', () => {
+    const result = assess({
+      checks: {
+        runs: [
+          {
+            ...passingChecks.runs[0]!,
+            id: 1,
+            completedAt: '2026-12-05T10:20:00.000Z',
+          },
+          {
+            ...passingChecks.runs[0]!,
+            id: 2,
+            status: 'in_progress',
+            conclusion: null,
+            startedAt: '2026-12-05T10:10:00.000Z',
+            completedAt: null,
+          },
+        ],
+        statuses: [],
+      },
+    });
+    expect(result.eligibility.eligible).toBe(false);
+    expect(result.eligibility.requiredChecks.state).toBe('pending');
     expect(codes(result)).toContain('checks_pending');
   });
 
@@ -224,6 +273,34 @@ describe('merge eligibility', () => {
     expect(merged?.dismissStaleReviews).toBe(true);
     expect(merged?.requireConversationResolution).toBe(true);
     expect(merged?.requiresStatusChecks).toBe(true);
+  });
+
+  it('accumulates every pull_request rule regardless of ruleset order', () => {
+    const strict = {
+      type: 'pull_request',
+      parameters: {
+        required_approving_review_count: 2,
+        dismiss_stale_reviews_on_push: true,
+        required_review_thread_resolution: true,
+      },
+    };
+    const lenient = {
+      type: 'pull_request',
+      parameters: {
+        required_approving_review_count: 1,
+        dismiss_stale_reviews_on_push: false,
+        required_review_thread_resolution: false,
+      },
+    };
+    for (const rules of [
+      [strict, lenient],
+      [lenient, strict],
+    ]) {
+      const parsed = parseBranchRules(rules);
+      expect(parsed?.requiredApprovingReviews).toBe(2);
+      expect(parsed?.dismissStaleReviews).toBe(true);
+      expect(parsed?.requireConversationResolution).toBe(true);
+    }
   });
 
   it('keeps merge disabled when a required approval is missing', () => {
