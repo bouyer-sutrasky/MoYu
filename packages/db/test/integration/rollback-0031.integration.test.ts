@@ -33,6 +33,11 @@ const ROLLBACK_0033 = path.join(
   'packages/db/migrations/rollback/0033_rollback_projection.down.sql',
 );
 const FORWARD_0033 = path.join(ROOT, 'packages/db/migrations/0033_rollback_projection.sql');
+const ROLLBACK_0035 = path.join(
+  ROOT,
+  'packages/db/migrations/rollback/0035_rollback_completeness_head.down.sql',
+);
+const FORWARD_0035 = path.join(ROOT, 'packages/db/migrations/0035_rollback_completeness_head.sql');
 const ROLLBACK_0034 = path.join(
   ROOT,
   'packages/db/migrations/rollback/0034_rollback_merge_link.down.sql',
@@ -43,6 +48,7 @@ let hash0031 = '';
 let hash0032 = '';
 let hash0033 = '';
 let hash0034 = '';
+let hash0035 = '';
 const databases: TestDatabase[] = [];
 
 function runScript(database: TestDatabase) {
@@ -131,6 +137,9 @@ describe('0031 rollback guards the merge audit', () => {
     hash0034 = createHash('sha256')
       .update(await readFile(FORWARD_0034))
       .digest('hex');
+    hash0035 = createHash('sha256')
+      .update(await readFile(FORWARD_0035))
+      .digest('hex');
   });
 
   it('refuses while any merge operation exists', async () => {
@@ -179,6 +188,13 @@ describe('0031 rollback guards the merge audit', () => {
     const database = await createTestDatabase();
     databases.push(database);
 
+    // 0035 (head-bound completeness) is later than 0034 and reversed first.
+    const completenessDown = spawnSync(
+      'psql',
+      [database.url, '-v', 'ON_ERROR_STOP=1', '-v', `hash=${hash0035}`, '-f', ROLLBACK_0035],
+      { encoding: 'utf8' },
+    );
+    expect(completenessDown.stderr).toBe('');
     const laterDown = spawnSync(
       'psql',
       [database.url, '-v', 'ON_ERROR_STOP=1', '-v', `hash=${hash0034}`, '-f', ROLLBACK_0034],

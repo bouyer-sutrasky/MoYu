@@ -16,8 +16,9 @@
 | 代码 / 数据库 / 部署三类恢复说明 | `GET .../recovery-guide`、`docs/ROLLBACK-RUNBOOK.md` |
 | 回滚历史与幂等 | `rollback_requests`、部分唯一索引 |
 
-数据库：`0032_rollback_requests`、`0033_rollback_projection`、`0034_rollback_merge_link`，
-均带自身 rollback SQL，回退顺序 `0034 → 0033 → 0032`。
+数据库：`0032_rollback_requests`、`0033_rollback_projection`、`0034_rollback_merge_link`、
+`0035_rollback_completeness_head`，均带自身 rollback SQL，回退顺序
+`0035 → 0034 → 0033 → 0032`。
 
 ## 2. 关键设计决策
 
@@ -29,11 +30,15 @@
 3. **GitHub 原生 revert 优先，冲突时自建分支**：GitHub 的 `revertPullRequest` 是真 git 合并，
    无冲突即为正常路径；冲突时返回 `GraphQL: Merge conflict`，服务端用父提交 / squash 提交 /
    当前 tip 做**文件级三路合并**，保留主分支后续提交，冲突路径记入 `conflict_files`。
-4. **不谎报完整性**：`complete` 表示原 PR 触及的每个路径都恢复到 PR 前内容；`partial` 列出
-   未恢复文件；读不到树时不写 `complete`。**`partial` 会被合并门禁拒绝**（
-   `rollback_incomplete`），避免声称已回滚但改动仍在。
+4. **完整性绑定实际 head，并按行级三路合并判定**：每路径读取 PR 前、squash 提交、目标 tip、
+   回滚 head 四份内容，用 (squash, tip, pre) 的三路合并结果判断是否已撤销。因此「PR 改文件
+   开头、后续提交改同一文件结尾」的**正确**回滚判为完整（不会误拒），而把整份文件退回旧内容
+   的错误结果判为不完整（不会放过）。结果记录 `completeness_head_sha`：head 变化立即重测，
+   旧结果作废；`partial`/`unknown`/未绑定当前 head 一律拒绝机器人合并（`rollback_incomplete`），
+   按钮、直接 API 与 worker 三处一致；`unknown` 按间隔重试，复核通过后清除旧冲突。
 5. **响应丢失也不产生第二个 PR**：`revertPullRequest` 的 `id` 是 GraphQL node id，数字 ID 取
-   `databaseId`；重试前先按 `revert-<n>-<branch>` 查找并认领已有 PR。
+   `databaseId`；重试前先按 `revert-<n>-<branch>` 查找并认领已有 PR。冲突分支名带发起请求 id，
+   重试遇到已存在的 ref 只复用其当前 tip（成员推送的解冲突提交会保留），绝不强推覆盖。
 
 ## 3. 验收证据（实际运行）
 

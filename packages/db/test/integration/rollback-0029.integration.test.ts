@@ -44,6 +44,11 @@ const ROLLBACK_0033 = path.join(
   'packages/db/migrations/rollback/0033_rollback_projection.down.sql',
 );
 const FORWARD_0033 = path.join(ROOT, 'packages/db/migrations/0033_rollback_projection.sql');
+const ROLLBACK_0035 = path.join(
+  ROOT,
+  'packages/db/migrations/rollback/0035_rollback_completeness_head.down.sql',
+);
+const FORWARD_0035 = path.join(ROOT, 'packages/db/migrations/0035_rollback_completeness_head.sql');
 const ROLLBACK_0034 = path.join(
   ROOT,
   'packages/db/migrations/rollback/0034_rollback_merge_link.down.sql',
@@ -56,6 +61,7 @@ let hash0031 = '';
 let hash0032 = '';
 let hash0033 = '';
 let hash0034 = '';
+let hash0035 = '';
 const databases: TestDatabase[] = [];
 
 function runScript(database: TestDatabase, file = ROLLBACK_0029, hash = hash0029) {
@@ -148,6 +154,9 @@ describe('0029 rollback guards the publication log', () => {
     hash0034 = createHash('sha256')
       .update(await readFile(FORWARD_0034))
       .digest('hex');
+    hash0035 = createHash('sha256')
+      .update(await readFile(FORWARD_0035))
+      .digest('hex');
   });
 
   it('refuses while a publication still has an unresolved remote outcome', async () => {
@@ -221,6 +230,14 @@ describe('0029 rollback guards the publication log', () => {
   it('reverses cleanly, restores the stage-2 constraint and can be re-applied', async () => {
     const database = await createTestDatabase();
     databases.push(database);
+
+    // 0035 adds the head-bound completeness columns and must be reversed first.
+
+    const completenessHead = runScript(database, ROLLBACK_0035, hash0035);
+
+    if (completenessHead.status !== 0) {
+      return completenessHead;
+    }
 
     const rollbackLinkDown = runScript(database, ROLLBACK_0034, hash0034);
     expect(rollbackLinkDown.stderr).toBe('');

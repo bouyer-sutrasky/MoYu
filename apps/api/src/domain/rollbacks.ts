@@ -35,7 +35,6 @@ import {
   asMergePublisher,
   asRollbackPublisher,
   GitHubPublishError,
-  type GitHubCommitComparison,
   type GitHubMergePublisher,
   type GitHubPullRequestDetail,
   type GitHubRollbackPublisher,
@@ -43,10 +42,18 @@ import {
 } from '../github/publish';
 import { ApiProblem } from '../lib/errors';
 import { isUniqueViolation } from '../lib/pg';
-import { completenessOf, mergeTrees, type TreeMap } from './rollback-merge';
+import {
+  judgeRestored,
+  mergeTrees,
+  summarizeVerdicts,
+  type PathVerdict,
+  type TreeMap,
+} from './rollback-merge';
 import { assessMergeEligibility } from './merges';
 import { requireOrganizationMember } from './organizations';
 
+/** How long an unproven completeness result is trusted before re-measuring. */
+const ROLLBACK_COMPLETENESS_RETRY_MS = 30_000;
 /** A rollback creation is retried after this long, so one crash cannot park it. */
 const ROLLBACK_RETRY_INTERVAL_MS = 15_000;
 /** Worker lease; longer than a GitHub round trip so normal work is not stolen. */
@@ -174,6 +181,7 @@ function toSummary(input: {
     completeness: row.completeness as RollbackSummary['completeness'],
     completenessCheckedAt: row.completenessCheckedAt?.toISOString() ?? null,
     missingFiles: row.missingFiles ?? [],
+    unverifiedFiles: row.unverifiedFiles ?? [],
     conflictFiles: row.conflictFiles ?? [],
     inProgress: isActiveRollback(row.state),
     mergeOperation: input.mergeOperation
@@ -616,10 +624,15 @@ async function reviewFacts(
     };
   }
   const assessed = assessMergeEligibility({ ...facts, expectedHeadSha: detail.headSha });
-  // A partial reverse application must not be merged by the robot: it would claim
-  // a rollback while part of the source change is still on the branch. The member
-  // can still ask Superagent to correct the branch, which recomputes this state.
-  if (row.completeness === 'partial') {
+  // The reverse application must be proven for *this* head before the robot may
+  // merge. `partial` means part of the change is still there; `unknown` (or a
+  // measurement taken on a different commit) means we cannot prove anything. In
+  // both cases merging would let the team feed claim a rollback that did not
+  // happen, so it stays disabled until a fresh measurement on the reviewed head
+  // comes back complete.
+  const measuredHead = row.completenessHeadSha;
+  const measurementCurrent = measuredHead !== null && measuredHead === detail.headSha;
+  if (!measurementCurrent || row.completeness !== 'complete') {
     assessed.eligibility = {
       ...assessed.eligibility,
       eligible: false,
@@ -627,8 +640,11 @@ async function reviewFacts(
         ...assessed.eligibility.reasons,
         {
           code: 'rollback_incomplete',
-          message:
-            '回滚只恢复了一部分文件；请先让 Superagent 或成员在回滚分支补齐，再让机器人合并。',
+          message: !measurementCurrent
+            ? '这个 head 的撤销完整性尚未复核；请刷新后再让机器人合并。'
+            : row.completeness === 'partial'
+              ? '回滚只恢复了一部分文件；请先让 Superagent 或成员在回滚分支补齐，再让机器人合并。'
+              : '无法证实这个 head 已完整撤销原改动；请刷新或让 Superagent 核对后再合并。',
         },
       ],
     };
@@ -664,7 +680,8 @@ async function reviewFacts(
     permissionsMissing,
     canRequestMerge:
       assessed.eligibility.eligible &&
-      row.completeness !== 'partial' &&
+      row.completeness === 'complete' &&
+      measurementCurrent &&
       !live &&
       !row.mergedSha &&
       row.state !== 'closed' &&
@@ -738,8 +755,10 @@ async function markRollback(
     prTitle: string | null;
     prState: string | null;
     completeness: string;
+    completenessHeadSha: string | null;
     completenessCheckedAt: Date | null;
     missingFiles: string[];
+    unverifiedFiles: string[];
     conflictFiles: string[];
     baseCommit: string | null;
     message: string | null;
@@ -813,10 +832,11 @@ function rollbackBody(input: {
   return lines.join('\n');
 }
 
-function conflictBranchFor(revertBranch: string): string {
-  // GitHub creates `revert-<n>-<base>`; the conflict branch keeps that identity
-  // (so the two PRs are obviously the same restore) and adds a stable suffix.
-  return `${revertBranch}-conflict`;
+function conflictBranchFor(revertBranch: string, rollbackId: string): string {
+  // GitHub creates `revert-<n>-<base>`; the conflict branch keeps that readable
+  // identity so the two PRs are obviously the same restore, and adds the rollback
+  // request id so distinct attempts can never collide on one ref.
+  return `${revertBranch}-conflict-${rollbackId.slice(0, 8)}`;
 }
 
 /**
@@ -872,17 +892,30 @@ async function createRollback(
     let adoptedCompleteness: {
       completeness: 'complete' | 'partial' | 'unknown';
       missingFiles: string[];
-    } = { completeness: 'unknown', missingFiles: [] };
+      unverifiedFiles: string[];
+      headSha: string;
+    } = {
+      completeness: 'unknown',
+      missingFiles: [],
+      unverifiedFiles: [],
+      headSha: adopted.headSha,
+    };
     if (adopted.headSha) {
       try {
         adoptedCompleteness = await measureCompleteness(
           publisher,
           repository,
           row,
+          baseTip.sha,
           adopted.headSha,
         );
       } catch {
-        adoptedCompleteness = { completeness: 'unknown', missingFiles: [] };
+        adoptedCompleteness = {
+          completeness: 'unknown',
+          missingFiles: [],
+          unverifiedFiles: [],
+          headSha: adopted.headSha,
+        };
       }
     }
     await recordCreatedPullRequest(database, context, {
@@ -892,11 +925,10 @@ async function createRollback(
       prHeadSha: adopted.headSha,
       prTitle: title,
       branch: expectedBranch,
-      completeness:
-        adoptedCompleteness.completeness === 'unknown'
-          ? undefined
-          : adoptedCompleteness.completeness,
+      completeness: adoptedCompleteness.completeness,
+      completenessHeadSha: adoptedCompleteness.headSha,
       missingFiles: adoptedCompleteness.missingFiles,
+      unverifiedFiles: adoptedCompleteness.unverifiedFiles,
       response: { revert: 'adopted', completeness: adoptedCompleteness.completeness },
     });
     logger.info(
@@ -933,12 +965,30 @@ async function createRollback(
   let cleanCompleteness: {
     completeness: 'complete' | 'partial' | 'unknown';
     missingFiles: string[];
-  } = { completeness: 'unknown', missingFiles: [] };
+    unverifiedFiles: string[];
+    headSha: string;
+  } = {
+    completeness: 'unknown',
+    missingFiles: [],
+    unverifiedFiles: [],
+    headSha: created.headSha,
+  };
   if (created.headSha) {
     try {
-      cleanCompleteness = await measureCompleteness(publisher, repository, row, created.headSha);
+      cleanCompleteness = await measureCompleteness(
+        publisher,
+        repository,
+        row,
+        baseTip.sha,
+        created.headSha,
+      );
     } catch {
-      cleanCompleteness = { completeness: 'unknown', missingFiles: [] };
+      cleanCompleteness = {
+        completeness: 'unknown',
+        missingFiles: [],
+        unverifiedFiles: [],
+        headSha: created.headSha,
+      };
     }
   }
 
@@ -949,9 +999,10 @@ async function createRollback(
     prHeadSha: created.headSha,
     prTitle: title,
     branch: created.headRefName ?? expectedBranch,
-    completeness:
-      cleanCompleteness.completeness === 'unknown' ? undefined : cleanCompleteness.completeness,
+    completeness: cleanCompleteness.completeness,
+    completenessHeadSha: cleanCompleteness.headSha,
     missingFiles: cleanCompleteness.missingFiles,
+    unverifiedFiles: cleanCompleteness.unverifiedFiles,
     response: {
       revert: 'github',
       headRefName: created.headRefName ?? expectedBranch,
@@ -989,41 +1040,87 @@ async function handleCreationFailure(
 }
 
 /**
- * Measures whether the rollback branch really restored every path the source PR
- * touched. GitHub's file list for the source PR is the authoritative path set;
- * the parent commit's tree is the state to restore. An unreadable tree stays
- * `unknown` rather than claiming a clean restore.
+ * Measures whether the rollback branch really restored what the source PR changed
+ * on `rollbackHeadSha`.
+ *
+ * Per path the source PR touched we read four snapshots (pre-PR, at the squash
+ * commit, at the target tip, at the rollback head) and judge restoration against
+ * the correct three-way merge, not against the old blob. That distinction
+ * matters: if the source PR edited the top of a file and a later commit edited
+ * the bottom, the correct rollback keeps the later edit and can never equal the
+ * old blob. Any path we cannot read stays `unknown`, and `unknown` blocks the
+ * robot merge exactly like `partial`.
  */
 async function measureCompleteness(
   publisher: GitHubRollbackPublisher,
   repository: Repository,
   row: RollbackRequest,
+  /** The target tip the reverse application started from (the `ours` side). */
+  baseCommit: string | null,
   rollbackHeadSha: string,
 ): Promise<{
   completeness: 'complete' | 'partial' | 'unknown';
   missingFiles: string[];
+  unverifiedFiles: string[];
+  headSha: string;
 }> {
+  const unreadable = {
+    completeness: 'unknown' as const,
+    missingFiles: [],
+    unverifiedFiles: [],
+    headSha: rollbackHeadSha,
+  };
   const squash = await publisher.getCommit(repository.fullName, row.sourceMergedSha);
   const parentSha = squash.parents[0];
-  if (!parentSha) return { completeness: 'unknown', missingFiles: [] };
+  if (!parentSha) return unreadable;
   const parent = await publisher.getCommit(repository.fullName, parentSha);
   const comparison = await publisher.compareCommits(
     repository.fullName,
     parent.sha,
     row.sourceMergedSha,
   );
-  const [expectedTree, actualTree] = await Promise.all([
-    publisher.getTree(repository.fullName, parent.treeSha),
-    publisher.getTree(repository.fullName, rollbackHeadSha),
-  ]);
-  if (comparison.truncated || expectedTree.truncated || actualTree.truncated) {
-    return { completeness: 'unknown', missingFiles: [] };
+  if (comparison.truncated) return unreadable;
+
+  const tipSha = baseCommit;
+  if (!tipSha) return unreadable;
+
+  const readAt = async (ref: string, path: string): Promise<string | null | undefined> => {
+    try {
+      const file = await publisher.getFileContent(repository.fullName, path, ref);
+      if (!file) return null;
+      // GitHub wraps base64 content at 60 characters; the decoder would otherwise
+      // see stray newlines. Normalise before decoding.
+      if (file.encoding === 'base64') {
+        return Buffer.from(file.content.replace(/\s+/g, ''), 'base64').toString('utf8');
+      }
+      return file.content;
+    } catch {
+      // `undefined` means "could not read", which is different from "absent".
+      return undefined;
+    }
+  };
+
+  const verdicts: Array<{ path: string; verdict: PathVerdict }> = [];
+  for (const file of comparison.files) {
+    // A rename is judged as "the new path must be gone and the old one restored".
+    const paths = [file.filename];
+    if (file.previousFilename) paths.push(file.previousFilename);
+    for (const path of paths) {
+      const [pre, post, tip, head] = await Promise.all([
+        readAt(parent.sha, path),
+        readAt(row.sourceMergedSha, path),
+        readAt(tipSha, path),
+        readAt(rollbackHeadSha, path),
+      ]);
+      if (pre === undefined || post === undefined || tip === undefined || head === undefined) {
+        verdicts.push({ path, verdict: 'unknown' });
+        continue;
+      }
+      verdicts.push({ path, verdict: judgeRestored({ pre, post, tip, head }) });
+    }
   }
-  return completenessOf({
-    expected: treeMap(expectedTree.entries),
-    actual: treeMap(actualTree.entries),
-    sourcePaths: comparison.files.map((file) => file.filename),
-  });
+  const summary = summarizeVerdicts(verdicts);
+  return { ...summary, headSha: rollbackHeadSha };
 }
 
 async function recordCreatedPullRequest(
@@ -1039,7 +1136,10 @@ async function recordCreatedPullRequest(
     response: unknown;
     conflictFiles?: string[];
     missingFiles?: string[];
+    unverifiedFiles?: string[];
     completeness?: string;
+    /** The head the measurement belongs to; required whenever completeness is set. */
+    completenessHeadSha?: string;
   },
 ): Promise<void> {
   const [updated] = await database
@@ -1055,7 +1155,12 @@ async function recordCreatedPullRequest(
       prState: 'open',
       conflictFiles: input.conflictFiles ?? [],
       missingFiles: input.missingFiles ?? [],
+      unverifiedFiles: input.unverifiedFiles ?? [],
       completeness: input.completeness ?? 'unknown',
+      // The measurement only counts for the head it was taken on. An `unknown`
+      // result is still bound: it proves we looked at this head and could not
+      // verify it, which the merge gate must treat as "blocked", not "never run".
+      completenessHeadSha: input.completenessHeadSha ?? input.prHeadSha,
       completenessCheckedAt: input.completeness ? new Date() : null,
       message: null,
       response: input.response,
@@ -1140,7 +1245,10 @@ async function createConflictBranch(
     });
     return;
   }
-  const treeSha = await publisher.createTree(repository.fullName, baseCommit.treeSha, [
+  // Every conflicted path keeps the current tip version, so a pure conflict can
+  // leave nothing to write. GitHub rejects an empty tree array ("Invalid tree
+  // info"), so reuse the tip tree verbatim and still open a reviewable PR.
+  const treeEntries = [
     ...changed.map((entry) => ({
       path: entry.path,
       mode: entry.mode,
@@ -1149,9 +1257,13 @@ async function createConflictBranch(
     })),
     ...deleted.map((path) => {
       const entry = baseEntries.get(path)!;
-      return { path, mode: entry.mode, type: entry.type, sha: null };
+      return { path, mode: entry.mode, type: entry.type, sha: null as string | null };
     }),
-  ]);
+  ];
+  const treeSha =
+    treeEntries.length === 0
+      ? baseCommit.treeSha
+      : await publisher.createTree(repository.fullName, baseCommit.treeSha, treeEntries);
   const commitSha = await publisher.createCommit(repository.fullName, {
     message: `Revert "PR #${row.sourcePrNumber}" (conflict-assisted reverse application)\n\nThis reverts squash commit ${row.sourceMergedSha}. Later commits on ${row.sourceBaseBranch} are preserved; conflicted paths remain for review.`,
     tree: treeSha,
@@ -1160,42 +1272,49 @@ async function createConflictBranch(
   });
 
   const requester = await ownerAccount(database, row.requestedBy);
+  // The branch name carries the rollback request id, so two different rollback
+  // attempts (or a pre-existing branch from anything else) can never share a ref.
+  // The readable prefix keeps the PR understandable in GitHub's UI.
   const branch = conflictBranchFor(
     `${REVERT_BRANCH_PREFIX}${row.sourcePrNumber}-${row.sourceBaseBranch.replaceAll('/', '-')}`,
+    row.id,
   );
+  let branchHead = commitSha;
   const branchCreated = await publisher.createBranch(repository.fullName, branch, commitSha);
   if (!branchCreated) {
-    // The branch exists from an interrupted attempt; move it to the freshly
-    // computed commit so the PR always shows the newest reverse application.
-    await publisher.updateBranch(repository.fullName, branch, commitSha, { force: true });
+    // The ref already exists. Only this rollback request may own it, and only when
+    // it is exactly the commit this attempt made (an interrupted retry). Any other
+    // tip — a member's conflict-resolution commit, or a stranger's branch — is
+    // never overwritten: reuse that tip and let the member review it.
+    const existing = await publisher.getBranchTip(repository.fullName, branch);
+    if (!existing) {
+      await markRollback(database, row.id, context.leaseToken, {
+        state: 'failed',
+        message: `回滚分支 ${branch} 已存在但无法读取其 tip；为避免覆盖他人提交，未改动该分支。`,
+      });
+      return;
+    }
+    if (existing.sha === row.baseCommit) {
+      // Our own earlier attempt wrote only the base commit and never finished.
+      await publisher.updateBranch(repository.fullName, branch, commitSha, { force: false });
+    } else if (existing.sha !== commitSha) {
+      // Someone (or a previous attempt that already pushed a fix) moved the
+      // branch. Keep their commits; the PR below points at the existing tip.
+      branchHead = existing.sha;
+      logger.warn(
+        {
+          event: 'publication.rollback_branch_reused',
+          publicationId: publication.id,
+          branch,
+          tip: existing.sha,
+        },
+        'reused an existing rollback branch without overwriting its commits',
+      );
+    }
   }
 
-  // Completeness against the real PR before it merged. GitHub's file list is the
-  // authoritative set of paths the source PR touched.
-  let expectedTree: { entries: TreeEntry[]; truncated: boolean } | null = null;
-  let sourceComparison: GitHubCommitComparison | null = null;
-  try {
-    sourceComparison = await publisher.compareCommits(
-      repository.fullName,
-      parent.sha,
-      row.sourceMergedSha,
-    );
-    expectedTree = await publisher.getTree(repository.fullName, parent.sha);
-  } catch {
-    expectedTree = null;
-  }
-  let completeness: { completeness: 'complete' | 'partial'; missingFiles: string[] } = {
-    completeness: 'partial',
-    missingFiles: [],
-  };
-  const rollbackTree = await publisher.getTree(repository.fullName, commitSha);
-  if (expectedTree && sourceComparison && !expectedTree.truncated) {
-    completeness = completenessOf({
-      expected: treeMap(expectedTree.entries),
-      actual: treeMap(rollbackTree.entries),
-      sourcePaths: sourceComparison.files.map((file) => file.filename),
-    });
-  }
+  // Measure what the branch head actually restores, bound to that exact head.
+  const completeness = await measureCompleteness(publisher, repository, row, baseSha, branchHead);
 
   const conflictTitle = `Revert "PR #${row.sourcePrNumber}"（MoYu 回滚，需要处理冲突）`;
   const created = await publisher.createPullRequest(repository.fullName, {
@@ -1282,11 +1401,51 @@ async function reconcileOpenRollback(
     return;
   }
 
+  // Head changes invalidate the previous measurement. Re-measure every time the
+  // stored head differs from the live one, so a complete version replaced by an
+  // incomplete one cannot keep its green result (and a fixed version cannot stay
+  // blocked by a stale partial).
+  const headMoved = row.prHeadSha !== detail.headSha;
   const patch: Parameters<typeof markRollback>[3] = {
     prHeadSha: detail.headSha,
     prState: detail.state,
-    completenessCheckedAt: new Date(),
   };
+  // Re-measure when the head moved, when no result is bound to it, or when the
+  // previous attempt could not prove the restore. The last case must retry:
+  // otherwise a transient read failure would block the rollback forever.
+  const staleUnproven =
+    row.completeness !== 'complete' &&
+    (row.completenessCheckedAt === null ||
+      Date.now() - row.completenessCheckedAt.getTime() > ROLLBACK_COMPLETENESS_RETRY_MS);
+  if (headMoved || row.completenessHeadSha !== detail.headSha || staleUnproven) {
+    try {
+      const measured = await measureCompleteness(
+        publisher,
+        context.repository,
+        row,
+        row.baseCommit,
+        detail.headSha,
+      );
+      patch.completeness = measured.completeness;
+      patch.completenessHeadSha = measured.headSha;
+      patch.completenessCheckedAt = new Date();
+      patch.missingFiles = measured.missingFiles;
+      patch.unverifiedFiles = measured.unverifiedFiles;
+      // A conflict only stands while the measured head still needs a person. Once
+      // a head proves a complete restore, the old conflict must not keep blocking.
+      if (measured.completeness === 'complete' && row.state === 'conflict') {
+        patch.conflictFiles = [];
+      }
+    } catch (error) {
+      // Could not measure: bind the head anyway and refuse merging until proven.
+      patch.completeness = 'unknown';
+      patch.completenessHeadSha = detail.headSha;
+      patch.completenessCheckedAt = new Date();
+      patch.missingFiles = [];
+      patch.unverifiedFiles = [];
+      patch.message = `无法复核回滚完整性，合并保持禁用：${rollbackError(error)}`;
+    }
+  }
   if (detail.state === 'merged') {
     const mergedSha = detail.mergeCommitSha;
     // Only a real merge of the rollback PR marks the source PR rolled back. A
@@ -1306,7 +1465,10 @@ async function reconcileOpenRollback(
     patch.state = 'closed';
     patch.message = '回滚 PR 已关闭且未合入；历史保留，可重新发起回滚。';
   } else {
-    patch.state = row.state === 'conflict' ? 'conflict' : 'open';
+    // Stay in the conflict state only while a conflicted path is still unresolved
+    // on the head a member would merge.
+    const stillConflicted = (patch.conflictFiles ?? row.conflictFiles).length > 0;
+    patch.state = row.state === 'conflict' && stillConflicted ? 'conflict' : 'open';
   }
   const updated = await markRollback(database, row.id, context.leaseToken, {
     ...patch,

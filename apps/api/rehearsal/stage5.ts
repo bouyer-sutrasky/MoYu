@@ -741,8 +741,26 @@ class RehearsalGitHub implements GitHubRollbackPublisher {
     };
   }
 
-  async getFileContent(): Promise<{ content: string; sha: string; encoding: string } | null> {
-    return null;
+  async getFileContent(
+    _fullName: string,
+    path: string,
+    ref: string,
+  ): Promise<{ content: string; sha: string; encoding: string } | null> {
+    try {
+      const { data } = await this.request<{ content?: string; sha?: string; encoding?: string }>(
+        'GET',
+        `/repos/${fullName}/contents/${path.split('/').map(encodeURIComponent).join('/')}?ref=${encodeURIComponent(ref)}`,
+      );
+      if (typeof data.content !== 'string' || typeof data.sha !== 'string') return null;
+      return {
+        content: data.content,
+        sha: data.sha,
+        encoding: typeof data.encoding === 'string' ? data.encoding : 'base64',
+      };
+    } catch (error) {
+      if (error instanceof GitHubPublishError && error.options.status === 404) return null;
+      throw error;
+    }
   }
 }
 
@@ -1191,6 +1209,174 @@ async function main(): Promise<void> {
   };
   assert(!aPresent, 'A was not reverted on main');
   assert(tracked.includes(fileB), 'B was lost by the rollback');
+
+  // --- same-file scenario from the review -------------------------------------
+  // A edits the top of a shared file, B edits the bottom of the same file. The
+  // correct rollback of A must keep B's edit, so the rollback branch can never
+  // equal A's pre-PR blob; completeness has to judge the three-way result.
+  const shared = `stage5-shared-${stamp}.mjs`;
+  // A truly multi-line file: the source PR edits the first line and the later commit
+  // edits the last one, so GitHub's own revert merges cleanly and the two edits
+  // are provably independent regions.
+  const sharedBody = (top, bottom) => `${top}\nmiddle-1\nmiddle-2\nmiddle-3\n${bottom}\n`;
+  const sharedTop = (value) =>
+    sharedBody(`export const top = '${value}';`, `export const bottom = 'old';`);
+
+  // The file must exist before the source PR edits it; otherwise "revert the PR"
+  // means "delete the file" and any later edit is a delete/modify conflict.
+  const branchSetup = `stage5/setup-${stamp}`;
+  git(scratch, ['checkout', '-q', '-B', branchSetup, 'origin/main']);
+  git(scratch, ['pull', '-q', 'origin', 'main']);
+  writeFileSync(path.join(scratch, shared), sharedTop('base'));
+  git(scratch, ['add', shared]);
+  git(scratch, ['commit', '-qm', 'stage5 rehearsal: add the shared file']);
+  git(scratch, ['push', '-q', 'origin', branchSetup]);
+  const prSetup = await context.publisher.createPullRequest(fullName, {
+    title: 'stage5 rehearsal: add the shared file',
+    body: 'This is by an automated agent, not a human. Rehearsal setup for the same-file scenario.',
+    head: branchSetup,
+    base: 'main',
+  });
+  await waitForCheck(context.publisher, prSetup.number, 'success');
+  const publicationSetup = await insertPublication(
+    db,
+    seeded.organization.id,
+    repository.id,
+    source.id,
+    prSetup.number,
+    'stage5 shared file setup',
+  );
+  await mergeThroughWorker(
+    context,
+    authOf(fourth.id),
+    seeded.organization.id,
+    publicationSetup,
+    prSetup.number,
+  );
+
+  const branchC = `stage5/c-${stamp}`;
+  git(scratch, ['checkout', '-q', '-B', branchC, 'origin/main']);
+  git(scratch, ['pull', '-q', 'origin', 'main']);
+  writeFileSync(path.join(scratch, shared), sharedTop('feature-a'));
+  git(scratch, ['add', shared]);
+  git(scratch, ['commit', '-qm', 'stage5 rehearsal: edit the top of the shared file']);
+  git(scratch, ['push', '-q', 'origin', branchC]);
+  const prC = await context.publisher.createPullRequest(fullName, {
+    title: 'stage5 rehearsal: edit the top of the shared file',
+    body: 'This is by an automated agent, not a human. Rehearsal PR C (same-file scenario).',
+    head: branchC,
+    base: 'main',
+  });
+  await waitForCheck(context.publisher, prC.number, 'success');
+  const publicationC = await insertPublication(
+    db,
+    seeded.organization.id,
+    repository.id,
+    source.id,
+    prC.number,
+    'stage5 shared-file top edit',
+  );
+  await mergeThroughWorker(
+    context,
+    authOf(fourth.id),
+    seeded.organization.id,
+    publicationC,
+    prC.number,
+  );
+  const mergedC = await context.publisher.getPullRequestDetail(fullName, prC.number);
+  assert(mergedC.state === 'merged', 'PR C did not merge');
+
+  const branchD = `stage5/d-${stamp}`;
+  git(scratch, ['checkout', '-q', '-B', branchD, 'origin/main']);
+  git(scratch, ['pull', '-q', 'origin', 'main']);
+  writeFileSync(
+    path.join(scratch, shared),
+    sharedBody(`export const top = 'feature-a';`, `export const bottom = 'later-b';`),
+  );
+  git(scratch, ['add', shared]);
+  git(scratch, ['commit', '-qm', 'stage5 rehearsal: edit the bottom of the same file']);
+  git(scratch, ['push', '-q', 'origin', branchD]);
+  const prD = await context.publisher.createPullRequest(fullName, {
+    title: 'stage5 rehearsal: edit the bottom of the same file',
+    body: 'This is by an automated agent, not a human. Rehearsal PR D (same-file scenario).',
+    head: branchD,
+    base: 'main',
+  });
+  await waitForCheck(context.publisher, prD.number, 'success');
+  const publicationD = await insertPublication(
+    db,
+    seeded.organization.id,
+    repository.id,
+    source.id,
+    prD.number,
+    'stage5 shared-file bottom edit',
+  );
+  await mergeThroughWorker(
+    context,
+    authOf(fourth.id),
+    seeded.organization.id,
+    publicationD,
+    prD.number,
+  );
+  const mergedD = await context.publisher.getPullRequestDetail(fullName, prD.number);
+  assert(mergedD.state === 'merged', 'PR D did not merge');
+
+  // The third member rolls back C (the top edit) while D's bottom edit stays.
+  await requestRollback(context, authOf(third.id), seeded.organization.id, publicationC, {
+    clientRequestId: `rehearsal-shared-${stamp}`,
+  });
+  await processRollbackOperations(context, logger);
+  const [sharedRow] = await db
+    .select()
+    .from(rollbackRequests)
+    .where(eq(rollbackRequests.publicationId, publicationC));
+  assert(
+    sharedRow?.state === 'open',
+    `shared rollback state: ${sharedRow?.state} ${sharedRow?.message}`,
+  );
+  // Wait for the new rollback branch's CI: eligibility needs the real check.
+  await waitForCheck(context.publisher, sharedRow.prNumber!, 'success');
+  const sharedEligibility = await eligibility(context.publisher, sharedRow.prNumber!);
+  assert(
+    sharedEligibility.eligible,
+    `same-file rollback was refused: ${JSON.stringify(sharedEligibility.reasons)}`,
+  );
+  // Prove the judged result really keeps D's edit.
+  const sharedContent = await context.publisher.getFileContent(
+    fullName,
+    shared,
+    sharedRow.prHeadSha!,
+  );
+  const sharedText =
+    sharedContent === null
+      ? null
+      : sharedContent.encoding === 'base64'
+        ? // GitHub wraps base64 at 60 chars; strip whitespace before decoding.
+          Buffer.from(sharedContent.content.replace(/\s+/g, ''), 'base64').toString('utf8')
+        : sharedContent.content;
+  evidence.sameFile = {
+    sourcePr: prC.number,
+    sourceSquash: mergedC.mergeCommitSha,
+    laterPr: prD.number,
+    laterSquash: mergedD.mergeCommitSha,
+    rollbackPr: sharedRow.prNumber,
+    completeness: sharedRow.completeness,
+    missingFiles: sharedRow.missingFiles,
+    unverifiedFiles: sharedRow.unverifiedFiles,
+    mergedHead: sharedRow.prHeadSha,
+    branchContent: sharedText,
+    keepsLaterEdit: sharedText?.includes('later-b') === true,
+    dropsSourceEdit: sharedText?.includes('feature-a') === false,
+  };
+  assert(evidence.sameFile.keepsLaterEdit, 'the correct same-file rollback lost the later edit');
+  assert(
+    evidence.sameFile.dropsSourceEdit,
+    'the same-file rollback did not revert the source edit',
+  );
+  assert(
+    sharedRow.completeness === 'complete',
+    `correct same-file rollback reported ${sharedRow.completeness}`,
+  );
 
   evidence.finishedAt = new Date().toISOString();
   evidence.note =

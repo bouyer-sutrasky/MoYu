@@ -51,6 +51,11 @@ const ROLLBACK_0033 = path.join(
   ROOT,
   'packages/db/migrations/rollback/0033_rollback_projection.down.sql',
 );
+const ROLLBACK_0035 = path.join(
+  ROOT,
+  'packages/db/migrations/rollback/0035_rollback_completeness_head.down.sql',
+);
+const FORWARD_0035 = path.join(ROOT, 'packages/db/migrations/0035_rollback_completeness_head.sql');
 const ROLLBACK_0034 = path.join(
   ROOT,
   'packages/db/migrations/rollback/0034_rollback_merge_link.down.sql',
@@ -67,6 +72,7 @@ let hash0031 = '';
 let hash0032 = '';
 let hash0033 = '';
 let hash0034 = '';
+let hash0035 = '';
 const databases: TestDatabase[] = [];
 
 function runScript(database: TestDatabase, file: string, scriptHash: string) {
@@ -132,6 +138,9 @@ describe('0026 rollback guard and authorised purge path', () => {
       .digest('hex');
     hash0034 = createHash('sha256')
       .update(await readFile(FORWARD_0034))
+      .digest('hex');
+    hash0035 = createHash('sha256')
+      .update(await readFile(FORWARD_0035))
       .digest('hex');
   });
 
@@ -262,6 +271,14 @@ describe('0026 rollback guard and authorised purge path', () => {
 
     // Documented reverse order: 0029, 0028, then 0027, then 0026. Stage 1 still
     // needs 0025, so the stage-1 stop point is here; do not reverse 0025.
+    // 0035 adds the head-bound completeness columns and must be reversed first.
+
+    const completenessHead = runScript(database, ROLLBACK_0035, hash0035);
+
+    if (completenessHead.status !== 0) {
+      return completenessHead;
+    }
+
     const rollbackLinkDown = runScript(database, ROLLBACK_0034, hash0034);
     expect(rollbackLinkDown.stderr).toBe('');
     expect(rollbackLinkDown.status).toBe(0);

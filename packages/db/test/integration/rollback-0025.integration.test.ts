@@ -52,6 +52,11 @@ const ROLLBACK_0033 = path.join(
   'packages/db/migrations/rollback/0033_rollback_projection.down.sql',
 );
 const FORWARD_0033 = path.join(ROOT, 'packages/db/migrations/0033_rollback_projection.sql');
+const ROLLBACK_0035 = path.join(
+  ROOT,
+  'packages/db/migrations/rollback/0035_rollback_completeness_head.down.sql',
+);
+const FORWARD_0035 = path.join(ROOT, 'packages/db/migrations/0035_rollback_completeness_head.sql');
 const ROLLBACK_0034 = path.join(
   ROOT,
   'packages/db/migrations/rollback/0034_rollback_merge_link.down.sql',
@@ -68,6 +73,7 @@ let hash0031 = '';
 let hash0032 = '';
 let hash0033 = '';
 let hash0034 = '';
+let hash0035 = '';
 let latestLedgerTotal = 0;
 const databases: TestDatabase[] = [];
 
@@ -123,6 +129,14 @@ function runRollbackFile(database: TestDatabase, file: string, fileHash: string)
 function runRollback(database: TestDatabase) {
   // Later stages reference organisations; the documented reverse order
   // reverses 0034, 0033, 0032, 0031, 0030 and 0029 before 0026 can drop them.
+  // 0035 adds the head-bound completeness columns and must be reversed first.
+
+  const completenessHead = runRollbackFile(database, ROLLBACK_0035, hash0035);
+
+  if (completenessHead.status !== 0) {
+    return completenessHead;
+  }
+
   const rollbackLink = runRollbackFile(database, ROLLBACK_0034, hash0034);
   if (rollbackLink.status !== 0) {
     return rollbackLink;
@@ -200,6 +214,9 @@ describe('0025 rollback and re-apply on real PostgreSQL', () => {
     hash0034 = createHash('sha256')
       .update(await readFile(FORWARD_0034))
       .digest('hex');
+    hash0035 = createHash('sha256')
+      .update(await readFile(FORWARD_0035))
+      .digest('hex');
     latestLedgerTotal = await expectedMigrationCount();
   });
 
@@ -224,7 +241,8 @@ describe('0025 rollback and re-apply on real PostgreSQL', () => {
     expect(rolledBack.columns).toEqual([]);
     expect(rolledBack.enums).toEqual([]);
     expect(rolledBack.enrollmentCount).toBe(1);
-    expect(rolledBack.ledgerTotal).toBe(latestLedgerTotal - 10);
+    // 0035..0026 reversed first, then 0025 itself: eleven ledger rows disappear.
+    expect(rolledBack.ledgerTotal).toBe(latestLedgerTotal - 11);
 
     await migrateDatabase(database.db);
     const reapplied = await readState(database);

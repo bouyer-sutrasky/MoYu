@@ -155,6 +155,10 @@ function startMockGitHub() {
       send(200, { name: 'main', commit: { sha: 'c'.repeat(40) } });
       return;
     }
+    if (url.pathname === '/repos/acme/widgets/pulls/80' && !state.revertCalls) {
+      send(404, { message: 'Not Found' });
+      return;
+    }
     if (url.pathname.match(/^\/repos\/acme\/widgets\/installation$/)) {
       send(200, { id: 42 });
       return;
@@ -284,6 +288,22 @@ function startMockGitHub() {
           parents: [{ sha: '5'.repeat(40) }],
           message: 'before the settings change',
         },
+        // Main flow (PR #77): the real squash commit, its parent, and the tip.
+        ['e'.repeat(40)]: {
+          tree: { sha: 'tree-main-squash' },
+          parents: [{ sha: '5'.repeat(40) }],
+          message: 'login focus change (#77)',
+        },
+        ['5'.repeat(40)]: {
+          tree: { sha: 'tree-parent' },
+          parents: [{ sha: '4'.repeat(40) }],
+          message: 'before the login focus change',
+        },
+        ['c'.repeat(40)]: {
+          tree: { sha: 'tree-base' },
+          parents: [{ sha: '5'.repeat(40) }],
+          message: 'main tip',
+        },
       };
       const entry = table[sha];
       if (!entry) {
@@ -297,6 +317,7 @@ function startMockGitHub() {
       const requested = url.pathname.split('/').pop();
       const table = {
         'tree-base': [
+          { path: 'apps/web/src/Login.tsx', mode: '100644', type: 'blob', sha: 'blob-later' },
           { path: 'settings.tsx', mode: '100644', type: 'blob', sha: 'blob-later' },
           { path: 'readme.md', mode: '100644', type: 'blob', sha: 'blob-readme' },
         ],
@@ -310,6 +331,9 @@ function startMockGitHub() {
         ],
         // The rollback branch's own tree keeps the later version of the conflicted
         // path, so the reverse application is honestly reported as partial.
+        'tree-main-squash': [
+          { path: 'apps/web/src/Login.tsx', mode: '100644', type: 'blob', sha: 'blob-pr' },
+        ],
         'tree-conflict': [
           { path: 'settings.tsx', mode: '100644', type: 'blob', sha: 'blob-later' },
           { path: 'readme.md', mode: '100644', type: 'blob', sha: 'blob-readme' },
@@ -334,14 +358,47 @@ function startMockGitHub() {
       send(200, { sha: tree, tree: entries, truncated: false });
       return;
     }
+    // File content for the completeness judgement: PR #79 edits the top of the
+    // file and the later commit edits the bottom, so a correct rollback must keep
+    // the later line.
+    if (url.pathname.startsWith('/repos/acme/widgets/contents/')) {
+      const filePath = decodeURIComponent(
+        url.pathname.replace('/repos/acme/widgets/contents/', ''),
+      );
+      const ref = url.searchParams.get('ref') ?? '';
+      const table = {
+        // parent (pre-PR), squash (post-PR), target tip, created conflict head
+        ['5'.repeat(40)]: 'top-old\nbody\nbottom-old\n',
+        ['e'.repeat(40)]: 'top-pr\nbody\nbottom-old\n',
+        ['6'.repeat(40)]: 'top-old\nbody\nbottom-old\n',
+        ['9'.repeat(40)]: 'top-pr\nbody\nbottom-old\n',
+        ['c'.repeat(40)]: 'top-pr\nbody\nbottom-later\n',
+        ['7'.repeat(40)]: 'top-old\nbody\nbottom-later\n',
+        ['d'.repeat(40)]: 'top-pr\nbody\nbottom-later\n',
+        // The rollback PR's head: the source edit reverted, the later edit kept.
+        [ROLLBACK_HEAD]: 'top-old\nbody\nbottom-later\n',
+      };
+      const content = filePath === 'apps/web/src/Login.tsx' ? table[ref] : undefined;
+      if (content === undefined) {
+        send(404, { message: 'Not Found' });
+        return;
+      }
+      send(200, {
+        content: Buffer.from(content, 'utf8').toString('base64'),
+        encoding: 'base64',
+        sha: 'blob',
+      });
+      return;
+    }
     if (url.pathname.startsWith('/repos/acme/widgets/compare/')) {
+      const coversLogin = url.pathname.includes(`5${'5'.repeat(39)}...`);
       send(200, {
         status: 'ahead',
         ahead_by: 1,
         behind_by: 0,
         files: [
           {
-            filename: 'settings.tsx',
+            filename: coversLogin ? 'apps/web/src/Login.tsx' : 'settings.tsx',
             status: 'modified',
             additions: 1,
             deletions: 1,
@@ -837,8 +894,13 @@ async function main() {
       await openTeam(secondPage);
       await secondPage.getByRole('button', { name: 'Issue #42 查看改动' }).click();
       const mergePanel = secondPage.getByRole('region', { name: 'Issue #42 的回滚' });
+      // The gate must reflect the proven completeness of this exact head.
+      await mergePanel
+        .getByRole('button', { name: '请求合并回滚 PR' })
+        .waitFor({ timeout: 40_000 });
       await mergePanel.getByRole('button', { name: '请求合并回滚 PR' }).click({ timeout: 40_000 });
       await mergePanel.getByText('已回滚').first().waitFor({ timeout: 60_000 });
+      checks.rollbackCompletenessProven = (await mergePanel.innerText()).includes('已完整撤销');
       checks.secondMemberMergedRollback = true;
       const state = await fetchState();
       const call = state.mergeCalls.at(-1);

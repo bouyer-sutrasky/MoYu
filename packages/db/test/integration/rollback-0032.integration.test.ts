@@ -31,6 +31,11 @@ const ROLLBACK_0033 = path.join(
   'packages/db/migrations/rollback/0033_rollback_projection.down.sql',
 );
 const FORWARD_0034 = path.join(ROOT, 'packages/db/migrations/0034_rollback_merge_link.sql');
+const ROLLBACK_0035 = path.join(
+  ROOT,
+  'packages/db/migrations/rollback/0035_rollback_completeness_head.down.sql',
+);
+const FORWARD_0035 = path.join(ROOT, 'packages/db/migrations/0035_rollback_completeness_head.sql');
 const ROLLBACK_0034 = path.join(
   ROOT,
   'packages/db/migrations/rollback/0034_rollback_merge_link.down.sql',
@@ -39,6 +44,7 @@ const ROLLBACK_0034 = path.join(
 let hash0032 = '';
 let hash0033 = '';
 let hash0034 = '';
+let hash0035 = '';
 const databases: TestDatabase[] = [];
 
 function runScript(database: TestDatabase, file: string, hash: string) {
@@ -49,8 +55,10 @@ function runScript(database: TestDatabase, file: string, hash: string) {
   );
 }
 
-/** Reverse order is 0034 → 0033 → 0032; each later migration depends on the earlier one. */
+/** Reverse order is 0035 → 0034 → 0033 → 0032; later migrations depend on earlier ones. */
 function reverseAll(database: TestDatabase) {
+  const completeness = runScript(database, ROLLBACK_0035, hash0035);
+  if (completeness.status !== 0) return completeness;
   const link = runScript(database, ROLLBACK_0034, hash0034);
   if (link.status !== 0) return link;
   const projection = runScript(database, ROLLBACK_0033, hash0033);
@@ -62,6 +70,7 @@ async function stageFiveState(database: TestDatabase): Promise<{
   table: boolean;
   projectionColumns: string[];
   mergeLinkColumn: boolean;
+  completenessColumns: boolean;
 }> {
   const table = await database.pool.query<{ table_name: string }>(
     `select table_name from information_schema.tables
@@ -78,10 +87,16 @@ async function stageFiveState(database: TestDatabase): Promise<{
       where table_schema = 'public' and table_name = 'publication_merge_operations'
         and column_name = 'rollback_request_id'`,
   );
+  const completenessColumns = await database.pool.query<{ column_name: string }>(
+    `select column_name from information_schema.columns
+      where table_schema = 'public' and table_name = 'rollback_requests'
+        and column_name in ('completeness_head_sha', 'unverified_files')`,
+  );
   return {
     table: (table.rowCount ?? 0) > 0,
     projectionColumns: projectionColumns.rows.map((row) => row.column_name),
     mergeLinkColumn: (mergeLink.rowCount ?? 0) > 0,
+    completenessColumns: (completenessColumns.rowCount ?? 0) === 2,
   };
 }
 
@@ -134,7 +149,7 @@ afterEach(async () => {
   while (databases.length > 0) await databases.pop()?.drop();
 });
 
-describe('0032–0034 rollback guards the rollback history', () => {
+describe('0032–0035 rollback guards the rollback history', () => {
   beforeAll(async () => {
     hash0032 = createHash('sha256')
       .update(await readFile(FORWARD_0032))
@@ -144,6 +159,9 @@ describe('0032–0034 rollback guards the rollback history', () => {
       .digest('hex');
     hash0034 = createHash('sha256')
       .update(await readFile(FORWARD_0034))
+      .digest('hex');
+    hash0035 = createHash('sha256')
+      .update(await readFile(FORWARD_0035))
       .digest('hex');
   });
 
@@ -242,12 +260,17 @@ describe('0032–0034 rollback guards the rollback history', () => {
       table: false,
       projectionColumns: [],
       mergeLinkColumn: false,
+      completenessColumns: false,
     });
 
     await migrateDatabase(database.db);
     const reapplied = await stageFiveState(database);
-    expect(reapplied.table).toBe(true);
+    const ledger = await database.pool.query(
+      'select count(*)::int as n from drizzle.__drizzle_migrations',
+    );
+    expect(reapplied.table, JSON.stringify(ledger.rows)).toBe(true);
     expect(reapplied.mergeLinkColumn).toBe(true);
+    expect(reapplied.completenessColumns).toBe(true);
     expect(reapplied.projectionColumns).toEqual([
       'rollback_completeness',
       'rollback_merged_at',

@@ -28,6 +28,7 @@ import { buildApp } from '../../src/app';
 import { hashSecret, randomToken } from '../../src/auth/crypto';
 import { loadConfig, type ApiConfig } from '../../src/config';
 import { processPublicationMergeOperations } from '../../src/domain/merges';
+import { mergeLines } from '../../src/domain/rollback-merge';
 import { processRollbackOperations } from '../../src/domain/rollbacks';
 import {
   GitHubPublishError,
@@ -115,7 +116,7 @@ class FakeRollbackPublisher implements GitHubRollbackPublisher {
     // B changed login.tsx again after the PR merged, so a reverse application
     // of the PR genuinely conflicts on that path.
     [TIP]: [
-      entry('login.tsx', 'later-edit'),
+      entry('login.tsx', 'pr-version'),
       entry('readme.md', 'r2'),
       entry('later.ts', 'later1'),
     ],
@@ -123,6 +124,22 @@ class FakeRollbackPublisher implements GitHubRollbackPublisher {
     [PARENT]: [entry('login.tsx', 'before-pr'), entry('readme.md', 'r1')],
   };
   private treeBySha = new Map<string, Entry[]>();
+  /**
+   * File content per (ref, path). The completeness check reads these four
+   * snapshots, so tests can drive a correct restore, a wholesale revert and an
+   * unreadable path without touching the tree fixtures.
+   */
+  contents: Record<string, Record<string, string | null>> = {
+    [PARENT]: { 'login.tsx': 'header-old\nbody\nfooter-old\n', 'readme.md': 'r1\n' },
+    [SOURCE_MERGED]: { 'login.tsx': 'header-pr\nbody\nfooter-old\n', 'readme.md': 'r1\n' },
+    [TIP]: {
+      'login.tsx': 'header-pr\nbody\nfooter-later\n',
+      'readme.md': 'r2\n',
+      'later.ts': 'later1\n',
+    },
+  };
+  /** Refs whose content reads must fail, to exercise the unproven path. */
+  unreadableRefs = new Set<string>();
   /** Files the source PR touched (ahead-of-parent comparison). */
   sourceFiles: GitHubPullRequestFile[] = [
     {
@@ -158,6 +175,7 @@ class FakeRollbackPublisher implements GitHubRollbackPublisher {
     this.revertCalls = [];
     this.rollbackMergeCalls = [];
     this.branchTips = { main: TIP };
+    this.rollbackBranch = 'revert-77-main';
     this.createPullRequestCalls = 0;
     this.createdBranches = [];
     this.updatedBranches = [];
@@ -165,6 +183,30 @@ class FakeRollbackPublisher implements GitHubRollbackPublisher {
     for (const [sha, entries] of Object.entries(this.trees)) {
       this.treeBySha.set(sha, entries);
     }
+    this.unreadableRefs = new Set();
+    this.contents = {
+      [PARENT]: { 'login.tsx': 'header-old\nbody\nfooter-old\n', 'readme.md': 'r1\n' },
+      [SOURCE_MERGED]: { 'login.tsx': 'header-pr\nbody\nfooter-old\n', 'readme.md': 'r1\n' },
+      [TIP]: {
+        'login.tsx': 'header-pr\nbody\nfooter-later\n',
+        'readme.md': 'r2\n',
+        'later.ts': 'later1\n',
+      },
+    };
+  }
+
+  /**
+   * Models a later commit on the target branch that touched a path the source PR
+   * already changed. Both the tree (used by the conflict branch) and the content
+   * (used by completeness) move, so the scenario stays internally consistent.
+   */
+  moveTip(path: string, content: string, sha: string): void {
+    this.contents[TIP] = { ...this.contents[TIP], [path]: content };
+    this.treeBySha.set(
+      TIP,
+      (this.treeBySha.get(TIP) ?? []).map((item) => (item.path === path ? { ...item, sha } : item)),
+    );
+    this.trees[TIP] = this.treeBySha.get(TIP) ?? [];
   }
 
   async createIssue(): Promise<GitHubIssue> {
@@ -329,8 +371,14 @@ class FakeRollbackPublisher implements GitHubRollbackPublisher {
   }
 
   async getBranchTip(_fullName: string, branch: string): Promise<GitHubBranchTip | null> {
-    const sha = this.branchTips[branch];
-    return sha ? { name: branch, sha } : null;
+    // The rollback branch's tip is whatever the rollback PR currently points at, so
+    // a push that moved the head is visible here too.
+    if (branch === this.branchTips['revert-77-main'] || this.branchTips[branch]) {
+      const sha = this.branchTips[branch] ?? this.rollbackHead;
+      return { name: branch, sha };
+    }
+    const direct = this.branchTips[branch];
+    return direct ? { name: branch, sha: direct } : null;
   }
 
   async getCommit(_fullName: string, sha: string): Promise<GitHubCommitRef> {
@@ -385,6 +433,35 @@ class FakeRollbackPublisher implements GitHubRollbackPublisher {
       });
     }
     this.treeBySha.set(ROLLBACK_HEAD, this.trees[PARENT] ?? []);
+    // GitHub's revert is a real git revert: it re-applies the inverse of the PR
+    // commit onto the current tip, so a later edit in the same file survives.
+    const headContents: Record<string, string | null> = {};
+    for (const path of new Set([
+      ...Object.keys(this.contents[TIP] ?? {}),
+      ...Object.keys(this.contents[SOURCE_MERGED] ?? {}),
+      ...Object.keys(this.contents[PARENT] ?? {}),
+    ])) {
+      const ours = this.contents[TIP]?.[path] ?? null;
+      const base = this.contents[SOURCE_MERGED]?.[path] ?? null;
+      const theirs = this.contents[PARENT]?.[path] ?? null;
+      if (ours === base) {
+        headContents[path] = theirs;
+        continue;
+      }
+      if (theirs === base) {
+        headContents[path] = ours;
+        continue;
+      }
+      if (ours === null || base === null || theirs === null) {
+        // delete/modify: GitHub refuses this case differently; keep the tip.
+        headContents[path] = ours;
+        continue;
+      }
+      const merged = mergeLines(base.split('\n'), ours.split('\n'), theirs.split('\n'));
+      headContents[path] =
+        merged.conflict || merged.lines === null ? ours : merged.lines.join('\n');
+    }
+    this.contents[ROLLBACK_HEAD] = headContents;
     this.branchTips['revert-77-main'] = ROLLBACK_HEAD;
     return {
       id: 8100,
@@ -399,6 +476,7 @@ class FakeRollbackPublisher implements GitHubRollbackPublisher {
 
   async createBranch(_fullName: string, branch: string, sha: string): Promise<boolean> {
     this.createdBranches.push(branch);
+    if (this.branchTips[branch]) return false;
     this.branchTips[branch] = sha;
     return true;
   }
@@ -457,14 +535,24 @@ class FakeRollbackPublisher implements GitHubRollbackPublisher {
   async updateBranch(_fullName: string, branch: string, sha: string): Promise<void> {
     this.updatedBranches.push(branch);
     this.branchTips[branch] = sha;
+    // Tests move the rollback branch through this hook, so keep the PR head and
+    // the branch tip consistent for the same ref.
+    if (this.branchTips['revert-77-main'] === branch || branch === this.rollbackBranch) {
+      this.rollbackHead = sha;
+    }
   }
+
+  /** The rollback branch name, learned from the created PR. */
+  rollbackBranch = 'revert-77-main';
 
   async createPullRequest(
     _fullName: string,
     input: { title: string; head: string; base: string },
   ): Promise<GitHubPullRequest> {
     this.createPullRequestCalls += 1;
+    this.rollbackBranch = input.head;
     this.rollbackTitle = input.title;
+    // The created PR's head is the branch tip, exactly as GitHub reports it.
     this.rollbackHead = this.branchTips[input.head] ?? this.rollbackHead;
     return {
       id: 8100,
@@ -480,12 +568,14 @@ class FakeRollbackPublisher implements GitHubRollbackPublisher {
   async findPullRequestByHead(_fullName: string, head: string): Promise<GitHubPullRequest | null> {
     // A lost revert response leaves a real PR behind; retries must adopt it.
     if (this.adoptableBranch && head === this.adoptableBranch) {
+      // The existing PR points at whatever the branch tip is now, including a
+      // commit a member pushed after the original attempt.
       return {
         id: 8200,
         number: 79,
         url: 'https://github.com/acme/widgets/pull/79',
         state: 'open',
-        headSha: ROLLBACK_HEAD,
+        headSha: this.branchTips[head] ?? ROLLBACK_HEAD,
         authorLogin: 'moyu-publisher[bot]',
         authorId: 9001,
         headRefName: head,
@@ -494,8 +584,21 @@ class FakeRollbackPublisher implements GitHubRollbackPublisher {
     return null;
   }
 
-  async getFileContent(): Promise<{ content: string; sha: string; encoding: string } | null> {
-    return null;
+  async getFileContent(
+    _fullName: string,
+    path: string,
+    ref: string,
+  ): Promise<{ content: string; sha: string; encoding: string } | null> {
+    if (this.unreadableRefs.has(ref)) {
+      throw new GitHubPublishError('content read failed', { status: 500, retryable: true });
+    }
+    const value = this.contents[ref]?.[path];
+    if (value === undefined || value === null) return null;
+    return {
+      content: Buffer.from(value, 'utf8').toString('base64'),
+      sha: path,
+      encoding: 'base64',
+    };
   }
 }
 
@@ -758,6 +861,7 @@ describe('member-initiated rollback', () => {
     // The clean path proves what it restored instead of leaving an empty state.
     expect(row?.completeness).toBe('complete');
     expect(row?.missingFiles).toEqual([]);
+    expect(row?.unverifiedFiles).toEqual([]);
 
     const overview = await rollbacks(cookie);
     expect(overview.data?.rollbacks).toHaveLength(1);
@@ -867,6 +971,8 @@ describe('member-initiated rollback', () => {
   });
 
   it('marks 「需要处理冲突」 and keeps later commits when GitHub refuses the revert', async () => {
+    // A later commit changed the same file, so the reverse application conflicts.
+    harness.publisher.moveTip('login.tsx', 'header-pr\nbody\nfooter-later\n', 'later-edit');
     harness.publisher.revertMode = 'conflict';
     const cookie = harness.cookies.get('Rikkanary') ?? '';
     await initiate(cookie);
@@ -974,6 +1080,7 @@ describe('member-initiated rollback', () => {
   });
 
   it('refuses to merge a rollback that only partially restores the source change', async () => {
+    harness.publisher.moveTip('login.tsx', 'header-pr\nbody\nfooter-later\n', 'later-edit');
     harness.publisher.revertMode = 'conflict';
     const cookie = harness.cookies.get('Rikkanary') ?? '';
     await initiate(cookie);
@@ -1053,6 +1160,218 @@ describe('member-initiated rollback', () => {
       .from(organizationPublications)
       .where(eq(organizationPublications.id, harness.publicationId));
     expect(publication?.rollbackState).toBe('open');
+  });
+
+  it('re-measures a new head: a complete version replaced by an incomplete one is refused', async () => {
+    const cookie = harness.cookies.get('Rikkanary') ?? '';
+    await initiate(cookie);
+    await runRollbackWorker();
+    const row = await latestRollback();
+    expect(row?.completeness).toBe('complete');
+    expect(row?.completenessHeadSha).toBe(ROLLBACK_HEAD);
+    expect((await rollbacks(cookie)).data?.rollbacks[0]?.canRequestMerge).toBe(true);
+
+    // A later push replaces the proven head with one that still contains the PR's
+    // change. The stored measurement must not survive that head change.
+    const newHead = '9'.repeat(40);
+    await harness.publisher.updateBranch('acme/widgets', row!.branch!, newHead);
+    harness.publisher.contents[newHead] = {
+      // Still carries the PR's header edit: not a rollback of that change.
+      'login.tsx': 'header-pr\nbody\nfooter-later\n',
+      'readme.md': 'r2\n',
+      'later.ts': 'later1\n',
+    };
+    await harness.database
+      .update(rollbackRequests)
+      .set({ updatedAt: new Date(Date.now() - 60_000) })
+      .where(eq(rollbackRequests.publicationId, harness.publicationId));
+    await runRollbackWorker();
+
+    const measured = await latestRollback();
+    expect(measured?.prHeadSha).toBe(newHead);
+    expect(measured?.completenessHeadSha).toBe(newHead);
+    expect(measured?.completeness).toBe('partial');
+    expect(measured?.missingFiles).toEqual(['login.tsx']);
+
+    // Button, direct API and the worker all agree.
+    const overview = await rollbacks(cookie);
+    expect(overview.data?.rollbacks[0]?.canRequestMerge).toBe(false);
+    expect(overview.data?.rollbacks[0]?.eligibility?.reasons.map((item) => item.code)).toContain(
+      'rollback_incomplete',
+    );
+    expect((await requestRollbackMerge(cookie, row!.id, newHead)).statusCode).toBe(409);
+    expect(harness.publisher.rollbackMergeCalls).toHaveLength(0);
+  });
+
+  it('re-measures a new head: a fixed version clears the old conflict and becomes mergeable', async () => {
+    harness.publisher.moveTip('login.tsx', 'header-pr\nbody\nfooter-later\n', 'later-edit');
+    harness.publisher.revertMode = 'conflict';
+    const cookie = harness.cookies.get('Rikkanary') ?? '';
+    await initiate(cookie);
+    await runRollbackWorker();
+    const conflicted = await latestRollback();
+    expect(conflicted?.state).toBe('conflict');
+    expect(conflicted?.completeness).toBe('partial');
+    const row = conflicted;
+    if (!row?.branch) throw new Error('conflict rollback has no branch');
+
+    // Superagent (or a member) pushes a corrected branch head: the PR's change is
+    // reverted, the later edit is kept, and the conflicted path is resolved.
+    const fixedHead = '8'.repeat(40);
+    // A real push moves the branch ref; the PR head follows it.
+    await harness.publisher.updateBranch('acme/widgets', row.branch, fixedHead);
+    harness.publisher.contents[fixedHead] = {
+      // Header reverted, the later footer edit preserved.
+      'login.tsx': 'header-old\nbody\nfooter-later\n',
+      'readme.md': 'r2\n',
+      'later.ts': 'later1\n',
+    };
+    await harness.database
+      .update(rollbackRequests)
+      .set({ updatedAt: new Date(Date.now() - 60_000) })
+      .where(eq(rollbackRequests.publicationId, harness.publicationId));
+    await runRollbackWorker();
+
+    const fixed = await latestRollback();
+    expect(fixed?.state).toBe('open');
+    expect(fixed?.conflictFiles).toEqual([]);
+    expect(fixed?.completeness).toBe('complete');
+    expect(fixed?.completenessHeadSha).toBe(fixedHead);
+
+    const overview = await rollbacks(cookie);
+    expect(overview.data?.rollbacks[0]?.canRequestMerge).toBe(true);
+    const accepted = await requestRollbackMerge(cookie, fixed!.id, fixedHead);
+    expect(accepted.statusCode).toBe(202);
+  });
+
+  it('keeps merging disabled when the measurement cannot be read, then recovers', async () => {
+    const cookie = harness.cookies.get('Rikkanary') ?? '';
+    // The rollback branch cannot be read at all: completeness stays unproven.
+    harness.publisher.unreadableRefs.add(ROLLBACK_HEAD);
+    await initiate(cookie);
+    await runRollbackWorker();
+    const unproven = await latestRollback();
+    expect(unproven?.state).toBe('open');
+    expect(unproven?.completeness).toBe('unknown');
+    expect(unproven?.completenessHeadSha).toBe(ROLLBACK_HEAD);
+    expect(unproven?.unverifiedFiles).toEqual(['login.tsx']);
+
+    const blocked = await rollbacks(cookie);
+    expect(blocked.data?.rollbacks[0]?.canRequestMerge).toBe(false);
+    expect(blocked.data?.rollbacks[0]?.eligibility?.reasons.map((item) => item.code)).toContain(
+      'rollback_incomplete',
+    );
+    expect((await requestRollbackMerge(cookie, unproven!.id, ROLLBACK_HEAD)).statusCode).toBe(409);
+
+    // Even a hand-built operation must not merge an unproven head.
+    const created = await harness.database
+      .insert(publicationMergeOperations)
+      .values({
+        organizationId: harness.organizationId,
+        repositoryId: harness.repositoryId,
+        publicationId: harness.publicationId,
+        kind: 'rollback',
+        rollbackRequestId: unproven!.id,
+        prNumber: 78,
+        sourceOwnerId: harness.owners.get('Xero-Blip')!.id,
+        requestedBy: harness.owners.get('IceLindesy666')!.id,
+        clientRequestId: randomUUID(),
+        expectedHeadSha: ROLLBACK_HEAD,
+        state: 'pending',
+      })
+      .returning();
+    await runMergeWorker();
+    const [refused] = await harness.database
+      .select()
+      .from(publicationMergeOperations)
+      .where(eq(publicationMergeOperations.id, created[0]!.id));
+    expect(refused?.state).toBe('failed');
+    expect(refused?.message).toContain('尚未证实');
+    expect(harness.publisher.rollbackMergeCalls).toHaveLength(0);
+
+    // Reading recovers: the same head can now be measured and merged.
+    harness.publisher.unreadableRefs.delete(ROLLBACK_HEAD);
+    await harness.database
+      .update(rollbackRequests)
+      .set({
+        updatedAt: new Date(Date.now() - 60_000),
+        completenessCheckedAt: new Date(Date.now() - 60_000),
+      })
+      .where(eq(rollbackRequests.publicationId, harness.publicationId));
+    await runRollbackWorker();
+    const recovered = await latestRollback();
+    expect(recovered?.completeness).toBe('complete');
+    expect(recovered?.unverifiedFiles).toEqual([]);
+    await harness.database
+      .delete(publicationMergeOperations)
+      .where(eq(publicationMergeOperations.publicationId, harness.publicationId));
+    const accepted = await requestRollbackMerge(cookie, recovered!.id, ROLLBACK_HEAD);
+    expect(accepted.statusCode).toBe(202);
+  });
+
+  it('never overwrites a pre-existing conflict branch it does not own', async () => {
+    harness.publisher.moveTip('login.tsx', 'header-pr\nbody\nfooter-later\n', 'later-edit');
+    harness.publisher.revertMode = 'conflict';
+    // A branch already exists with someone else's commit on it.
+    const foreignTip = '7'.repeat(40);
+    const cookie = harness.cookies.get('Rikkanary') ?? '';
+    const refused = await harness.publisher.createBranch('acme/widgets', 'placeholder', foreignTip);
+    expect(refused).toBe(true);
+
+    await initiate(cookie);
+    await runRollbackWorker();
+    const row = await latestRollback();
+    // The rollback request owns a branch whose name includes its own id, so a
+    // same-looking branch from anything else is never touched.
+    expect(row?.branch).toContain(row!.id.slice(0, 8));
+    const created = harness.publisher.createdBranches.filter((branch) =>
+      branch.includes(row!.id.slice(0, 8)),
+    );
+    expect(created.length).toBe(1);
+    expect(harness.publisher.updatedBranches).not.toContain('placeholder');
+    expect(harness.publisher.branchTips['placeholder']).toBe(foreignTip);
+  });
+
+  it('keeps a member-resolution commit that landed on the rollback branch before a retry', async () => {
+    harness.publisher.moveTip('login.tsx', 'header-pr\nbody\nfooter-later\n', 'later-edit');
+    harness.publisher.revertMode = 'conflict';
+    const cookie = harness.cookies.get('Rikkanary') ?? '';
+    await initiate(cookie);
+    await runRollbackWorker();
+    const row = await latestRollback();
+    const branch = row!.branch!;
+
+    // The member pushes a fix onto the rollback branch while the row is still
+    // creating; a retry must reuse that tip instead of force-resetting it.
+    const memberCommit = '6'.repeat(40);
+    harness.publisher.branchTips[branch] = memberCommit;
+    harness.publisher.adoptableBranch = branch;
+    harness.publisher.contents[memberCommit] = {
+      'login.tsx': 'header-old\nbody\nfooter-later\n',
+      'readme.md': 'r2\n',
+      'later.ts': 'later1\n',
+    };
+    harness.publisher.contents[ROLLBACK_HEAD] = { ...harness.publisher.contents[memberCommit] };
+
+    // The original attempt lost GitHub's response: the branch exists, but the row
+    // never recorded a PR. The retry must re-use the ref without force-resetting it.
+    await harness.database
+      .update(rollbackRequests)
+      .set({
+        state: 'creating',
+        prNumber: null,
+        prId: null,
+        prHeadSha: null,
+        updatedAt: new Date(Date.now() - 60_000),
+      })
+      .where(eq(rollbackRequests.publicationId, harness.publicationId));
+    await runRollbackWorker();
+
+    expect(harness.publisher.branchTips[branch]).toBe(memberCommit);
+    expect(harness.publisher.updatedBranches).not.toContain(branch);
+    const after = await latestRollback();
+    expect(after?.prHeadSha).toBe(memberCommit);
+    expect(after?.branch).toBe(branch);
   });
 
   it('refuses a rollback once the PR was already rolled back', async () => {

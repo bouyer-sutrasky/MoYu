@@ -89,6 +89,11 @@ export const rollbackSummarySchema = z.object({
   completenessCheckedAt: isoTimestampSchema.nullable(),
   /** Public file paths the reverse application has not restored yet. */
   missingFiles: z.array(z.string()),
+  /**
+   * Public file paths whose restoration could not be proven (unreadable content).
+   * The UI lists them so a member knows the block is about missing evidence.
+   */
+  unverifiedFiles: z.array(z.string()),
   /** Public file paths touched both by the PR and by later commits. */
   conflictFiles: z.array(z.string()),
   /** True when this rollback's merge operation is live or the PR is open. */

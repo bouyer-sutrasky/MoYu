@@ -246,6 +246,13 @@
       "when": 1796541151101,
       "tag": "0034_rollback_merge_link",
       "breakpoints": true
+    },
+    {
+      "idx": 35,
+      "version": "7",
+      "when": 1796541153101,
+      "tag": "0035_rollback_completeness_head",
+      "breakpoints": true
     }
   ]
 }

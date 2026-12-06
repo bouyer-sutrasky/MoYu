@@ -1479,6 +1479,19 @@ export async function requestRollbackMerge(
     const detail = assessed.eligibility.reasons.map((item) => item.message).join('；');
     throw ApiProblem.conflict(`当前回滚版本不能合并：${detail}`);
   }
+  // The reverse application must be proven complete for exactly this head. The
+  // button already reflects this, but a direct API call must not bypass it.
+  if (
+    rollback.completeness !== 'complete' ||
+    rollback.completenessHeadSha === null ||
+    rollback.completenessHeadSha !== input.headSha
+  ) {
+    throw ApiProblem.conflict(
+      rollback.completeness === 'partial'
+        ? '回滚只恢复了一部分文件；请先在回滚分支补齐被撤销的改动，再请求合并。'
+        : '这个 head 的撤销完整性尚未证实；请刷新或让 Superagent 核对后再请求合并。',
+    );
+  }
 
   const operation = await insertOrReuseOperation(database, {
     publication,
@@ -1960,15 +1973,27 @@ async function verifyAndMerge(
   // claim a rollback while part of the change is still on the branch.
   if (isRollbackOperation(operation)) {
     const [rollback] = await database
-      .select({ completeness: rollbackRequests.completeness })
+      .select({
+        completeness: rollbackRequests.completeness,
+        completenessHeadSha: rollbackRequests.completenessHeadSha,
+      })
       .from(rollbackRequests)
       .where(eq(rollbackRequests.id, operation.rollbackRequestId!))
       .limit(1);
-    if (rollback?.completeness === 'partial') {
+    // The worker re-checks the same condition as the button, on the same head the
+    // operation was approved for. An unproven or stale measurement is refused, not
+    // only a known-partial one.
+    const proven =
+      rollback?.completeness === 'complete' &&
+      rollback.completenessHeadSha !== null &&
+      rollback.completenessHeadSha === operation.expectedHeadSha;
+    if (!proven) {
       await failOperation(
         database,
         context,
-        '回滚只恢复了部分文件；机器人拒绝合并。请先在回滚分支补齐被撤销的改动。',
+        rollback?.completeness === 'partial'
+          ? '回滚只恢复了部分文件；机器人拒绝合并。请先在回滚分支补齐被撤销的改动。'
+          : '这个 head 的撤销完整性尚未证实；机器人拒绝合并。请刷新后重新请求。',
       );
       return;
     }

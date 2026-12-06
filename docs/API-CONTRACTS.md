@@ -173,6 +173,14 @@ PR 返回 409，且不会改变第一条 PR 的已有（含失败）操作。重
 | POST /api/v1/organizations/:id/activity/:activityId/rollbacks/:rollbackId/merge | `{clientRequestId, headSha}` | 仅组织成员。回滚 PR 走阶段 4 完全相同的资格判断（必需 CI、SHA 绑定、审批、冲突、分支规则、merge queue），不满足时 409 且不创建操作；满足时创建 `kind='rollback'` 的操作，由同一 worker 以完整 head 请求 squash 合并。`headSha` 必须是回滚 PR 当前完整 head，不接受原 PR 的 SHA。 |
 | GET /api/v1/organizations/:id/activity/:activityId/recovery-guide | 无 | 仅组织成员。分别给出代码、数据库迁移、部署三类恢复说明；代码部分指向回滚 PR、分支与完整性；数据库部分读取原 squash 提交是否新增 `packages/db/migrations/*.sql`，读不到时明确写「无法确认」，不承诺可自动回退。 |
 
+撤销完整性按**实际 head** 判定并绑定：`completeness_head_sha` 记录测量针对的 head。每路径读取
+PR 前、squash 提交、目标 tip、回滚 head 四份内容，用 (squash, tip, pre) 的三路行合并结果判定
+`restored`/`not-restored`/`unknown`——因此「PR 改文件开头、后续提交改同一文件结尾」的**正确**
+回滚判为完整，而把整份文件退回旧内容的错误回滚判为不完整。任一路径读不到即整条 `unknown`。
+`complete` 只在该 head 上成立；head 变化立即重新测量，旧结果不再有效。`partial`/`unknown`/
+未绑定当前 head 一律禁用机器人合并（`rollback_incomplete`），按钮、直接 API 与 worker 三处
+一致；`unknown` 会按间隔重试测量，复核为 `complete` 后清除旧冲突并恢复可合并。
+
 回滚状态：`pending`（已接受，尚未创建）→ `creating`（正在调用 GitHub）→ `open`（回滚 PR 已存在）
 或 `conflict`（「需要处理冲突」）；`closed` 为回滚 PR 关闭未合入（保留历史，可重新发起）、
 `merged` 为回滚 PR 实际合入、`failed` 为创建失败。**只有 `merged` 才把原 PR 标为已回滚**；
@@ -187,7 +195,10 @@ PR 返回 409，且不会改变第一条 PR 的已有（含失败）操作。重
 
 真实 GitHub 行为（2026-12-06 在独立测试仓库实测）：`revertPullRequest` 是真实 git 合并，
 无冲突时由 GitHub 创建 `revert-<n>-<branch>` 分支与 PR；冲突时返回
-`GraphQL: Merge conflict (revertPullRequest)`，此时服务端自建 `<revert-branch>-conflict` 分支。
+`GraphQL: Merge conflict (revertPullRequest)`，此时服务端自建分支，分支名为
+`<revert-branch>-conflict-<rollback-id 前 8 位>`——名字带发起请求 id，两次回滚不会共用同一个 ref。
+重试时若该 ref 已存在：只有 tip 等于本次记录的 base commit（上次只写了起点）才推进；tip 是
+成员已推送的解冲突提交或任何其他提交时，**保留原 tip** 并让 PR 指向它，永不强推覆盖。
 `revertPullRequest` 返回的 `id` 是 GraphQL node id，数字 ID 取 `databaseId`；丢失响应后按
 `revert-<n>-<branch>` 查找已有 PR 并认领，避免一次回滚产生两个 PR。
 

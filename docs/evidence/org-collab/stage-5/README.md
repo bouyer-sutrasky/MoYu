@@ -18,6 +18,8 @@
 - 覆盖：A 合并 → 无关改动 B 合并 → 第三名成员发起 A 的回滚 → 重复请求复用同一回滚 →
   回滚 CI 失败拦截（含直接 API 拒绝）→ 修复后成员请求合并 → 回滚 PR 真实合入 →
   原 PR 才标记已回滚、原 squash SHA 不变 → 在 `main` 上断言 A 的文件已撤销、B 的文件仍在。
+  同文件场景：先合并共享文件，再让 C 改文件开头、D 改同一文件结尾，回滚 C 后断言 D 的改动
+  仍在、C 的改动已撤销，且完整性判定为 `complete`（`evidence.sameFile`）。
 - **限制**：本机没有 GitHub App 安装，publisher 用部署管理员 token 认证。真实 GitHub
   REST/GraphQL 调用与身份以外的链路都是真的；App 安装身份与 App-only 权限仍未验证。
 
@@ -35,8 +37,9 @@
   在 worktree 内 `pnpm install --frozen-lockfile && pnpm build`，再以
   `E2E_REPO_ROOT=/root/src/moyu-stage5-baseline` 运行；截图写入本目录。
 - `after-e2e-result.json` 的 `checks` 全为 `true`：回滚入口、创建回滚 PR、渲染回滚差异、
-  CI 失败禁用合并并拒绝直接调用、第二名成员合并回滚 PR、合并使用渲染的 head 与 App 安装
-  身份、移动端无横向溢出、冲突场景渲染「需要处理冲突」并提供 Superagent 协助。
+  CI 失败禁用合并并拒绝直接调用、**该 head 的完整性已证实**、第二名成员合并回滚 PR、
+  合并使用渲染的 head 与 App 安装身份、移动端无横向溢出、冲突场景渲染「需要处理冲突」
+  并提供 Superagent 协助。
 
 ### 对照截图（同一场景、同一视口、同一主题）
 

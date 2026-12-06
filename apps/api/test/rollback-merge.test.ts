@@ -1,8 +1,10 @@
 import { describe, expect, it } from 'vitest';
 
 import {
-  completenessOf,
+  judgeRestored,
+  mergeLines,
   mergeTrees,
+  summarizeVerdicts,
   sortedEntries,
   type TreeEntry,
   type TreeMap,
@@ -110,48 +112,140 @@ describe('three-way reverse application', () => {
   });
 });
 
-describe('rollback completeness', () => {
-  it('is complete when every source path matches its pre-PR state', () => {
-    const result = completenessOf({
-      expected: map(entry('login.tsx', 'before-pr')),
-      actual: map(entry('login.tsx', 'before-pr')),
-      sourcePaths: ['login.tsx'],
-    });
-    expect(result).toEqual({ completeness: 'complete', missingFiles: [] });
+/**
+ * Completeness is judged against the *correct* reverse application, not against
+ * the file's old bytes. These cases are the ones a review caught: a correct
+ * rollback that keeps a later edit must pass, and a wholesale revert that throws
+ * that edit away must fail.
+ */
+describe('rollback completeness per path', () => {
+  // The source PR edits the header; a later commit edits the footer of the same
+  // file. The regions are disjoint, so the correct rollback restores the old
+  // header and keeps the later footer — a byte-for-byte "restore" would drop it.
+  const pre = ['header-old', 'body-a', 'body-b', 'footer-old'].join('\n');
+  const post = ['header-pr', 'body-a', 'body-b', 'footer-old'].join('\n');
+  const tip = ['header-pr', 'body-a', 'body-b', 'footer-later'].join('\n');
+
+  it('accepts a correct rollback that keeps a non-adjacent later edit', () => {
+    const correct = ['header-old', 'body-a', 'body-b', 'footer-later'].join('\n');
+    expect(judgeRestored({ pre, post, tip, head: correct })).toBe('restored');
   });
 
-  it('is partial when a restored file still has the PR content', () => {
-    const result = completenessOf({
-      expected: map(entry('login.tsx', 'before-pr')),
-      actual: map(entry('login.tsx', 'pr-version')),
-      sourcePaths: ['login.tsx'],
-    });
-    expect(result).toEqual({ completeness: 'partial', missingFiles: ['login.tsx'] });
+  it('stays conservative when the two edits are adjacent with no anchor between them', () => {
+    // Adjacent lines leave no unchanged line to anchor on, so this is a real
+    // conflict region: the result is never claimed as a proven restore. Being
+    // conservative here is what stops a silent loss; a person resolves it.
+    const nearPre = ['a-old', 'b-old', 'c'].join('\n');
+    const nearPost = ['a-pr', 'b-old', 'c'].join('\n');
+    const nearTip = ['a-pr', 'b-later', 'c'].join('\n');
+    const nearCorrect = ['a-old', 'b-later', 'c'].join('\n');
+    expect(judgeRestored({ pre: nearPre, post: nearPost, tip: nearTip, head: nearCorrect })).toBe(
+      'not-restored',
+    );
+    // Crucially, dropping the later edit is refused for the same reason.
+    expect(judgeRestored({ pre: nearPre, post: nearPost, tip: nearTip, head: nearPre })).toBe(
+      'not-restored',
+    );
   });
 
-  it('requires a file added by the PR to be gone', () => {
-    const stillThere = completenessOf({
-      expected: map(),
-      actual: map(entry('new.ts', 'added')),
-      sourcePaths: ['new.ts'],
-    });
-    expect(stillThere.completeness).toBe('partial');
-    expect(stillThere.missingFiles).toEqual(['new.ts']);
-
-    const removed = completenessOf({
-      expected: map(),
-      actual: map(),
-      sourcePaths: ['new.ts'],
-    });
-    expect(removed.completeness).toBe('complete');
+  it('rejects a wholesale revert that drops the later edit', () => {
+    expect(judgeRestored({ pre, post, tip, head: pre })).toBe('not-restored');
   });
 
-  it('treats a mode change as a different file', () => {
-    const result = completenessOf({
-      expected: map(entry('run.sh', 'blob1', '100755')),
-      actual: map(entry('run.sh', 'blob1', '100644')),
-      sourcePaths: ['run.sh'],
+  it('rejects a head that still contains the reverted change', () => {
+    expect(judgeRestored({ pre, post, tip, head: tip })).toBe('not-restored');
+  });
+
+  it('falls back to exact equality when the branch never moved', () => {
+    expect(judgeRestored({ pre, post, tip: post, head: pre })).toBe('restored');
+    expect(judgeRestored({ pre, post, tip: post, head: post })).toBe('not-restored');
+  });
+
+  it('requires a file added by the source PR to be gone', () => {
+    expect(judgeRestored({ pre: null, post: 'new\n', tip: 'new\n', head: null })).toBe('restored');
+    expect(judgeRestored({ pre: null, post: 'new\n', tip: 'new\n', head: 'new\n' })).toBe(
+      'not-restored',
+    );
+  });
+
+  it('cannot prove binary content line by line but still accepts an exact restore', () => {
+    expect(
+      judgeRestored({ pre: 'a\u0000b', post: 'a\u0000c', tip: 'a\u0000d', head: 'a\u0000b' }),
+    ).toBe('restored');
+    expect(
+      judgeRestored({ pre: 'a\u0000b', post: 'a\u0000c', tip: 'a\u0000d', head: 'a\u0000e' }),
+    ).toBe('unknown');
+  });
+
+  it('marks a conflicting same-region merge as not restored', () => {
+    const overlappingPre = ['x', 'y'].join('\n');
+    const overlappingPost = ['x', 'pr'].join('\n');
+    const overlappingTip = ['x', 'later'].join('\n');
+    expect(
+      judgeRestored({
+        pre: overlappingPre,
+        post: overlappingPost,
+        tip: overlappingTip,
+        head: overlappingPre,
+      }),
+    ).toBe('not-restored');
+  });
+});
+
+describe('line-level three-way merge', () => {
+  it('keeps one side per disjoint region', () => {
+    const merged = mergeLines(['a', 'b', 'c'], ['a', 'b', 'c2'], ['a2', 'b', 'c']);
+    expect(merged.conflict).toBe(false);
+    expect(merged.lines).toEqual(['a2', 'b', 'c2']);
+  });
+
+  it('reports a conflict when both sides change the same region', () => {
+    expect(mergeLines(['a', 'b'], ['a', 'ours'], ['a', 'theirs'])).toEqual({
+      lines: null,
+      conflict: true,
     });
-    expect(result.completeness).toBe('partial');
+  });
+
+  it('takes the only changed side', () => {
+    expect(mergeLines(['a', 'b'], ['a', 'b'], ['a2', 'b']).lines).toEqual(['a2', 'b']);
+    expect(mergeLines(['a', 'b'], ['a', 'b2'], ['a', 'b']).lines).toEqual(['a', 'b2']);
+  });
+
+  it('handles pure additions on either side', () => {
+    expect(mergeLines(['a'], ['a', 'ours'], ['a']).lines).toEqual(['a', 'ours']);
+    expect(mergeLines(['a'], ['a'], ['a', 'theirs']).lines).toEqual(['a', 'theirs']);
+  });
+});
+
+describe('aggregating per-path verdicts', () => {
+  it('treats any unproven path as unknown, never complete', () => {
+    expect(
+      summarizeVerdicts([
+        { path: 'a.ts', verdict: 'restored' },
+        { path: 'b.ts', verdict: 'unknown' },
+      ]),
+    ).toEqual({ completeness: 'unknown', missingFiles: [], unverifiedFiles: ['b.ts'] });
+  });
+
+  it('reports partial with the concrete missing files', () => {
+    expect(
+      summarizeVerdicts([
+        { path: 'a.ts', verdict: 'restored' },
+        { path: 'b.ts', verdict: 'not-restored' },
+        { path: 'c.ts', verdict: 'unknown' },
+      ]),
+    ).toEqual({
+      completeness: 'partial',
+      missingFiles: ['b.ts'],
+      unverifiedFiles: ['c.ts'],
+    });
+  });
+
+  it('is complete only when every path is proven', () => {
+    expect(summarizeVerdicts([{ path: 'a.ts', verdict: 'restored' }])).toEqual({
+      completeness: 'complete',
+      missingFiles: [],
+      unverifiedFiles: [],
+    });
   });
 });

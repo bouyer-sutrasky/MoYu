@@ -71,9 +71,17 @@ export const rollbackRequests = pgTable(
     prState: text('pr_state'),
     /** File-level completeness of the reverse application. */
     completeness: text('completeness').notNull().default('unknown'),
+    /**
+     * The rollback head this measurement belongs to. A new commit on the rollback
+     * branch invalidates the old result, so the merge gate compares this with the
+     * head a member reviewed instead of trusting a stale value.
+     */
+    completenessHeadSha: text('completeness_head_sha'),
     completenessCheckedAt: timestamp('completeness_checked_at', { withTimezone: true }),
     /** Files the reverse application has not (yet) restored. Public paths only. */
     missingFiles: jsonb('missing_files').$type<string[]>().notNull().default([]),
+    /** Source paths whose restoration could not be proven (unreadable content). */
+    unverifiedFiles: jsonb('unverified_files').$type<string[]>().notNull().default([]),
     /** Candidate conflict files: source files also touched after the squash commit. */
     conflictFiles: jsonb('conflict_files').$type<string[]>().notNull().default([]),
     /** Private follow-up task asking Superagent to resolve a conflict on the branch. */

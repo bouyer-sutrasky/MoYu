@@ -361,6 +361,15 @@ export function TeamActivityRollback({
             <p className={styles.note}>回滚 PR 已关闭且未合入。该记录已保留；可以重新发起回滚。</p>
           ) : null}
 
+          {latest.unverifiedFiles.length > 0 ? (
+            <p className={styles.note} data-unverified>
+              无法证实以下文件已撤销（读取失败或内容无法逐行判定）；复核通过前合并保持禁用：
+              {latest.unverifiedFiles.map((path) => (
+                <code key={path}>{path}</code>
+              ))}
+            </p>
+          ) : null}
+
           {latest.message ? <p className={styles.note}>{latest.message}</p> : null}
 
           {latest.pullRequest && latest.state !== 'merged' && latest.state !== 'closed' ? (
