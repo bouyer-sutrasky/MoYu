@@ -1685,8 +1685,9 @@ async function awaitMergedAudit(
   facts: GitHubPullRequestDetail | GitHubPullRequestQueueState,
 ): Promise<void> {
   await markOperation(database, context.operation.id, context.leaseToken, {
+    // The audit-pending state is not a queue wait: never invent enqueue
+    // evidence for a plain squash merge that GitHub never queued.
     state: 'enqueued',
-    enqueuedAt: context.operation.enqueuedAt ?? new Date(),
     message: 'GitHub 已确认该 PR 合入；正在重试读取实际提交、合入时间与执行者，之后会完成审计。',
     response: {
       remoteMerged: true,

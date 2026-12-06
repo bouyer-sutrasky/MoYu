@@ -1825,6 +1825,9 @@ describe('shared PR review and merge', () => {
     const listed = await review(cookie);
     expect(listed.data?.operation?.state).toBe('enqueued');
     expect(listed.data?.operation?.confirmingMerge).toBe(true);
+    // A plain squash merge was never queued: no enqueue evidence or event.
+    expect(listed.data?.operation?.enqueued).toBe(false);
+    expect(listed.data?.timeline.some((entry) => entry.kind === 'enqueued')).toBe(false);
 
     // Finishing the audit clears the backfill flag while keeping the merged state.
     harness.publisher.merged = true;
@@ -1845,6 +1848,8 @@ describe('shared PR review and merge', () => {
     expect(done.data?.operation?.state).toBe('merged');
     expect(done.data?.operation?.confirmingMerge).toBe(false);
     expect(done.data?.operation?.mergedSha).toBe(MERGED_SHA);
+    expect(done.data?.operation?.enqueued).toBe(false);
+    expect(done.data?.timeline.some((entry) => entry.kind === 'enqueued')).toBe(false);
 
     // A genuine queue wait is not marked as a confirmed merge.
     harness.publisher.reset();
@@ -1864,6 +1869,9 @@ describe('shared PR review and merge', () => {
     const queued = await review(cookie);
     expect(queued.data?.operation?.state).toBe('enqueued');
     expect(queued.data?.operation?.confirmingMerge).toBe(false);
+    // A real queue wait keeps the enqueue evidence and timeline event.
+    expect(queued.data?.operation?.enqueued).toBe(true);
+    expect(queued.data?.timeline.some((entry) => entry.kind === 'enqueued')).toBe(true);
   });
 
   it('rejects a direct call for a non-member and for another organisation', async () => {

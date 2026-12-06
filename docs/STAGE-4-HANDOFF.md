@@ -133,6 +133,11 @@ psql "$DATABASE_URL" -v ON_ERROR_STOP=1 \
   queue 各验证一次；用真实 PR 复核 GitHub 合并作者与落地 SHA。
 - 真实设备 Passkey 未在本阶段新增；沿用阶段 1 的既有验收。
 
+## 第十一轮复审返修
+
+- `awaitMergedAudit` 不再写入 `enqueuedAt`；普通 squash 补读期间与完成后都没有
+  `enqueued: true` 或「已加入合并队列」事件，真实队列入队仍保留该事件与时间。
+
 ## 第十轮复审返修
 
 - `confirmingMerge` 只在 `enqueued` 且存在远端确认记录时为 true；进入 `merged`/`superseded`
