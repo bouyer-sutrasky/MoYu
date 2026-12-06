@@ -21,6 +21,7 @@ let pageCount = 6;
 let checkRunsPageMode: 'passed' | 'failed' | 'error' = 'passed';
 let statusesPageMode: 'passed' | 'failed' | 'error' = 'passed';
 let reviewsPageMode: 'approved' | 'error' = 'approved';
+let rulesPageTwo404 = false;
 
 function issueRow(input: { id: number; number: number; body: string; createdAt: string }) {
   return {
@@ -75,6 +76,11 @@ beforeAll(async () => {
     }
     if (url.pathname === '/repos/acme/widgets/rules/branches/main') {
       const page = Number(url.searchParams.get('page') ?? '1');
+      if (page === 2 && rulesPageTwo404) {
+        response.statusCode = 404;
+        response.end(JSON.stringify({ message: 'rule page not found' }));
+        return;
+      }
       response.setHeader(
         'link',
         page === 1
@@ -392,5 +398,15 @@ describe('paginated checks, statuses and reviews', () => {
     await expect(publisherFor().listPullRequestReviews!('acme/widgets', 77)).rejects.toBeInstanceOf(
       GitHubPublishError,
     );
+  });
+});
+
+describe('branch-rule pagination failures', () => {
+  it('does not treat a later-page 404 as no rulesets', async () => {
+    rulesPageTwo404 = true;
+    await expect(
+      publisherFor().getBranchProtection!('acme/widgets', 'main'),
+    ).rejects.toBeInstanceOf(GitHubPublishError);
+    rulesPageTwo404 = false;
   });
 });

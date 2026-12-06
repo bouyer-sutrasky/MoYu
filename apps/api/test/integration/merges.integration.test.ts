@@ -113,6 +113,7 @@ class FakeMergePublisher implements GitHubMergePublisher {
   detailUnavailableOnRead: number | null = null;
   mergedByLogin: string | null = 'moyu-publisher[bot]';
   mergedById: number | null = 9001;
+  mergedAt: string | null = '2026-12-05T10:30:00.000Z';
   enqueueCalls = 0;
   private queueStateGate: Promise<void> | null = null;
   private releaseQueueGate: (() => void) | null = null;
@@ -178,6 +179,7 @@ class FakeMergePublisher implements GitHubMergePublisher {
     this.detailUnavailableOnRead = null;
     this.mergedByLogin = 'moyu-publisher[bot]';
     this.mergedById = 9001;
+    this.mergedAt = '2026-12-05T10:30:00.000Z';
     this.enqueueCalls = 0;
     this.mergeShas = [];
     this.releaseNextMerge();
@@ -370,7 +372,7 @@ class FakeMergePublisher implements GitHubMergePublisher {
       mergeable: this.mergeable,
       mergeStateStatus: this.mergeStateStatus,
       createdAt: '2026-12-05T09:55:00.000Z',
-      mergedAt: this.merged ? '2026-12-05T10:30:00.000Z' : null,
+      mergedAt: this.merged ? this.mergedAt : null,
       mergeCommitSha: this.mergedSha,
       mergedByLogin: this.merged ? this.mergedByLogin : null,
       mergedById: this.merged ? this.mergedById : null,
@@ -641,6 +643,23 @@ describe('shared PR review and merge', () => {
     );
     expect(unreadable.data?.permissions.missing.length).toBeGreaterThan(0);
     expect((await requestMerge(cookie, { headSha: HEAD_A })).statusCode).toBe(409);
+
+    // A rule page failing after the first successful page also blocks the worker.
+    harness.publisher.reset();
+    expect((await requestMerge(cookie, { headSha: HEAD_A })).statusCode).toBe(202);
+    harness.publisher.protectionError = new GitHubPublishError('HTTP 404', {
+      status: 404,
+      retryable: false,
+    });
+    await waitFor(async () => {
+      await processPublicationMergeOperations(
+        { config: harness.config, database: harness.database, publisher: harness.publisher },
+        logger,
+      );
+      const [row] = await operations();
+      return row?.state === 'failed';
+    });
+    expect(harness.publisher.mergeCalls).toHaveLength(0);
   });
 
   it('merges exactly the head the member saw and records the audit fields', async () => {
@@ -1446,6 +1465,110 @@ describe('shared PR review and merge', () => {
       );
       const [row] = await operations();
       return row?.state === 'failed';
+    });
+    expect(harness.publisher.mergeCalls).toHaveLength(0);
+  });
+
+  it('keeps a successful squash PUT retryable when the first PR detail read fails', async () => {
+    const cookie = harness.cookies.get('Rikkanary') ?? '';
+    expect((await requestMerge(cookie, { headSha: HEAD_A })).statusCode).toBe(202);
+    harness.publisher.detailUnavailableOnRead = harness.publisher.detailReads + 2;
+    await processPublicationMergeOperations(
+      { config: harness.config, database: harness.database, publisher: harness.publisher },
+      logger,
+    );
+    const [pending] = await operations();
+    expect(pending?.state).toBe('enqueued');
+    expect(pending?.message).toContain('重试读取');
+    expect(pending?.mergedSha).toBeNull();
+    expect(harness.publisher.mergeCalls).toHaveLength(1);
+
+    await harness.database
+      .update(publicationMergeOperations)
+      .set({ lastCheckedAt: new Date(Date.now() - 10_000) })
+      .where(eq(publicationMergeOperations.id, pending!.id));
+    await waitFor(async () => {
+      await processPublicationMergeOperations(
+        { config: harness.config, database: harness.database, publisher: harness.publisher },
+        logger,
+      );
+      const [row] = await operations();
+      return row?.state === 'merged';
+    });
+    const [merged] = await operations();
+    expect(merged?.mergedSha).toBe(MERGED_SHA);
+    expect(merged?.executionLogin).toBe('moyu-publisher[bot]');
+    expect(merged?.executionId).toBe(9001);
+    expect(await harness.database.select().from(publicationMergeOperations)).toHaveLength(1);
+  });
+
+  it('does not finalize a merge without the actor id or merge time', async () => {
+    const cookie = harness.cookies.get('Rikkanary') ?? '';
+    expect((await requestMerge(cookie, { headSha: HEAD_A })).statusCode).toBe(202);
+    harness.publisher.mergedById = null;
+    await processPublicationMergeOperations(
+      { config: harness.config, database: harness.database, publisher: harness.publisher },
+      logger,
+    );
+    let [row] = await operations();
+    expect(row?.state).toBe('enqueued');
+    expect(row?.executionId).toBeNull();
+
+    harness.publisher.mergedById = 4242;
+    harness.publisher.mergedAt = null;
+    await harness.database
+      .update(publicationMergeOperations)
+      .set({ lastCheckedAt: new Date(Date.now() - 10_000) })
+      .where(eq(publicationMergeOperations.id, row!.id));
+    await processPublicationMergeOperations(
+      { config: harness.config, database: harness.database, publisher: harness.publisher },
+      logger,
+    );
+    [row] = await operations();
+    expect(row?.state).toBe('enqueued');
+
+    harness.publisher.mergedAt = '2026-12-05T10:30:00.000Z';
+    await harness.database
+      .update(publicationMergeOperations)
+      .set({ lastCheckedAt: new Date(Date.now() - 10_000) })
+      .where(eq(publicationMergeOperations.id, row!.id));
+    await waitFor(async () => {
+      await processPublicationMergeOperations(
+        { config: harness.config, database: harness.database, publisher: harness.publisher },
+        logger,
+      );
+      const [current] = await operations();
+      return current?.state === 'merged';
+    });
+    expect(harness.publisher.mergeCalls).toHaveLength(1);
+  });
+
+  it('does not re-merge when an already merged PR lacks final audit fields', async () => {
+    const cookie = harness.cookies.get('Rikkanary') ?? '';
+    expect((await requestMerge(cookie, { headSha: HEAD_A })).statusCode).toBe(202);
+    harness.publisher.merged = true;
+    harness.publisher.mergedSha = MERGED_SHA;
+    harness.publisher.mergedById = null;
+    await processPublicationMergeOperations(
+      { config: harness.config, database: harness.database, publisher: harness.publisher },
+      logger,
+    );
+    const [row] = await operations();
+    expect(row?.state).toBe('enqueued');
+    expect(harness.publisher.mergeCalls).toHaveLength(0);
+
+    harness.publisher.mergedById = 42;
+    await harness.database
+      .update(publicationMergeOperations)
+      .set({ lastCheckedAt: new Date(Date.now() - 10_000) })
+      .where(eq(publicationMergeOperations.id, row!.id));
+    await waitFor(async () => {
+      await processPublicationMergeOperations(
+        { config: harness.config, database: harness.database, publisher: harness.publisher },
+        logger,
+      );
+      const [current] = await operations();
+      return current?.state === 'merged';
     });
     expect(harness.publisher.mergeCalls).toHaveLength(0);
   });

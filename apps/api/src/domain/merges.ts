@@ -1578,6 +1578,48 @@ async function markMerged(
   });
 }
 
+/** The final remote facts required before a merge can become the audit base. */
+function completeMergedDetail(
+  detail: GitHubPullRequestDetail | null,
+  expectedHead: string,
+): boolean {
+  return (
+    detail !== null &&
+    detail.headSha === expectedHead &&
+    detail.state === 'merged' &&
+    detail.mergeCommitSha !== null &&
+    detail.mergedAt !== null &&
+    detail.mergedByLogin !== null &&
+    detail.mergedById !== null
+  );
+}
+
+/**
+ * GitHub has confirmed the merge, but the final PR facts are incomplete.
+ * Persist the confirmed fact in a retryable state. `pollEnqueued` only reads
+ * remote state; it never calls the merge API, so this cannot merge twice.
+ */
+async function awaitMergedAudit(
+  database: Database,
+  context: ProcessContext,
+  facts: GitHubPullRequestDetail | GitHubPullRequestQueueState,
+): Promise<void> {
+  await markOperation(database, context.operation.id, context.leaseToken, {
+    state: 'enqueued',
+    enqueuedAt: context.operation.enqueuedAt ?? new Date(),
+    message: 'GitHub 已确认该 PR 合入；正在重试读取实际提交、合入时间与执行者，之后会完成审计。',
+    response: {
+      remoteMerged: true,
+      headSha: facts.headSha,
+      mergeCommitSha: facts.mergeCommitSha,
+      mergedAt: facts.mergedAt,
+    },
+    lastCheckedAt: new Date(),
+    leaseToken: null,
+    leaseExpiresAt: null,
+  });
+}
+
 async function failOperation(
   database: Database,
   context: ProcessContext,
@@ -1661,7 +1703,13 @@ async function verifyAndMerge(
     return;
   }
   if (pull.state === 'merged') {
-    await markMerged(database, context, pull, operation.mergedSha, publisher.label);
+    if (completeMergedDetail(pull, operation.expectedHeadSha)) {
+      await markMerged(database, context, pull, operation.mergedSha, publisher.label, {
+        fallbackIdentity: false,
+      });
+    } else {
+      await awaitMergedAudit(database, context, pull);
+    }
     return;
   }
   if (pull.state !== 'open') {
@@ -1824,7 +1872,7 @@ async function verifyAndMerge(
             );
             return;
           }
-          if (final?.state === 'merged' && final.mergeCommitSha && final.mergedByLogin) {
+          if (final && completeMergedDetail(final, operation.expectedHeadSha)) {
             await markMerged(database, context, final, operation.mergedSha, publisher.label, {
               fallbackIdentity: false,
             });
@@ -1938,7 +1986,13 @@ async function verifyAndMerge(
         return;
       }
       if (after.state === 'merged') {
-        await markMerged(database, context, after, operation.mergedSha, publisher.label);
+        if (completeMergedDetail(after, operation.expectedHeadSha)) {
+          await markMerged(database, context, after, operation.mergedSha, publisher.label, {
+            fallbackIdentity: false,
+          });
+        } else {
+          await awaitMergedAudit(database, context, after);
+        }
         return;
       }
     }
@@ -1970,30 +2024,32 @@ async function verifyAndMerge(
   } catch {
     after = null;
   }
-  const mergedPull: GitHubPullRequestDetail =
-    after && after.headSha === operation.expectedHeadSha && after.state === 'merged'
-      ? after
-      : {
-          ...pull,
-          state: 'merged',
-          mergeCommitSha: result.sha ?? pull.mergeCommitSha,
-          mergedAt: after?.mergedAt ?? new Date().toISOString(),
-          mergedByLogin: after?.mergedByLogin ?? null,
-          mergedById: after?.mergedById ?? null,
-        };
-  const marked = await markMerged(database, context, mergedPull, result.sha, publisher.label);
-  if (marked) {
-    logger.info(
-      {
-        event: 'publication.merge_completed',
-        publicationId: publication.id,
-        prNumber: operation.prNumber,
-        expectedHeadSha: operation.expectedHeadSha,
-        mergedSha: mergedPull.mergeCommitSha ?? result.sha,
-      },
-      'member-requested merge completed',
-    );
+  if (after && completeMergedDetail(after, operation.expectedHeadSha)) {
+    const marked = await markMerged(database, context, after, result.sha, publisher.label, {
+      fallbackIdentity: false,
+    });
+    if (marked) {
+      logger.info(
+        {
+          event: 'publication.merge_completed',
+          publicationId: publication.id,
+          prNumber: operation.prNumber,
+          expectedHeadSha: operation.expectedHeadSha,
+          mergedSha: after.mergeCommitSha ?? result.sha,
+        },
+        'member-requested merge completed',
+      );
+    }
+    return;
   }
+  await awaitMergedAudit(database, context, {
+    ...pull,
+    state: 'merged',
+    mergeCommitSha: after?.mergeCommitSha ?? result.sha ?? pull.mergeCommitSha,
+    mergedAt: after?.mergedAt ?? null,
+    mergedByLogin: after?.mergedByLogin ?? null,
+    mergedById: after?.mergedById ?? null,
+  });
 }
 
 function queueMessage(entry: GitHubMergeQueueEntry | null): string {
@@ -2074,7 +2130,7 @@ async function pollEnqueued(
       );
       return;
     }
-    if (detail?.state === 'merged' && detail.mergeCommitSha && detail.mergedByLogin) {
+    if (detail && completeMergedDetail(detail, operation.expectedHeadSha)) {
       await markMerged(database, context, detail, operation.mergedSha, publisher.label, {
         fallbackIdentity: false,
       });

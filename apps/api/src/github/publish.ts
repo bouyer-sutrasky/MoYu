@@ -966,11 +966,40 @@ class AppGitHubPublisher implements GitHubMergePublisher {
     fullName: string,
     branch: string,
     token: string,
-  ): Promise<unknown[]> {
-    return this.requestPages<unknown>(
-      `/repos/${fullName}/rules/branches/${encodeURIComponent(branch)}?per_page=100`,
-      token,
-    );
+  ): Promise<unknown[] | null> {
+    let next = `/repos/${fullName}/rules/branches/${encodeURIComponent(branch)}?per_page=100`;
+    const rules: unknown[] = [];
+    for (let page = 0; page < 100 && next; page += 1) {
+      let result;
+      try {
+        result = await this.request<unknown>(next, { token });
+      } catch (error) {
+        // Only the first request can mean "this branch has no rulesets". A
+        // later page failing means the known rules are incomplete; propagate
+        // the error so the caller stays disabled.
+        if (page === 0 && error instanceof GitHubPublishError && error.options.status === 404) {
+          return null;
+        }
+        throw error;
+      }
+      if (!Array.isArray(result.data)) {
+        throw new GitHubPublishError('GitHub returned an incomplete rules page', {
+          status: null,
+          retryable: true,
+        });
+      }
+      rules.push(...result.data);
+      const link = result.headers.get('link') ?? '';
+      const match = /<([^>]+)>;\s*rel="next"/.exec(link);
+      next = match?.[1]?.replace(this.config.githubApiBaseUrl, '') ?? '';
+    }
+    if (next) {
+      throw new GitHubPublishError('GitHub rules pagination did not complete', {
+        status: null,
+        retryable: true,
+      });
+    }
+    return rules;
   }
 
   /**
@@ -1003,11 +1032,10 @@ class AppGitHubPublisher implements GitHubMergePublisher {
       throw classicResult.reason;
     }
     if (rulesResult.status === 'fulfilled') {
-      ruleset = parseBranchRules(rulesResult.value);
-    } else if (
-      !(rulesResult.reason instanceof GitHubPublishError) ||
-      rulesResult.reason.options.status !== 404
-    ) {
+      ruleset = rulesResult.value === null ? null : parseBranchRules(rulesResult.value);
+    } else {
+      // getBranchRules already maps a first-request 404 to null; any rejection
+      // here means an incomplete read, including a later-page 404.
       throw rulesResult.reason;
     }
     return mergeBranchProtections(classic, ruleset);

@@ -112,7 +112,8 @@ Web 缓存的隔离：草稿、附件草稿、通知去重与活动已读标记�
   每项检查保留 `ruleSource`（`classic`/`ruleset`）。任一来源不可读、未配置必需检查、
   尚未上报、运行中、失败或无法确认时禁用并返回原因。
 - Check Runs、Commit Statuses 和 PR reviews 都遍历分页；任一页读取失败或分页未走完时保持
-  禁用，不把第一页当作完整结果。检查结论接受 GitHub 认可的成功状态（`success`、`skipped`、
+  禁用，不把第一页当作完整结果。ruleset 首请求 404 表示无规则；首请求成功后的后续页 404
+  属于不完整读取，必须报错并保持禁用。检查结论接受 GitHub 认可的成功状态（`success`、`skipped`、
   `neutral`）。同名 Check Run
   以最新 run（GitHub run id，re-run 产生新 id）为准：旧成功不会满足新的 queued/in-progress
   rerun。规则未限定 App 时，同名 Check Run 与 commit status 同时存在则两者都必须通过；
