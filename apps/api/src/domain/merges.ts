@@ -630,7 +630,10 @@ function operationToContract(
     mergedSha: row.mergedSha,
     message: row.message,
     enqueued: row.enqueuedAt !== null,
-    confirmingMerge: hasConfirmedRemoteMerge(row),
+    // Only the retryable enqueued state means "merged upstream, audit pending".
+    // The confirmed record is retained in `response` for the audit trail, but a
+    // terminal state must never keep showing the backfill label.
+    confirmingMerge: row.state === 'enqueued' && hasConfirmedRemoteMerge(row),
     createdAt: row.createdAt.toISOString(),
     updatedAt: row.updatedAt.toISOString(),
     mergedAt: row.mergedAt?.toISOString() ?? null,

@@ -1781,6 +1781,39 @@ describe('shared PR review and merge', () => {
     expect(harness.publisher.mergeCalls).toHaveLength(1);
   });
 
+  it('does not keep the backfill label after a confirmed merge becomes superseded', async () => {
+    const cookie = harness.cookies.get('Rikkanary') ?? '';
+    expect((await requestMerge(cookie, { headSha: HEAD_A })).statusCode).toBe(202);
+    harness.publisher.detailUnavailableOnRead = harness.publisher.detailReads + 2;
+    await processPublicationMergeOperations(
+      { config: harness.config, database: harness.database, publisher: harness.publisher },
+      logger,
+    );
+    const [pending] = await operations();
+    expect(pending?.state).toBe('enqueued');
+    expect((await review(cookie)).data?.operation?.confirmingMerge).toBe(true);
+
+    // The next read is consistent evidence that another head merged instead.
+    harness.publisher.merged = true;
+    harness.publisher.headSha = HEAD_B;
+    harness.publisher.mergedSha = 'f'.repeat(40);
+    await harness.database
+      .update(publicationMergeOperations)
+      .set({ lastCheckedAt: new Date(Date.now() - 10_000) })
+      .where(eq(publicationMergeOperations.id, pending!.id));
+    await waitFor(async () => {
+      await processPublicationMergeOperations(
+        { config: harness.config, database: harness.database, publisher: harness.publisher },
+        logger,
+      );
+      const [row] = await operations();
+      return row?.state === 'superseded';
+    });
+    const listed = await review(cookie);
+    expect(listed.data?.operation?.state).toBe('superseded');
+    expect(listed.data?.operation?.confirmingMerge).toBe(false);
+  });
+
   it('marks a confirmed merge as confirming rather than queued for both merge paths', async () => {
     const cookie = harness.cookies.get('Rikkanary') ?? '';
     expect((await requestMerge(cookie, { headSha: HEAD_A })).statusCode).toBe(202);
@@ -1792,6 +1825,26 @@ describe('shared PR review and merge', () => {
     const listed = await review(cookie);
     expect(listed.data?.operation?.state).toBe('enqueued');
     expect(listed.data?.operation?.confirmingMerge).toBe(true);
+
+    // Finishing the audit clears the backfill flag while keeping the merged state.
+    harness.publisher.merged = true;
+    harness.publisher.mergedSha = MERGED_SHA;
+    await harness.database
+      .update(publicationMergeOperations)
+      .set({ lastCheckedAt: new Date(Date.now() - 10_000) })
+      .where(eq(publicationMergeOperations.publicationId, harness.publicationId));
+    await waitFor(async () => {
+      await processPublicationMergeOperations(
+        { config: harness.config, database: harness.database, publisher: harness.publisher },
+        logger,
+      );
+      const [row] = await operations();
+      return row?.state === 'merged';
+    });
+    const done = await review(cookie);
+    expect(done.data?.operation?.state).toBe('merged');
+    expect(done.data?.operation?.confirmingMerge).toBe(false);
+    expect(done.data?.operation?.mergedSha).toBe(MERGED_SHA);
 
     // A genuine queue wait is not marked as a confirmed merge.
     harness.publisher.reset();
