@@ -233,6 +233,10 @@ function latestReviewsByUser(
   for (const review of reviews) {
     const key = review.login ?? `id:${review.userId ?? review.id}`;
     if (!review.login && review.userId === null) continue;
+    // Only an approval decision changes a reviewer's standing. A later plain
+    // comment leaves the previous APPROVED/CHANGES_REQUESTED in force, exactly
+    // like GitHub's reviewDecision.
+    if (review.state === 'COMMENTED' || review.state === 'PENDING') continue;
     if ((byUser.get(key)?.submittedAt ?? '') > (review.submittedAt ?? '')) continue;
     const stale =
       dismissStaleReviews &&
@@ -1594,7 +1598,53 @@ function completeMergedDetail(
   );
 }
 
+/** True when a prior attempt already persisted an authoritative remote merge. */
+function hasConfirmedRemoteMerge(operation: PublicationMergeOperation): boolean {
+  const response = operation.response;
+  if (typeof response !== 'object' || response === null) return false;
+  return (response as { remoteMerged?: unknown }).remoteMerged === true;
+}
+
+/** Backfills the audit only; it never re-reads or re-issues the merge. */
+async function backfillMergedAudit(
+  database: Database,
+  publisher: GitHubMergePublisher,
+  context: ProcessContext,
+): Promise<void> {
+  const { operation, repository } = context;
+  let detail: GitHubPullRequestDetail | null = null;
+  try {
+    detail = await publisher.getPullRequestDetail(repository.fullName, operation.prNumber);
+  } catch {
+    detail = null;
+  }
+  if (detail && detail.headSha !== operation.expectedHeadSha) {
+    await failOperation(
+      database,
+      context,
+      `PR 已更新为 ${detail.headSha.slice(0, 7)}；成员批准的 head ${operation.expectedHeadSha.slice(0, 7)} 未被合并。`,
+      'superseded',
+    );
+    return;
+  }
+  if (detail && completeMergedDetail(detail, operation.expectedHeadSha)) {
+    await markMerged(database, context, detail, operation.mergedSha, publisher.label, {
+      fallbackIdentity: false,
+    });
+    return;
+  }
+  await markOperation(database, operation.id, context.leaseToken, {
+    state: 'enqueued',
+    message: 'GitHub 已确认该 PR 合入；正在重试读取实际提交、合入时间与执行者，之后会完成审计。',
+    response: operation.response,
+    lastCheckedAt: new Date(),
+    leaseToken: null,
+    leaseExpiresAt: null,
+  });
+}
+
 /**
+ * GitHub has confirmed the merge, but the final PR facts are incomplete./**
  * GitHub has confirmed the merge, but the final PR facts are incomplete.
  * Persist the confirmed fact in a retryable state. `pollEnqueued` only reads
  * remote state; it never calls the merge API, so this cannot merge twice.
@@ -1878,20 +1928,7 @@ async function verifyAndMerge(
             });
             return;
           }
-          await markOperation(database, operation.id, context.leaseToken, {
-            state: 'enqueued',
-            enqueuedAt: operation.enqueuedAt ?? new Date(),
-            message:
-              'GitHub 已确认该 PR 合入；正在重试读取实际提交、时间与执行者，之后会完成审计。',
-            response: {
-              headSha: confirmed.headSha,
-              mergeCommitSha: confirmed.mergeCommitSha,
-              mergedAt: confirmed.mergedAt,
-            },
-            lastCheckedAt: new Date(),
-            leaseToken: null,
-            leaseExpiresAt: null,
-          });
+          await awaitMergedAudit(database, context, confirmed);
           return;
         }
         if (confirmed?.entry) {
@@ -2079,6 +2116,13 @@ async function pollEnqueued(
     return;
   }
 
+  // A remotely confirmed merge is one-way: a stale open/no-entry read must
+  // never turn it into dequeued, and only the audit backfill may complete it.
+  if (hasConfirmedRemoteMerge(operation)) {
+    await backfillMergedAudit(database, publisher, context);
+    return;
+  }
+
   if (queue.headSha !== operation.expectedHeadSha) {
     if (queue.state === 'merged') {
       let detail: GitHubPullRequestDetail | null = null;
@@ -2137,21 +2181,9 @@ async function pollEnqueued(
       return;
     }
     // The queue already reported merged, but the final PR facts (commit,
-    // timestamp, actor) are not readable yet. Keep retrying rather than
-    // inventing the actor or losing the merge.
-    await markOperation(database, operation.id, context.leaseToken, {
-      state: 'enqueued',
-      enqueuedAt: operation.enqueuedAt ?? new Date(),
-      message: 'GitHub 已确认该 PR 合入；正在重试读取实际提交、时间与执行者，之后会完成审计。',
-      response: {
-        headSha: queue.headSha,
-        mergeCommitSha: queue.mergeCommitSha,
-        mergedAt: queue.mergedAt,
-      },
-      lastCheckedAt: new Date(),
-      leaseToken: null,
-      leaseExpiresAt: null,
-    });
+    // timestamp, actor) are not readable yet. Persist the confirmed merge as a
+    // one-way fact so a later stale open/no-entry read cannot dequeue it.
+    await awaitMergedAudit(database, context, queue);
     return;
   }
 

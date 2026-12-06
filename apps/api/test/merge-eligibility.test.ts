@@ -309,6 +309,76 @@ describe('merge eligibility', () => {
     expect(codes(result)).toContain('approvals_missing');
   });
 
+  it('keeps an approval when the same reviewer later leaves a plain comment', () => {
+    const result = assess({
+      reviews: [
+        ...approval,
+        {
+          id: 2,
+          login: 'Rikkanary',
+          userId: 10,
+          state: 'COMMENTED',
+          submittedAt: '2026-12-05T10:20:00.000Z',
+          commitId: headSha,
+        },
+      ],
+    });
+    expect(result.eligibility.approvals.approved).toBe(1);
+    expect(result.eligibility.eligible).toBe(true);
+    expect(result.reviewers[0]?.state).toBe('approved');
+  });
+
+  it('keeps a change request when the reviewer only comments afterwards', () => {
+    const result = assess({
+      reviews: [
+        {
+          id: 1,
+          login: 'Rikkanary',
+          userId: 10,
+          state: 'CHANGES_REQUESTED',
+          submittedAt: '2026-12-05T10:10:00.000Z',
+          commitId: headSha,
+        },
+        {
+          id: 2,
+          login: 'Rikkanary',
+          userId: 10,
+          state: 'COMMENTED',
+          submittedAt: '2026-12-05T10:20:00.000Z',
+          commitId: headSha,
+        },
+      ],
+    });
+    expect(result.eligibility.approvals.approved).toBe(0);
+    expect(result.eligibility.eligible).toBe(false);
+    expect(result.reviewers[0]?.state).toBe('changes_requested');
+  });
+
+  it('lets a later approval or change request replace the previous decision', () => {
+    const result = assess({
+      reviews: [
+        {
+          id: 1,
+          login: 'Rikkanary',
+          userId: 10,
+          state: 'CHANGES_REQUESTED',
+          submittedAt: '2026-12-05T10:10:00.000Z',
+          commitId: headSha,
+        },
+        {
+          id: 2,
+          login: 'Rikkanary',
+          userId: 10,
+          state: 'APPROVED',
+          submittedAt: '2026-12-05T10:20:00.000Z',
+          commitId: headSha,
+        },
+      ],
+    });
+    expect(result.eligibility.approvals.approved).toBe(1);
+    expect(result.eligibility.eligible).toBe(true);
+  });
+
   it('does not count a stale approval when branch rules dismiss stale reviews', () => {
     const result = assess({
       protection: { ...protection, dismissStaleReviews: true },

@@ -1573,6 +1573,59 @@ describe('shared PR review and merge', () => {
     expect(harness.publisher.mergeCalls).toHaveLength(0);
   });
 
+  it('keeps a confirmed PUT merge from regressing to dequeued on a stale queue read', async () => {
+    const cookie = harness.cookies.get('Rikkanary') ?? '';
+    expect((await requestMerge(cookie, { headSha: HEAD_A })).statusCode).toBe(202);
+    // The squash PUT succeeds, but the first detail read after it fails.
+    harness.publisher.detailUnavailableOnRead = harness.publisher.detailReads + 2;
+    await processPublicationMergeOperations(
+      { config: harness.config, database: harness.database, publisher: harness.publisher },
+      logger,
+    );
+    let [row] = await operations();
+    expect(row?.state).toBe('enqueued');
+    expect(row?.mergedSha).toBeNull();
+    expect(harness.publisher.mergeCalls).toHaveLength(1);
+
+    // The next queue poll is stale: open with no entry. It must not dequeue.
+    harness.publisher.queueEnabled = true;
+    harness.publisher.queueStateMerged = false;
+    harness.publisher.queueEntry = null;
+    harness.publisher.merged = false;
+    await harness.database
+      .update(publicationMergeOperations)
+      .set({ lastCheckedAt: new Date(Date.now() - 10_000) })
+      .where(eq(publicationMergeOperations.id, row!.id));
+    await processPublicationMergeOperations(
+      { config: harness.config, database: harness.database, publisher: harness.publisher },
+      logger,
+    );
+    [row] = await operations();
+    expect(row?.state).toBe('enqueued');
+    expect(row?.message).toContain('重试读取');
+
+    // The final REST detail is readable again and completes the audit.
+    harness.publisher.merged = true;
+    harness.publisher.mergedSha = MERGED_SHA;
+    await harness.database
+      .update(publicationMergeOperations)
+      .set({ lastCheckedAt: new Date(Date.now() - 10_000) })
+      .where(eq(publicationMergeOperations.id, row!.id));
+    await waitFor(async () => {
+      await processPublicationMergeOperations(
+        { config: harness.config, database: harness.database, publisher: harness.publisher },
+        logger,
+      );
+      const [current] = await operations();
+      return current?.state === 'merged';
+    });
+    const [merged] = await operations();
+    expect(merged?.mergedSha).toBe(MERGED_SHA);
+    expect(merged?.executionLogin).toBe('moyu-publisher[bot]');
+    expect(merged?.executionId).toBe(9001);
+    expect(harness.publisher.mergeCalls).toHaveLength(1);
+  });
+
   it('rejects a direct call for a non-member and for another organisation', async () => {
     const outsider = await harness.database
       .insert(owners)
