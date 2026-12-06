@@ -118,6 +118,10 @@ describe('three-way reverse application', () => {
  * rollback that keeps a later edit must pass, and a wholesale revert that throws
  * that edit away must fail.
  */
+function blob(sha: string, mode = '100644') {
+  return { sha, mode, type: 'blob' };
+}
+
 describe('rollback completeness per path', () => {
   // The source PR edits the header; a later commit edits the footer of the same
   // file. The regions are disjoint, so the correct rollback restores the old
@@ -166,9 +170,14 @@ describe('rollback completeness per path', () => {
     const post = ['header', 'new', 'footer'].join('\n');
     const tip = ['header', 'later', 'footer'].join('\n');
 
-    // Correct: PR's line gone, later line kept, settled lines intact.
+    // Correct: the deleted line is back, the later edit survives, header/footer too.
+    expect(
+      judgeRestored({ pre, post, tip, head: ['header', 'old', 'later', 'footer'].join('\n') }),
+    ).toBe('restored');
+    // Keeping the later edit but never restoring the deleted line is not a
+    // rollback of this region — this is the "empty commit" case.
     expect(judgeRestored({ pre, post, tip, head: ['header', 'later', 'footer'].join('\n') })).toBe(
-      'restored',
+      'not-restored',
     );
     // Drops the content the settled region already fixed.
     expect(judgeRestored({ pre, post, tip, head: 'later' })).toBe('not-restored');
@@ -196,6 +205,17 @@ describe('rollback completeness per path', () => {
     const pre = ['a-old', 'keep-1', 'keep-2', 'b-old'].join('\n');
     const post = ['a-pr', 'keep-1', 'keep-2', 'b-pr'].join('\n');
     const tip = ['a-later', 'keep-1', 'keep-2', 'b-later'].join('\n');
+    // Both conflicts properly reverted (the PR's lines gone, its deletions back
+    // where later work did not take the slot), the settled block untouched.
+    expect(
+      judgeRestored({
+        pre,
+        post,
+        tip,
+        head: ['a-old', 'a-later', 'keep-1', 'keep-2', 'b-old', 'b-later'].join('\n'),
+      }),
+    ).toBe('restored');
+    // Left exactly at the tip: nothing was resolved at all.
     expect(
       judgeRestored({
         pre,
@@ -203,16 +223,86 @@ describe('rollback completeness per path', () => {
         tip,
         head: ['a-later', 'keep-1', 'keep-2', 'b-later'].join('\n'),
       }),
-    ).toBe('restored');
+    ).toBe('not-restored');
     // The settled block moved: not a resolution of the conflicts.
     expect(
       judgeRestored({
         pre,
         post,
         tip,
-        head: ['a-later', 'keep-2', 'keep-1', 'b-later'].join('\n'),
+        head: ['a-old', 'a-later', 'keep-2', 'keep-1', 'b-old', 'b-later'].join('\n'),
       }),
     ).toBe('not-restored');
+  });
+
+  it('refuses a conflicted head left exactly at the tip (no real resolution)', () => {
+    // Both sides rewrote the middle line, so the region conflicts. A head that is
+    // byte-identical to the tip resolved nothing: the PR's `enable` is still in
+    // effect and `disable` was never restored.
+    const pre = ['header', 'disable', 'footer'].join('\n');
+    const post = ['header', 'enable', 'footer'].join('\n');
+    const tip = ['header', 'enable --later', 'footer'].join('\n');
+    expect(judgeRestored({ pre, post, tip, head: tip })).toBe('not-restored');
+
+    // A real resolution puts the deleted line back and keeps the later edit.
+    expect(
+      judgeRestored({
+        pre,
+        post,
+        tip,
+        head: ['header', 'disable', 'enable --later', 'footer'].join('\n'),
+      }),
+    ).toBe('restored');
+    // Reverting to the pre-PR line alone abandons the later edit, which a rollback
+    // must never do: that edit is somebody else's work on the same line.
+    expect(
+      judgeRestored({ pre, post, tip, head: ['header', 'disable', 'footer'].join('\n') }),
+    ).toBe('not-restored');
+  });
+
+  it('refuses a conflicted head that keeps the line the PR introduced', () => {
+    const pre = ['header', 'disable', 'footer'].join('\n');
+    const post = ['header', 'enable', 'footer'].join('\n');
+    const tip = ['header', 'enable --later', 'footer'].join('\n');
+    // `enable` is the PR's own line: it must not survive the resolution.
+    expect(
+      judgeRestored({
+        pre,
+        post,
+        tip,
+        head: ['header', 'enable', 'disable', 'footer'].join('\n'),
+      }),
+    ).toBe('not-restored');
+  });
+
+  it('checks the tree mode on the conflicted branch too', () => {
+    const pre = ['header', 'disable', 'footer'].join('\n');
+    const post = ['header', 'enable', 'footer'].join('\n');
+    const tip = ['header', 'enable --later', 'footer'].join('\n');
+    const head = ['header', 'disable', 'enable --later', 'footer'].join('\n');
+    const base = { pre: blob('p'), post: blob('q'), tip: blob('r') };
+    // Same text, correct mode: restored.
+    expect(judgeRestored({ pre, post, tip, head, entries: { ...base, head: blob('h') } })).toBe(
+      'restored',
+    );
+    // Same text but an extra executable bit: the conflict branch must not let a
+    // mode change through where the clean branch would refuse it.
+    expect(
+      judgeRestored({ pre, post, tip, head, entries: { ...base, head: blob('h', '100755') } }),
+    ).toBe('not-restored');
+  });
+
+  it('treats a removed trailing newline as a real change', () => {
+    // The PR only deleted the file's final newline; a later commit changed line 1.
+    const pre = 'aaa\nbbb\nccc\n';
+    const post = 'aaa\nbbb\nccc';
+    const tip = 'ddd\nbbb\nccc';
+    // Correct: the newline is back *and* the later first-line edit is kept.
+    expect(judgeRestored({ pre, post, tip, head: 'ddd\nbbb\nccc\n' })).toBe('restored');
+    // Anything that loses the newline again is not a rollback of that change.
+    expect(judgeRestored({ pre, post, tip, head: 'ddd\nbbb\nccc' })).toBe('not-restored');
+    expect(judgeRestored({ pre, post, tip, head: tip })).toBe('not-restored');
+    expect(judgeRestored({ pre, post, tip, head: pre })).toBe('not-restored');
   });
 
   it('rejects a wholesale revert that drops the later edit', () => {

@@ -137,17 +137,36 @@ export interface PathContents {
 
 export type PathVerdict = 'restored' | 'not-restored' | 'unknown';
 
-function splitLines(content: string | null): string[] | null {
+/**
+ * Marks a file whose last line has no terminating newline.
+ *
+ * "Git tracks the absence of a final newline" — it is part of the content, and a
+ * source PR that only removed the trailing newline must be reverted to put it
+ * back. Giving it its own token makes diff3 treat that change as an ordinary
+ * change in the final region instead of normalising it away.
+ */
+const NO_TRAILING_NEWLINE = '\u0001';
+
+/** Splits file text into lines, keeping the missing-final-newline marker. */
+export function splitLines(content: string | null): string[] | null {
   if (content === null) return [];
   // Binary content cannot be judged line by line; the caller falls back to object
   // identity instead of pretending to understand it.
   if (content.includes('\u0000')) return null;
   const lines = content.split('\n');
-  // A single trailing newline is a formatting detail, not a line: git text files
-  // normally end with one, and a merge result assembled from lines does not. Keep
-  // the comparison about content, not about which side wrote the final newline.
-  if (lines.length > 0 && lines[lines.length - 1] === '') lines.pop();
+  const endsWithNewline = lines.length > 0 && lines[lines.length - 1] === '';
+  if (endsWithNewline) lines.pop();
+  if (lines.length > 0 && !endsWithNewline) lines.push(NO_TRAILING_NEWLINE);
   return lines;
+}
+
+/** Inverse of `splitLines`: joins line tokens back into file text. */
+export function joinLines(lines: string[]): string {
+  const withoutMarker = lines.filter((line) => line !== NO_TRAILING_NEWLINE);
+  const missingNewline = withoutMarker.length !== lines.length;
+  const text = withoutMarker.join('\n');
+  if (withoutMarker.length === 0) return '';
+  return missingNewline ? text : `${text}\n`;
 }
 
 /** Longest common subsequence matches between two line arrays. */
@@ -361,13 +380,26 @@ export function judgeRestored(contents: PathContents): PathVerdict {
     // Gitlink/submodule or another non-blob type: only an exact object match proves.
     return entries?.head?.sha === entries?.pre?.sha ? 'restored' : 'unknown';
   }
+  // The object mode is independent of the text: a resolution that restores the
+  // right bytes but adds an executable bit has not restored the path. This applies
+  // on both the clean and the conflicted branch, because a genuine overlap must
+  // not become a way to smuggle a mode change past the check.
+  const modeChanged =
+    entries?.pre !== undefined &&
+    entries?.pre !== null &&
+    entries.head !== undefined &&
+    entries.head !== null &&
+    entries.head.mode !== entries.pre.mode;
+
   const merged = mergeLines(baseLines, oursLines, theirsLines);
   if (!merged.conflict && merged.lines !== null) {
-    // A clean three-way merge defines the one correct answer exactly.
-    if (!equalLines(merged.lines, splitLines(head) ?? [])) return 'not-restored';
+    // A clean three-way merge defines the one correct answer exactly, including
+    // whether the file ends with a newline.
+    const expected = joinLines(merged.lines);
+    if (expected !== head) return 'not-restored';
     // Identical text with a different mode or object is still not a restore.
     if (entries?.pre && entries.head) {
-      if (entries.head.mode !== entries.pre.mode) return 'not-restored';
+      if (modeChanged) return 'not-restored';
       if (contentLooksBinary(contents) && entries.head.sha !== entries.pre.sha) {
         return 'not-restored';
       }
@@ -378,6 +410,7 @@ export function judgeRestored(contents: PathContents): PathVerdict {
   // there is no single textual answer -- a person or Superagent decides where the
   // reverted lines go. What we *can* prove is that the resolution reverted exactly
   // the source PR's line changes while keeping every later line.
+  if (modeChanged) return 'not-restored';
   return resolvesToRevertedLines({
     post: baseLines,
     pre: theirsLines,
@@ -469,16 +502,24 @@ function findChunk(head: string[], from: number, chunk: string[]): number {
 /**
  * Accepts the replacement text for one conflicted region.
  *
- * A region conflicts because both the PR and later work rewrote it, so there is no
- * single correct text. What is provable, per line:
- * - a line the PR added here must not survive (that is the change being reverted);
- * - everything the region had before the PR and still has at the tip must stay;
- * - the PR's deletions may come back, but are not mandatory, because later work
- *   may legitimately have replaced them;
- * - nothing may be invented.
- * Everything outside this region is checked by the caller against the merge.
+ * The region conflates two edits to the same lines: what the PR did and what later
+ * work did. A rollback must undo the first and keep the second, which gives exact
+ * per-line requirements even though the lines are textually entangled:
+ *
+ * - every line the PR added here is gone (the change being reverted);
+ * - every line the PR deleted here is back (a rollback restores it);
+ * - every line later work added here survives (the rollback must not lose it);
+ * - nothing is invented.
+ *
+ * A line both sides already had, and which later work rewrote, is optional: neither
+ * restoring nor keeping it proves anything. Requiring the deleted lines is what
+ * rejects an untouched head — with pre `disable`, post `enable`, tip
+ * `enable --later`, a head left at the tip never brings `disable` back, so a blank
+ * commit cannot read as complete even though `enable` and `enable --later` share no
+ * exact line. Text outside conflicted regions is enforced verbatim by the caller.
  */
 function resolvesHunk(lines: string[], hunk: ConflictHunk): boolean {
+  if (equalLines(lines, hunk.ours)) return false; // nothing was resolved
   const base = lineCounts(hunk.base);
   const ours = lineCounts(hunk.ours);
   const theirs = lineCounts(hunk.theirs);
@@ -489,11 +530,15 @@ function resolvesHunk(lines: string[], hunk: ConflictHunk): boolean {
     const atOurs = ours.get(line) ?? 0;
     const atTheirs = theirs.get(line) ?? 0;
     const count = produced.get(line) ?? 0;
+
     const addedByPr = Math.max(0, atBase - atTheirs);
     const removedByPr = Math.max(0, atTheirs - atBase);
-    const mustKeep = Math.max(0, atOurs - addedByPr);
-    const allowed = mustKeep + removedByPr;
-    if (count < mustKeep || count > allowed) return false;
+    const addedLater = Math.max(0, atOurs - atBase);
+
+    if (addedByPr > 0 && count > 0) return false;
+    if (removedByPr > 0 && count < removedByPr) return false;
+    if (addedLater > 0 && count < addedLater) return false;
+    if (count > Math.max(atBase, atTheirs, atOurs)) return false;
   }
   return true;
 }

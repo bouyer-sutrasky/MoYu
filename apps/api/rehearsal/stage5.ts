@@ -1542,7 +1542,10 @@ async function main(): Promise<void> {
   // Superagent pushes the resolution on the rollback branch. Because both sides
   // rewrote the same line there is no unique text: what must hold is that E's
   // introduced value is gone and F's later value survives.
-  const resolvedContent = 'line-1\nline-from-F\nline-3\n';
+  // E's added value goes away and the line E deleted comes back; F's own added line
+  // stays. Leaving the head at the conflicting branch (or dropping `line-2`) would
+  // still carry E's effect and must stay unmergeable.
+  const resolvedContent = 'line-1\nline-2\nline-from-F\nline-3\n';
   git(scratch, [
     'fetch',
     '-q',
@@ -1634,6 +1637,7 @@ async function main(): Promise<void> {
     resolvedState: overlapResolved.state,
     mergedSha: overlapMerged.mergedSha,
     keptLaterValue: resolvedContent.includes('line-from-F'),
+    restoredDeletedLine: resolvedContent.includes('line-2'),
   };
 
   evidence.finishedAt = new Date().toISOString();

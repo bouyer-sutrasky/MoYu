@@ -28,7 +28,7 @@ import { buildApp } from '../../src/app';
 import { hashSecret, randomToken } from '../../src/auth/crypto';
 import { loadConfig, type ApiConfig } from '../../src/config';
 import { processPublicationMergeOperations } from '../../src/domain/merges';
-import { mergeLines, mergeTrees } from '../../src/domain/rollback-merge';
+import { joinLines, mergeLines, mergeTrees, splitLines } from '../../src/domain/rollback-merge';
 import { processRollbackOperations } from '../../src/domain/rollbacks';
 import {
   GitHubPublishError,
@@ -510,9 +510,10 @@ class FakeRollbackPublisher implements GitHubRollbackPublisher {
         headContents[path] = ours;
         continue;
       }
-      const merged = mergeLines(base.split('\n'), ours.split('\n'), theirs.split('\n'));
+      const merged = mergeLines(splitLines(base)!, splitLines(ours)!, splitLines(theirs)!);
+      // `joinLines` restores the trailing-newline state instead of guessing it.
       headContents[path] =
-        merged.conflict || merged.lines === null ? ours : merged.lines.join('\n');
+        merged.conflict || merged.lines === null ? ours : joinLines(merged.lines);
     }
     this.contents[ROLLBACK_HEAD] = headContents;
     this.branchTips['revert-77-main'] = ROLLBACK_HEAD;
@@ -1950,6 +1951,79 @@ describe('member-initiated rollback', () => {
     const stray = await latestRollback();
     expect(stray?.completeness).toBe('partial');
     expect(stray?.missingFiles).toContain('src/b.ts');
+  });
+
+  it('refuses a conflicted head that resolves nothing, and a mode change on it', async () => {
+    const cookie = harness.cookies.get('Rikkanary') ?? '';
+    // The PR flips a switch line; a later commit rewrites that same line, so the
+    // reverse application genuinely conflicts and only a real resolution can pass.
+    harness.publisher.moveTip('login.tsx', 'header-pr\nbody\nlater-line\n', 'later-edit');
+    harness.publisher.revertMode = 'conflict';
+    await initiate(cookie);
+    await runRollbackWorker();
+    const conflicted = await latestRollback();
+    expect(conflicted?.state).toBe('conflict');
+
+    // A head that changes nothing still measures incomplete and stays blocked.
+    const noopHead = '7'.repeat(40);
+    await harness.publisher.updateBranch('acme/widgets', conflicted!.branch!, noopHead);
+    harness.publisher.setHead(
+      noopHead,
+      {
+        'login.tsx': 'header-pr\nbody\nlater-line\n',
+        'readme.md': 'r2\n',
+        'later.ts': 'later1\n',
+      },
+      [
+        entry('login.tsx', 'later-edit', '100644'),
+        entry('readme.md', 'r2', '100644'),
+        entry('later.ts', 'later1', '100644'),
+      ],
+    );
+    await harness.database
+      .update(rollbackRequests)
+      .set({
+        updatedAt: new Date(Date.now() - 60_000),
+        completenessCheckedAt: new Date(Date.now() - 60_000),
+      })
+      .where(eq(rollbackRequests.publicationId, harness.publicationId));
+    await runRollbackWorker();
+    const noop = await latestRollback();
+    expect(noop?.completeness).toBe('partial');
+    expect(noop?.state).toBe('conflict');
+    expect((await requestRollbackMerge(cookie, noop!.id, noop!.prHeadSha!)).statusCode).toBe(409);
+
+    // A genuine resolution restores the PR's line, keeps the later edit, but adds
+    // an executable bit: the mode check must apply on the conflicted branch too.
+    const modeHead = '8'.repeat(40);
+    await harness.publisher.updateBranch('acme/widgets', noop!.branch!, modeHead);
+    harness.publisher.setHead(
+      modeHead,
+      {
+        'login.tsx': 'header-old\nbody\nlater-line\n',
+        'readme.md': 'r2\n',
+        'later.ts': 'later1\n',
+      },
+      [
+        entry('login.tsx', 'resolved', '100755'),
+        entry('readme.md', 'r2', '100644'),
+        entry('later.ts', 'later1', '100644'),
+      ],
+    );
+    await harness.database
+      .update(rollbackRequests)
+      .set({
+        updatedAt: new Date(Date.now() - 60_000),
+        completenessCheckedAt: new Date(Date.now() - 60_000),
+      })
+      .where(eq(rollbackRequests.publicationId, harness.publicationId));
+    await runRollbackWorker();
+    const modeChanged = await latestRollback();
+    expect(modeChanged?.completeness).toBe('partial');
+    expect(modeChanged?.missingFiles).toContain('login.tsx');
+    expect(
+      (await requestRollbackMerge(cookie, modeChanged!.id, modeChanged!.prHeadSha!)).statusCode,
+    ).toBe(409);
   });
 
   it('unblocks a resolution head whose first measurement failed', async () => {
