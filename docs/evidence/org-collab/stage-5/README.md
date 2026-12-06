@@ -20,6 +20,8 @@
   原 PR 才标记已回滚、原 squash SHA 不变 → 在 `main` 上断言 A 的文件已撤销、B 的文件仍在。
   同文件场景：先合并共享文件，再让 C 改文件开头、D 改同一文件结尾，回滚 C 后断言 D 的改动
   仍在、C 的改动已撤销，且完整性判定为 `complete`（`evidence.sameFile`）。
+  权限边界：主流程在成员被拒（`memberMergeRefused: true`）后，由 Passkey 解锁的管理员复核
+  当前 head 并授权合并，实际合入 `1772cec`；合并操作记录 `authorized_by`。
   真冲突场景：E 改写某行，F 在同一区域保留 E 的值并新增一行，因此三路反向合并真冲突；
   回滚 E 进入「需要处理冲突」（`partial`，且请求合并被拒）。在回滚分支上推送解冲突提交
   （撤销 E 引入的行、保留 F 新增的行）后，新 head 重新测量为 `complete` 并绑定该 head，
