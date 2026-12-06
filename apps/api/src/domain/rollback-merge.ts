@@ -378,7 +378,7 @@ export function resolvesToRevertedLines(input: {
 
   // 1. No line the source PR introduced may survive. A line that also existed
   //    before the PR is not "introduced", so it is allowed up to its old count.
-  for (const [line, count] of post) {
+  for (const line of post.keys()) {
     const allowed = pre.get(line) ?? 0;
     if ((head.get(line) ?? 0) > allowed) return false;
   }

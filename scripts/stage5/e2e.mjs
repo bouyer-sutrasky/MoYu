@@ -914,7 +914,9 @@ async function main() {
           .getByRole('button', { name: '请求合并回滚 PR' })
           .waitFor({ timeout: 40_000 });
       } catch {
-        throw new Error(`merge button missing; panel=${JSON.stringify(await mergePanel.innerText())}`);
+        throw new Error(
+          `merge button missing; panel=${JSON.stringify(await mergePanel.innerText())}`,
+        );
       }
       await mergePanel.getByRole('button', { name: '请求合并回滚 PR' }).click({ timeout: 40_000 });
       await mergePanel.getByText('已回滚').first().waitFor({ timeout: 60_000 });
