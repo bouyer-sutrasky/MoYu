@@ -2380,6 +2380,67 @@ async function persistFilledMergeSha(
     .returning({ id: publicationMergeOperations.id });
   return Boolean(updated);
 }
+/** The rollback patch for one tree verdict, so every writer builds it identically. */
+function rollbackVerdictPatch(
+  verdict: 'match' | 'mismatch' | 'unknown',
+  merged: { headSha: string; mergeCommitSha: string | null; mergedAt: Date },
+): {
+  state: 'merged' | 'failed' | 'open';
+  message: string;
+  prState: 'merged';
+  prHeadSha: string;
+  mergedSha: string | null;
+  mergedAt: Date;
+  leaseToken: null;
+  leaseExpiresAt: null;
+  updatedAt: Date;
+} {
+  const base = {
+    prState: 'merged' as const,
+    prHeadSha: merged.headSha,
+    mergedSha: merged.mergeCommitSha,
+    mergedAt: merged.mergedAt,
+    leaseToken: null,
+    leaseExpiresAt: null,
+    updatedAt: new Date(),
+  };
+  if (verdict === 'match') {
+    return {
+      ...base,
+      state: 'merged',
+      message: '回滚 PR 已由其他操作合入；已按 GitHub 事实更新记录。',
+    };
+  }
+  if (verdict === 'mismatch') {
+    return {
+      ...base,
+      state: 'failed',
+      message: `回滚 PR 已合入（${(merged.mergeCommitSha ?? '').slice(0, 7)}），但合入提交的 Git tree 不是恢复目标；未标记已回滚，请核对后重新发起。`,
+    };
+  }
+  return {
+    ...base,
+    state: 'open',
+    message: `回滚 PR 已合入（${(merged.mergeCommitSha ?? '').slice(0, 7)}），但暂时无法核对合入提交的 Git tree；稍后重试。`,
+  };
+}
+
+/** What the rollback row proves for this merge after the guarded write. */
+async function storedVerdictAfterWrite(
+  database: Database,
+  context: ProcessContext,
+  merged: { mergeCommitSha: string | null },
+): Promise<'match' | 'mismatch' | 'unknown'> {
+  const [row] = await database
+    .select()
+    .from(rollbackRequests)
+    .where(eq(rollbackRequests.id, context.operation.rollbackRequestId!))
+    .limit(1);
+  if (!row) return 'unknown';
+  if (recordedRollbackVerdict(row, merged.mergeCommitSha) === 'match') return 'match';
+  return row.state === 'failed' ? 'mismatch' : 'unknown';
+}
+
 async function recordQueueMergedRollback(
   database: Database,
   context: ProcessContext,
@@ -2398,44 +2459,42 @@ async function recordQueueMergedRollback(
     knownVerdict ??
     recordedRollbackVerdict(rollback, merged.mergeCommitSha) ??
     (await rollbackTreeVerdict(publisher, context.repository, rollback, merged.mergeCommitSha));
-  const base = {
-    prState: 'merged' as const,
-    prHeadSha: merged.headSha,
-    mergedSha: merged.mergeCommitSha,
-    mergedAt: merged.mergedAt,
-    leaseToken: null,
-    leaseExpiresAt: null,
-    updatedAt: new Date(),
-  };
-  const patch =
-    verdict === 'match'
-      ? {
-          ...base,
-          state: 'merged' as const,
-          message: '回滚 PR 已由其他操作合入；已按 GitHub 事实更新记录。',
-        }
-      : verdict === 'mismatch'
-        ? {
-            ...base,
-            state: 'failed' as const,
-            message: `回滚 PR 已合入（${(merged.mergeCommitSha ?? '').slice(0, 7)}），但合入提交的 Git tree 不是恢复目标；未标记已回滚，请核对后重新发起。`,
-          }
-        : {
-            ...base,
-            state: 'open' as const,
-            message: `回滚 PR 已合入（${(merged.mergeCommitSha ?? '').slice(0, 7)}），但暂时无法核对合入提交的 Git tree；稍后重试。`,
-          };
+  const patch = rollbackVerdictPatch(verdict, merged);
   // Terminal rollback state and the team-feed projection are one fact: if the
   // projection write were separate and failed, the rollback would be terminal and
   // the independent sync would never pick it up again, leaving the feed stale for
   // good. Both writes therefore share a transaction.
+  //
+  // The write is guarded by the claim itself, in SQL, so the lease cannot be lost
+  // between a read and this update: a tree read can take long enough for a newer
+  // worker to take over. It also refuses to touch a row already merged for this
+  // exact commit, so a late `unknown` can never walk a verified restore back to
+  // `open` while the team feed still says restored.
   await database.transaction(async (transaction) => {
     const [updated] = await transaction
       .update(rollbackRequests)
       .set(patch)
-      .where(eq(rollbackRequests.id, context.operation.rollbackRequestId!))
+      .where(
+        and(
+          eq(rollbackRequests.id, context.operation.rollbackRequestId!),
+          sql`exists (
+            select 1 from ${publicationMergeOperations}
+            where ${publicationMergeOperations.id} = ${context.operation.id}
+              and ${publicationMergeOperations.leaseToken} = ${context.leaseToken}
+              and ${publicationMergeOperations.state} not in ('merged', 'failed', 'superseded', 'dequeued')
+          )`,
+          sql`not (
+            ${rollbackRequests.state} = 'merged'
+            and ${rollbackRequests.mergedSha} is not distinct from ${merged.mergeCommitSha}
+          )`,
+        ),
+      )
       .returning();
-    if (!updated || patch.state !== 'merged') return;
+    if (!updated) return;
+    // The guarded update could not overwrite a row already merged for this commit,
+    // so reaching here with `merged` means this transaction is the one that recorded
+    // the restore and owns the matching team-feed projection.
+    if (patch.state !== 'merged') return;
     await transaction
       .update(organizationPublications)
       .set({
@@ -2450,7 +2509,9 @@ async function recordQueueMergedRollback(
       })
       .where(eq(organizationPublications.id, updated.publicationId));
   });
-  return verdict;
+  // Report what the row now proves, so a caller holding a stale negative verdict
+  // does not act on it after another worker confirmed the same merge.
+  return verdict === 'match' ? 'match' : storedVerdictAfterWrite(database, context, merged);
 }
 
 /**
@@ -2524,18 +2585,12 @@ async function confirmQueueMergedFirst(
   ) {
     return false;
   }
+  // First confirmation writes the queue head and any SHA taken from an agreeing
+  // REST detail in ONE guarded write. The fill-only helper needs an empty queue SHA
+  // already stored for this head, which does not exist yet on the first pass, so it
+  // would reject and leave nothing persisted for the next round.
   const filledSha = consistentMergedSha(queue, pull);
   const mergedSha = queue.mergeCommitSha ?? filledSha;
-  if (filledSha !== null) {
-    const filled = await persistFilledMergeSha(
-      database,
-      operation,
-      context.leaseToken,
-      queue.headSha,
-      filledSha,
-    );
-    if (!filled) return true;
-  }
   const persisted = await persistConfirmedMerge(database, operation, context.leaseToken, {
     ...queue,
     mergeCommitSha: mergedSha,
