@@ -2148,23 +2148,40 @@ async function backfillMergedAudit(
   // reports the same merged head and the same commit. A different head or SHA is a
   // lagging snapshot, not a supersession, and must never replace the confirmed SHA.
   const confirmed = confirmedMergeFacts(operation);
-  if (confirmed && detail && isRollbackOperation(operation)) {
-    if (confirmed.headSha !== operation.expectedHeadSha) {
-      // Another head merged while this request waited. The rollback result still
-      // has to be judged from the confirmed SHA, but the request never succeeded.
-      await recordQueueMergedRollback(database, context, publisher, {
-        headSha: confirmed.headSha,
-        mergeCommitSha: confirmed.mergeCommitSha,
-        mergedAt: confirmed.mergedAt ? new Date(confirmed.mergedAt) : new Date(),
+  if (
+    confirmed &&
+    isRollbackOperation(operation) &&
+    confirmed.headSha !== operation.expectedHeadSha
+  ) {
+    // The queue already confirmed that another head merged, and that fact lives on
+    // the operation. The restore is judged from the recorded SHA, so a permanently
+    // unreadable REST PR detail cannot block convergence.
+    const verdict = await recordQueueMergedRollback(database, context, publisher, {
+      headSha: confirmed.headSha,
+      mergeCommitSha: confirmed.mergeCommitSha,
+      mergedAt: confirmed.mergedAt ? new Date(confirmed.mergedAt) : new Date(),
+    });
+    if (verdict === 'unknown') {
+      // A failed tree read is not an outcome. Ending the operation now would leave
+      // only the REST-dependent sync, which cannot verify the saved merge commit;
+      // keep the audit retrying on this same persisted SHA instead.
+      await markOperation(database, operation.id, context.leaseToken, {
+        state: 'enqueued',
+        message: `回滚 PR 已合入（${(confirmed.mergeCommitSha ?? '').slice(0, 7)}），但暂时无法核对合入提交的 Git tree；稍后重试。`,
+        response: operation.response,
+        lastCheckedAt: new Date(),
+        leaseToken: null,
+        leaseExpiresAt: null,
       });
-      await failOperation(
-        database,
-        context,
-        `PR 已更新为 ${confirmed.headSha.slice(0, 7)}；成员批准的 head ${operation.expectedHeadSha.slice(0, 7)} 未被合并。`,
-        'superseded',
-      );
       return;
     }
+    await failOperation(
+      database,
+      context,
+      `PR 已更新为 ${confirmed.headSha.slice(0, 7)}；成员批准的 head ${operation.expectedHeadSha.slice(0, 7)} 未被合并。`,
+      'superseded',
+    );
+    return;
   }
   if (confirmed && detail) {
     const sameMerge =
