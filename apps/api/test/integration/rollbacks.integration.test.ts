@@ -974,6 +974,46 @@ function databaseFailingProjectionWrite(fail: { value: boolean }) {
   });
 }
 
+/**
+ * Wraps the database so writing the "old authorisation is superseded" result fails.
+ * Used to prove the retry reuses the already recorded rollback verdict instead of
+ * re-reading the same merge commit.
+ */
+function databaseFailingSupersedeWrite(fail: { value: boolean }) {
+  const database = harness.database;
+  const wrapUpdate = (chain: unknown) =>
+    new Proxy(chain as object, {
+      get(chainTarget, chainProperty, chainReceiver) {
+        if (chainProperty === 'set') {
+          return (values: { state?: string }) => {
+            if (fail.value && values.state === 'superseded') {
+              throw new Error('authorisation write failed');
+            }
+            return (chainTarget as { set: (value: unknown) => unknown }).set(values);
+          };
+        }
+        const value = Reflect.get(chainTarget, chainProperty, chainReceiver);
+        return typeof value === 'function'
+          ? (value as (...args: unknown[]) => unknown).bind(chainTarget)
+          : value;
+      },
+    });
+  return new Proxy(database as object, {
+    get(target, property, receiver) {
+      if (property === 'update') {
+        return (table: unknown) => {
+          const chain = (target as { update: (value: unknown) => unknown }).update(table);
+          return table === publicationMergeOperations ? wrapUpdate(chain) : chain;
+        };
+      }
+      const value = Reflect.get(target, property, receiver);
+      return typeof value === 'function'
+        ? (value as (...args: unknown[]) => unknown).bind(target)
+        : value;
+    },
+  });
+}
+
 async function latestRollback() {
   const [row] = await harness.database
     .select()
@@ -2201,6 +2241,176 @@ describe('member-initiated rollback', () => {
 
     // No later tick may enqueue or squash from the superseded authorisation.
     await runAuditRetry();
+    expect(harness.publisher.enqueueCalls).toBe(0);
+    expect(harness.publisher.rollbackMergeCalls).toHaveLength(0);
+  });
+
+  it('keeps retrying the first queued another-head observation when REST and tree both fail', async () => {
+    const cookie = harness.cookies.get('Rikkanary') ?? '';
+    await initiate(cookie);
+    await runRollbackWorker();
+    const row = await latestRollback();
+    await requestRollbackMerge(adminCookie(), row!.id, row!.prHeadSha!);
+    await stageEnqueuedOperation();
+
+    // The very first queue read already shows another head merged, while REST and
+    // the commit API both fail. This must not end as a terminal supersession: the
+    // saved SHA has to stay retryable for the audit path.
+    harness.publisher.queueEnabled = true;
+    harness.publisher.queueMergedHead = '7'.repeat(40);
+    harness.publisher.failRollbackDetail = true;
+    harness.publisher.failMergedTreeRead = true;
+    await runMergeWorker();
+
+    let [operation] = await harness.database
+      .select()
+      .from(publicationMergeOperations)
+      .where(eq(publicationMergeOperations.publicationId, harness.publicationId));
+    expect(operation?.state).toBe('enqueued');
+    let [rollback] = await harness.database
+      .select()
+      .from(rollbackRequests)
+      .where(eq(rollbackRequests.id, row!.id));
+    expect(rollback?.state).toBe('open');
+    expect(rollback?.mergedSha).toBe(ROLLBACK_MERGED);
+    const [pendingFeed] = await harness.database
+      .select()
+      .from(organizationPublications)
+      .where(eq(organizationPublications.id, harness.publicationId));
+    expect(pendingFeed?.rollbackState).not.toBe('merged');
+
+    // Only the tree recovers; REST stays unreadable. The saved queue SHA is judged
+    // and the stale authorisation is then superseded, without a new enqueue/squash.
+    harness.publisher.failMergedTreeRead = false;
+    await runAuditRetry();
+    [operation] = await harness.database
+      .select()
+      .from(publicationMergeOperations)
+      .where(eq(publicationMergeOperations.publicationId, harness.publicationId));
+    expect(operation?.state).toBe('superseded');
+    [rollback] = await harness.database
+      .select()
+      .from(rollbackRequests)
+      .where(eq(rollbackRequests.id, row!.id));
+    expect(rollback?.state).toBe('merged');
+    expect(rollback?.mergedSha).toBe(ROLLBACK_MERGED);
+    const [publication] = await harness.database
+      .select()
+      .from(organizationPublications)
+      .where(eq(organizationPublications.id, harness.publicationId));
+    expect(publication?.prHeadSha).toBe(SOURCE_HEAD);
+    expect(publication?.mergedSha).toBe(SOURCE_MERGED);
+    expect(publication?.rollbackState).toBe('merged');
+    expect(harness.publisher.enqueueCalls).toBe(0);
+    expect(harness.publisher.rollbackMergeCalls).toHaveLength(0);
+  });
+
+  it('retries the first queued another-head merge even when the REST detail is readable', async () => {
+    const cookie = harness.cookies.get('Rikkanary') ?? '';
+    await initiate(cookie);
+    await runRollbackWorker();
+    const row = await latestRollback();
+    await requestRollbackMerge(adminCookie(), row!.id, row!.prHeadSha!);
+    await stageEnqueuedOperation();
+
+    // The REST detail confirms the same other-head merge, but the tree read fails.
+    // The detail-present branch must follow the same retry rule as the no-detail one.
+    harness.publisher.queueEnabled = true;
+    harness.publisher.queueMergedHead = '7'.repeat(40);
+    harness.publisher.rollbackState = 'merged';
+    harness.publisher.detailHeadOverride = '7'.repeat(40);
+    harness.publisher.failMergedTreeRead = true;
+    await runMergeWorker();
+
+    let [operation] = await harness.database
+      .select()
+      .from(publicationMergeOperations)
+      .where(eq(publicationMergeOperations.publicationId, harness.publicationId));
+    expect(operation?.state).toBe('enqueued');
+    let [rollback] = await harness.database
+      .select()
+      .from(rollbackRequests)
+      .where(eq(rollbackRequests.id, row!.id));
+    expect(rollback?.state).toBe('open');
+    expect(rollback?.mergedSha).toBe(ROLLBACK_MERGED);
+
+    harness.publisher.failMergedTreeRead = false;
+    await runAuditRetry();
+    [operation] = await harness.database
+      .select()
+      .from(publicationMergeOperations)
+      .where(eq(publicationMergeOperations.publicationId, harness.publicationId));
+    expect(operation?.state).toBe('superseded');
+    [rollback] = await harness.database
+      .select()
+      .from(rollbackRequests)
+      .where(eq(rollbackRequests.id, row!.id));
+    expect(rollback?.state).toBe('merged');
+    expect(rollback?.mergedSha).toBe(ROLLBACK_MERGED);
+    expect(harness.publisher.enqueueCalls).toBe(0);
+    expect(harness.publisher.rollbackMergeCalls).toHaveLength(0);
+  });
+
+  it('reuses the confirmed rollback when the supersede write has to be retried', async () => {
+    const cookie = harness.cookies.get('Rikkanary') ?? '';
+    await initiate(cookie);
+    await runRollbackWorker();
+    const row = await latestRollback();
+    await requestRollbackMerge(adminCookie(), row!.id, row!.prHeadSha!);
+    await stageEnqueuedOperation();
+
+    // The rollback and team-feed transaction commits, but writing the superseded
+    // authorisation fails, so the operation stays retryable with the saved facts.
+    harness.publisher.queueEnabled = true;
+    harness.publisher.queueMergedHead = '7'.repeat(40);
+    harness.publisher.failRollbackDetail = true;
+    const fail = { value: true };
+    await runMergeWorker(databaseFailingSupersedeWrite(fail) as typeof harness.database);
+
+    let [rollback] = await harness.database
+      .select()
+      .from(rollbackRequests)
+      .where(eq(rollbackRequests.id, row!.id));
+    expect(rollback?.state).toBe('merged');
+    expect(rollback?.mergedSha).toBe(ROLLBACK_MERGED);
+    const [feed] = await harness.database
+      .select()
+      .from(organizationPublications)
+      .where(eq(organizationPublications.id, harness.publicationId));
+    expect(feed?.rollbackState).toBe('merged');
+    let [operation] = await harness.database
+      .select()
+      .from(publicationMergeOperations)
+      .where(eq(publicationMergeOperations.publicationId, harness.publicationId));
+    expect(operation?.state).toBe('enqueued');
+    expect(harness.publisher.mergedTreeReads).toBe(1);
+
+    // The retry now hits a failing commit API. Re-reading would walk the confirmed
+    // rollback back to open while the team feed still says it was restored, so the
+    // recorded verdict must be reused.
+    fail.value = false;
+    harness.publisher.failMergedTreeRead = true;
+    await runAuditRetry();
+
+    [operation] = await harness.database
+      .select()
+      .from(publicationMergeOperations)
+      .where(eq(publicationMergeOperations.publicationId, harness.publicationId));
+    expect(operation?.state).toBe('superseded');
+    [rollback] = await harness.database
+      .select()
+      .from(rollbackRequests)
+      .where(eq(rollbackRequests.id, row!.id));
+    expect(rollback?.state).toBe('merged');
+    expect(rollback?.mergedSha).toBe(ROLLBACK_MERGED);
+    const [stillMergedFeed] = await harness.database
+      .select()
+      .from(organizationPublications)
+      .where(eq(organizationPublications.id, harness.publicationId));
+    expect(stillMergedFeed?.prHeadSha).toBe(SOURCE_HEAD);
+    expect(stillMergedFeed?.mergedSha).toBe(SOURCE_MERGED);
+    expect(stillMergedFeed?.rollbackState).toBe('merged');
+    expect(harness.publisher.mergedTreeReads).toBe(1);
     expect(harness.publisher.enqueueCalls).toBe(0);
     expect(harness.publisher.rollbackMergeCalls).toHaveLength(0);
   });

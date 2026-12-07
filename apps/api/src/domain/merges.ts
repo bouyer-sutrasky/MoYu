@@ -1986,6 +1986,24 @@ async function rollbackTreeVerdict(
   }
 }
 
+/**
+ * The tree verdict a rollback row already proves for this merge SHA, if any.
+ *
+ * Only a recorded `merged` row carrying the same SHA proves the restore: every
+ * path that sets it judged the real merge commit's tree first. A retry that only
+ * has to finish the old authorisation's invalidation reuses that proof instead of
+ * reading the same commit again, so a transient read cannot undo a confirmed
+ * rollback while the team feed still says 「已回滚」.
+ */
+function recordedRollbackVerdict(
+  row: { state: string; mergedSha: string | null } | undefined,
+  mergedSha: string | null,
+): 'match' | null {
+  return row && mergedSha !== null && row.state === 'merged' && row.mergedSha === mergedSha
+    ? 'match'
+    : null;
+}
+
 async function recordExternalRollbackMerge(
   database: Database,
   operation: PublicationMergeOperation,
@@ -2154,33 +2172,13 @@ async function backfillMergedAudit(
     confirmed.headSha !== operation.expectedHeadSha
   ) {
     // The queue already confirmed that another head merged, and that fact lives on
-    // the operation. The restore is judged from the recorded SHA, so a permanently
-    // unreadable REST PR detail cannot block convergence.
-    const verdict = await recordQueueMergedRollback(database, context, publisher, {
+    // the operation. The same rule as the first poll decides the restore from the
+    // recorded SHA, so a permanently unreadable REST PR detail cannot block it.
+    await settleQueuedOtherHead(database, context, publisher, {
       headSha: confirmed.headSha,
       mergeCommitSha: confirmed.mergeCommitSha,
       mergedAt: confirmed.mergedAt ? new Date(confirmed.mergedAt) : new Date(),
     });
-    if (verdict === 'unknown') {
-      // A failed tree read is not an outcome. Ending the operation now would leave
-      // only the REST-dependent sync, which cannot verify the saved merge commit;
-      // keep the audit retrying on this same persisted SHA instead.
-      await markOperation(database, operation.id, context.leaseToken, {
-        state: 'enqueued',
-        message: `回滚 PR 已合入（${(confirmed.mergeCommitSha ?? '').slice(0, 7)}），但暂时无法核对合入提交的 Git tree；稍后重试。`,
-        response: operation.response,
-        lastCheckedAt: new Date(),
-        leaseToken: null,
-        leaseExpiresAt: null,
-      });
-      return;
-    }
-    await failOperation(
-      database,
-      context,
-      `PR 已更新为 ${confirmed.headSha.slice(0, 7)}；成员批准的 head ${operation.expectedHeadSha.slice(0, 7)} 未被合并。`,
-      'superseded',
-    );
     return;
   }
   if (confirmed && detail) {
@@ -2319,6 +2317,7 @@ async function recordQueueMergedRollback(
   if (!rollback) return 'unknown';
   const verdict =
     knownVerdict ??
+    recordedRollbackVerdict(rollback, merged.mergeCommitSha) ??
     (await rollbackTreeVerdict(publisher, context.repository, rollback, merged.mergeCommitSha));
   const base = {
     prState: 'merged' as const,
@@ -2373,6 +2372,42 @@ async function recordQueueMergedRollback(
       .where(eq(organizationPublications.id, updated.publicationId));
   });
   return verdict;
+}
+
+/**
+ * Settles the request when the queue confirmed that a different head merged.
+ *
+ * The restore is judged from the queue's real merge SHA, and both the first poll
+ * and every later audit backfill go through this one rule. A tree read failure is
+ * not an outcome: the operation stays on the audit path retrying the same
+ * persisted SHA, because ending it here would leave only the REST-dependent sync,
+ * which cannot verify the saved merge commit. A definitive verdict invalidates the
+ * old authorisation as superseded; the source publication is never written with
+ * the rollback PR's facts.
+ */
+async function settleQueuedOtherHead(
+  database: Database,
+  context: ProcessContext,
+  publisher: GitHubMergePublisher,
+  merged: { headSha: string; mergeCommitSha: string | null; mergedAt: Date },
+): Promise<void> {
+  const verdict = await recordQueueMergedRollback(database, context, publisher, merged);
+  if (verdict === 'unknown') {
+    await markOperation(database, context.operation.id, context.leaseToken, {
+      state: 'enqueued',
+      message: `PR 已更新并合入另一版本（${merged.headSha.slice(0, 7)}）；暂时无法核对合入提交的 Git tree，稍后按同一 SHA 重试。`,
+      lastCheckedAt: new Date(),
+      leaseToken: null,
+      leaseExpiresAt: null,
+    });
+    return;
+  }
+  await failOperation(
+    database,
+    context,
+    `PR 已更新为 ${merged.headSha.slice(0, 7)}；成员批准的 head ${context.operation.expectedHeadSha.slice(0, 7)} 未被合并。`,
+    'superseded',
+  );
 }
 
 async function awaitMergedAudit(
@@ -2957,20 +2992,21 @@ async function pollEnqueued(
         return;
       }
       const mergedAt = queue.mergedAt ? new Date(queue.mergedAt) : new Date();
+      if (queue.headSha !== operation.expectedHeadSha) {
+        // Same rule as the audit backfill: a failed tree read keeps retrying the
+        // saved SHA instead of ending the operation as superseded.
+        await settleQueuedOtherHead(database, context, publisher, {
+          headSha: queue.headSha,
+          mergeCommitSha: queue.mergeCommitSha,
+          mergedAt,
+        });
+        return;
+      }
       const verdict = await recordQueueMergedRollback(database, context, publisher, {
         headSha: queue.headSha,
         mergeCommitSha: queue.mergeCommitSha,
         mergedAt,
       });
-      if (queue.headSha !== operation.expectedHeadSha) {
-        await failOperation(
-          database,
-          context,
-          `PR 已更新为 ${queue.headSha.slice(0, 7)}；成员批准的 head ${operation.expectedHeadSha.slice(0, 7)} 未被合并。`,
-          'superseded',
-        );
-        return;
-      }
       // The authorised head merged, but the audit may only end when the tree says
       // the restore happened. A mismatch is a failed request; an unreadable tree
       // stays retryable, so the rollback record and the audit can never disagree.
@@ -3060,6 +3096,15 @@ async function pollEnqueued(
       }
       await markMerged(database, context, facts, queue.mergeCommitSha, publisher, {
         fallbackIdentity: false,
+      });
+      return;
+    }
+    if (isRollbackOperation(operation)) {
+      // Same rule as the no-detail branch and the audit backfill.
+      await settleQueuedOtherHead(database, context, publisher, {
+        headSha: queue.headSha,
+        mergeCommitSha: queue.mergeCommitSha,
+        mergedAt: queue.mergedAt ? new Date(queue.mergedAt) : new Date(),
       });
       return;
     }
