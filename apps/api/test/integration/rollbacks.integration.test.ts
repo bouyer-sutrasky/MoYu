@@ -114,6 +114,15 @@ class FakeRollbackPublisher implements GitHubRollbackPublisher {
   queueMergedSha = ROLLBACK_MERGED;
   /** Makes the rollback PR detail unreadable, as GitHub intermittently is. */
   failRollbackDetail = false;
+  /** Enables the merge queue so the enqueue path is exercised. */
+  queueEnabled = false;
+  /** Simulates a lost enqueue response: the request may still have enqueued. */
+  loseEnqueueResponse = false;
+  /** REST lags behind the queue: the detail still reports the PR as open. */
+  detailStaleOpen = false;
+  /** Fails detail reads only once an enqueue attempt happened (lost response). */
+  failRollbackDetailAfterEnqueue = false;
+  enqueueAttempted = false;
   branchTips: Record<string, string> = { main: TIP };
   createPullRequestCalls = 0;
   createdBranches: string[] = [];
@@ -212,6 +221,11 @@ class FakeRollbackPublisher implements GitHubRollbackPublisher {
     this.queueMergedHead = null;
     this.queueMergedSha = ROLLBACK_MERGED;
     this.failRollbackDetail = false;
+    this.queueEnabled = false;
+    this.loseEnqueueResponse = false;
+    this.detailStaleOpen = false;
+    this.failRollbackDetailAfterEnqueue = false;
+    this.enqueueAttempted = false;
     this.branchTips = { main: TIP };
     this.rollbackBranch = 'revert-77-main';
     this.createPullRequestCalls = 0;
@@ -305,7 +319,14 @@ class FakeRollbackPublisher implements GitHubRollbackPublisher {
   async getPullRequestDetail(_fullName: string, number: number): Promise<GitHubPullRequestDetail> {
     this.detailReads += 1;
     if (number === 77) return this.sourceDetail();
-    if (this.failRollbackDetail) {
+    if (this.detailStaleOpen && number === 78) {
+      // The queue is ahead of REST: the PR still looks open with no merge commit.
+      return { ...this.rollbackDetail(), state: 'open', mergeCommitSha: null, mergedAt: null };
+    }
+    if (
+      this.failRollbackDetail ||
+      (this.failRollbackDetailAfterEnqueue && number === 78 && this.enqueueAttempted)
+    ) {
       throw new GitHubPublishError('detail unavailable', { status: 502, retryable: true });
     }
     const detail = this.rollbackDetail();
@@ -447,7 +468,7 @@ class FakeRollbackPublisher implements GitHubRollbackPublisher {
         pullRequestId: 'PR_node_78',
         headSha: this.queueMergedHead,
         isInMergeQueue: false,
-        isMergeQueueEnabled: false,
+        isMergeQueueEnabled: this.queueEnabled,
         mergeMethod: 'SQUASH',
         entry: null,
         state: 'merged',
@@ -461,7 +482,7 @@ class FakeRollbackPublisher implements GitHubRollbackPublisher {
       pullRequestId: 'PR_node_78',
       headSha: this.rollbackHead,
       isInMergeQueue: false,
-      isMergeQueueEnabled: false,
+      isMergeQueueEnabled: this.queueEnabled,
       mergeMethod: 'SQUASH',
       entry: null as GitHubMergeQueueEntry | null,
       state: this.rollbackState,
@@ -474,6 +495,11 @@ class FakeRollbackPublisher implements GitHubRollbackPublisher {
 
   async enqueuePullRequest(): Promise<GitHubEnqueueResult> {
     this.enqueueCalls = (this.enqueueCalls ?? 0) + 1;
+    this.enqueueAttempted = true;
+    if (this.loseEnqueueResponse) {
+      // The PR may well have been enqueued; only the response was lost.
+      throw new GitHubPublishError('enqueue response lost', { status: 502, retryable: true });
+    }
     return { enqueued: false, entry: null, message: 'not used' };
   }
 
@@ -1432,6 +1458,82 @@ describe('member-initiated rollback', () => {
       .from(organizationPublications)
       .where(eq(organizationPublications.id, harness.publicationId));
     expect(publication?.rollbackState).not.toBe('merged');
+  });
+
+  it('keeps the source PR intact when a lost enqueue response merged another head', async () => {
+    const cookie = harness.cookies.get('Rikkanary') ?? '';
+    await initiate(cookie);
+    await runRollbackWorker();
+    const row = await latestRollback();
+    await requestRollbackMerge(adminCookie(), row!.id, row!.prHeadSha!);
+
+    // The enqueue response is lost; the queue then confirms another head merged and
+    // the PR detail cannot be read. The rollback PR's SHA must never be written onto
+    // the original published PR, and the result still comes from the real tree.
+    harness.publisher.queueEnabled = true;
+    harness.publisher.loseEnqueueResponse = true;
+    harness.publisher.queueMergedHead = '7'.repeat(40);
+    harness.publisher.mergedTreeOverride = 'tree:with-newer-commit';
+    harness.publisher.failRollbackDetailAfterEnqueue = true;
+    await runMergeWorker();
+
+    const [publication] = await harness.database
+      .select()
+      .from(organizationPublications)
+      .where(eq(organizationPublications.id, harness.publicationId));
+    expect(publication?.prHeadSha).toBe(SOURCE_HEAD);
+    expect(publication?.mergedSha).toBe(SOURCE_MERGED);
+    expect(publication?.rollbackState).not.toBe('merged');
+
+    const [operation] = await harness.database
+      .select()
+      .from(publicationMergeOperations)
+      .where(eq(publicationMergeOperations.publicationId, harness.publicationId));
+    expect(operation?.state).toBe('superseded');
+
+    const [rollback] = await harness.database
+      .select()
+      .from(rollbackRequests)
+      .where(eq(rollbackRequests.id, row!.id));
+    expect(rollback?.state).toBe('failed');
+    expect(rollback?.mergedSha).toBe(ROLLBACK_MERGED);
+    expect(rollback?.message).toContain('Git tree 不是恢复目标');
+  });
+
+  it('does not trust a stale open REST detail after the queue confirmed the merge', async () => {
+    const cookie = harness.cookies.get('Rikkanary') ?? '';
+    await initiate(cookie);
+    await runRollbackWorker();
+    const row = await latestRollback();
+    await requestRollbackMerge(adminCookie(), row!.id, row!.prHeadSha!);
+    await stageEnqueuedOperation();
+
+    // The queue says this head merged, but REST still returns open with no commit.
+    harness.publisher.rollbackState = 'merged';
+    harness.publisher.detailStaleOpen = true;
+    await runMergeWorker();
+    const [pending] = await harness.database
+      .select()
+      .from(rollbackRequests)
+      .where(eq(rollbackRequests.id, row!.id));
+    // The stale detail proves nothing: no success and no terminal failure.
+    expect(pending?.state).toBe('open');
+    const [pendingPublication] = await harness.database
+      .select()
+      .from(organizationPublications)
+      .where(eq(organizationPublications.id, harness.publicationId));
+    expect(pendingPublication?.rollbackState).not.toBe('merged');
+
+    // REST catches up; the confirmed merge is then verified by its real tree.
+    harness.publisher.detailStaleOpen = false;
+    await stageEnqueuedOperation();
+    await runMergeWorker();
+    const [merged] = await harness.database
+      .select()
+      .from(rollbackRequests)
+      .where(eq(rollbackRequests.id, row!.id));
+    expect(merged?.state).toBe('merged');
+    expect(merged?.mergedSha).toBe(ROLLBACK_MERGED);
   });
 
   it('does not claim a queued merge with another tree when the PR detail is unreadable', async () => {

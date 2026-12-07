@@ -2415,12 +2415,15 @@ async function verifyAndMerge(
         publication,
         {
           ...pull,
+          // The queue is what confirmed the merge; the REST snapshot may still be
+          // stale (open, or another head), so its fields must not decide the SHA.
           state: 'merged',
           headSha: queue.headSha,
           mergeCommitSha: queue.mergeCommitSha,
           mergedAt: queue.mergedAt,
         },
         context.operation,
+        { publisher, repository },
       );
     }
     await failOperation(
@@ -2482,8 +2485,26 @@ async function verifyAndMerge(
             } catch {
               detail = null;
             }
-            if (detail && detail.headSha === confirmed.headSha) {
-              await recordExternalMerge(database, publication, detail, context.operation, {
+            // A REST snapshot only proves the merge when it says so itself and
+            // agrees with the queue's head. A stale open detail carries no
+            // mergeCommitSha that could be trusted.
+            const confirmedDetail =
+              detail &&
+              detail.state === 'merged' &&
+              detail.headSha === confirmed.headSha &&
+              detail.mergeCommitSha !== null
+                ? detail
+                : null;
+            if (isRollbackOperation(context.operation)) {
+              // Never write the rollback PR's facts onto the original published PR;
+              // the rollback's own record is judged by the real merge SHA's tree.
+              await recordQueueMergedRollback(database, context, publisher, {
+                headSha: confirmed.headSha,
+                mergeCommitSha: confirmed.mergeCommitSha,
+                mergedAt: confirmed.mergedAt ? new Date(confirmed.mergedAt) : new Date(),
+              });
+            } else if (confirmedDetail) {
+              await recordExternalMerge(database, publication, confirmedDetail, context.operation, {
                 publisher,
                 repository,
               });
@@ -2751,8 +2772,15 @@ async function pollEnqueued(
       } catch {
         detail = null;
       }
-      if (detail && detail.headSha === queue.headSha) {
-        await recordExternalMerge(database, publication, detail, context.operation, {
+      const confirmedDetail =
+        detail &&
+        detail.state === 'merged' &&
+        detail.headSha === queue.headSha &&
+        detail.mergeCommitSha !== null
+          ? detail
+          : null;
+      if (confirmedDetail) {
+        await recordExternalMerge(database, publication, confirmedDetail, context.operation, {
           publisher,
           repository,
         });
@@ -2796,10 +2824,18 @@ async function pollEnqueued(
       detail = null;
     }
     if (detail && detail.headSha !== operation.expectedHeadSha) {
-      if (detail.state === 'merged') {
+      if (detail.state === 'merged' && detail.mergeCommitSha !== null) {
         await recordExternalMerge(database, publication, detail, context.operation, {
           publisher,
           repository,
+        });
+      } else if (isRollbackOperation(context.operation)) {
+        // The REST snapshot cannot prove which commit landed, but the queue can:
+        // judge the rollback from the queue's merge SHA (or stay pending).
+        await recordQueueMergedRollback(database, context, publisher, {
+          headSha: queue.headSha,
+          mergeCommitSha: queue.mergeCommitSha,
+          mergedAt: queue.mergedAt ? new Date(queue.mergedAt) : new Date(),
         });
       }
       await failOperation(
