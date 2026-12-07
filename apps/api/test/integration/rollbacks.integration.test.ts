@@ -109,6 +109,11 @@ class FakeRollbackPublisher implements GitHubRollbackPublisher {
   enqueueCalls = 0;
   /** Makes the read of the merged commit fail, to exercise the unknown verdict. */
   failMergedTreeRead = false;
+  /** When set, the queue reports a merge of this head (not the authorised one). */
+  queueMergedHead: string | null = null;
+  queueMergedSha = ROLLBACK_MERGED;
+  /** Makes the rollback PR detail unreadable, as GitHub intermittently is. */
+  failRollbackDetail = false;
   branchTips: Record<string, string> = { main: TIP };
   createPullRequestCalls = 0;
   createdBranches: string[] = [];
@@ -204,6 +209,9 @@ class FakeRollbackPublisher implements GitHubRollbackPublisher {
     this.rollbackMergeCalls = [];
     this.enqueueCalls = 0;
     this.failMergedTreeRead = false;
+    this.queueMergedHead = null;
+    this.queueMergedSha = ROLLBACK_MERGED;
+    this.failRollbackDetail = false;
     this.branchTips = { main: TIP };
     this.rollbackBranch = 'revert-77-main';
     this.createPullRequestCalls = 0;
@@ -297,6 +305,9 @@ class FakeRollbackPublisher implements GitHubRollbackPublisher {
   async getPullRequestDetail(_fullName: string, number: number): Promise<GitHubPullRequestDetail> {
     this.detailReads += 1;
     if (number === 77) return this.sourceDetail();
+    if (this.failRollbackDetail) {
+      throw new GitHubPublishError('detail unavailable', { status: 502, retryable: true });
+    }
     const detail = this.rollbackDetail();
     if (this.headMovesOnSecondRead && this.detailReads >= 2) {
       // A commit landed between the reads of one review: every later read reports
@@ -429,6 +440,23 @@ class FakeRollbackPublisher implements GitHubRollbackPublisher {
   }
 
   async getPullRequestQueueState(): Promise<GitHubPullRequestQueueState> {
+    if (this.queueMergedHead) {
+      // The queue reports a merge of a different head; the PR detail may be
+      // unreadable at the same time, which is the path under test.
+      return {
+        pullRequestId: 'PR_node_78',
+        headSha: this.queueMergedHead,
+        isInMergeQueue: false,
+        isMergeQueueEnabled: false,
+        mergeMethod: 'SQUASH',
+        entry: null,
+        state: 'merged',
+        baseBranch: 'main',
+        mergeStateStatus: 'clean',
+        mergedAt: '2026-12-06T09:00:00.000Z',
+        mergeCommitSha: this.queueMergedSha,
+      };
+    }
     return {
       pullRequestId: 'PR_node_78',
       headSha: this.rollbackHead,
@@ -814,6 +842,24 @@ async function runRollbackWorker(): Promise<void> {
     { config: harness.config, database: harness.database, publisher: harness.publisher },
     logger,
   );
+}
+
+/**
+ * Stages the merge operation as the queue path leaves it: enqueued, waiting for the
+ * next poll. The residency interval is bypassed so one worker tick can observe it.
+ */
+async function stageEnqueuedOperation(): Promise<void> {
+  await harness.database
+    .update(publicationMergeOperations)
+    .set({
+      state: 'enqueued',
+      enqueuedAt: new Date(),
+      lastCheckedAt: new Date(Date.now() - 120_000),
+      leaseToken: null,
+      leaseExpiresAt: null,
+      updatedAt: new Date(),
+    })
+    .where(eq(publicationMergeOperations.publicationId, harness.publicationId));
 }
 
 async function runMergeWorker(): Promise<void> {
@@ -1386,6 +1432,111 @@ describe('member-initiated rollback', () => {
       .from(organizationPublications)
       .where(eq(organizationPublications.id, harness.publicationId));
     expect(publication?.rollbackState).not.toBe('merged');
+  });
+
+  it('does not claim a queued merge with another tree when the PR detail is unreadable', async () => {
+    const cookie = harness.cookies.get('Rikkanary') ?? '';
+    await initiate(cookie);
+    await runRollbackWorker();
+    const row = await latestRollback();
+    await requestRollbackMerge(adminCookie(), row!.id, row!.prHeadSha!);
+    await stageEnqueuedOperation();
+
+    // The queue says another head merged; the PR detail cannot be read, and the
+    // real merge landed a tree that is not the restore target.
+    harness.publisher.queueMergedHead = '7'.repeat(40);
+    harness.publisher.mergedTreeOverride = 'tree:with-newer-commit';
+    harness.publisher.failRollbackDetail = true;
+    await runMergeWorker();
+    const [failed] = await harness.database
+      .select()
+      .from(rollbackRequests)
+      .where(eq(rollbackRequests.id, row!.id));
+    expect(failed?.state).toBe('failed');
+    expect(failed?.mergedSha).toBe(ROLLBACK_MERGED);
+    expect(failed?.message).toContain('Git tree 不是恢复目标');
+    const [publication] = await harness.database
+      .select()
+      .from(organizationPublications)
+      .where(eq(organizationPublications.id, harness.publicationId));
+    expect(publication?.rollbackState).not.toBe('merged');
+    // The old authorisation is still invalidated, and no merge was requested.
+    const [operation] = await harness.database
+      .select()
+      .from(publicationMergeOperations)
+      .where(eq(publicationMergeOperations.publicationId, harness.publicationId));
+    expect(operation?.state).toBe('superseded');
+    expect(harness.publisher.rollbackMergeCalls).toHaveLength(0);
+  });
+
+  it('converges once the queued merge detail and its tree become readable', async () => {
+    const cookie = harness.cookies.get('Rikkanary') ?? '';
+    await initiate(cookie);
+    await runRollbackWorker();
+    const row = await latestRollback();
+    await requestRollbackMerge(adminCookie(), row!.id, row!.prHeadSha!);
+    await stageEnqueuedOperation();
+
+    // The queue reports the merge and the commit read fails: no outcome is claimed.
+    harness.publisher.rollbackState = 'merged';
+    harness.publisher.failRollbackDetail = true;
+    harness.publisher.failMergedTreeRead = true;
+    await runMergeWorker();
+    const [pending] = await harness.database
+      .select()
+      .from(rollbackRequests)
+      .where(eq(rollbackRequests.id, row!.id));
+    expect(pending?.state).toBe('open');
+    const [pendingPublication] = await harness.database
+      .select()
+      .from(organizationPublications)
+      .where(eq(organizationPublications.id, harness.publicationId));
+    expect(pendingPublication?.rollbackState).not.toBe('merged');
+
+    // Both reads recover; the same merge SHA confirms the restore target's tree.
+    harness.publisher.failRollbackDetail = false;
+    harness.publisher.failMergedTreeRead = false;
+    await stageEnqueuedOperation();
+    await runMergeWorker();
+    const [merged] = await harness.database
+      .select()
+      .from(rollbackRequests)
+      .where(eq(rollbackRequests.id, row!.id));
+    expect(merged?.state).toBe('merged');
+    expect(merged?.mergedSha).toBe(ROLLBACK_MERGED);
+    expect(harness.publisher.rollbackMergeCalls).toHaveLength(0);
+  });
+
+  it('retries the tree check after a squash merge instead of failing on a read error', async () => {
+    const cookie = harness.cookies.get('Rikkanary') ?? '';
+    await initiate(cookie);
+    await runRollbackWorker();
+    const row = await latestRollback();
+    await requestRollbackMerge(adminCookie(), row!.id, row!.prHeadSha!);
+
+    // The squash succeeds, but the merged commit cannot be read on the first pass.
+    harness.publisher.failMergedTreeRead = true;
+    await runMergeWorker();
+    const [pending] = await harness.database
+      .select()
+      .from(rollbackRequests)
+      .where(eq(rollbackRequests.id, row!.id));
+    expect(pending?.state).toBe('open');
+    expect(pending?.mergedSha).toBe(ROLLBACK_MERGED);
+    expect(harness.publisher.rollbackMergeCalls).toHaveLength(1);
+
+    // The read recovers; the same SHA confirms the restore and no second merge is
+    // requested.
+    harness.publisher.failMergedTreeRead = false;
+    await stageEnqueuedOperation();
+    await runMergeWorker();
+    const [merged] = await harness.database
+      .select()
+      .from(rollbackRequests)
+      .where(eq(rollbackRequests.id, row!.id));
+    expect(merged?.state).toBe('merged');
+    expect(merged?.mergedSha).toBe(ROLLBACK_MERGED);
+    expect(harness.publisher.rollbackMergeCalls).toHaveLength(1);
   });
 
   it('keeps an external merge pending while the tree read fails, then confirms it', async () => {

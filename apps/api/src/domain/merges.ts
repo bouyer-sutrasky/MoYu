@@ -1816,10 +1816,10 @@ async function markMerged(
       .from(rollbackRequests)
       .where(eq(rollbackRequests.id, context.operation.rollbackRequestId!))
       .limit(1);
-    const treeOk = rollbackRow
-      ? await rollbackTreeMatches(publisher, context.repository, rollbackRow, mergedSha)
-      : false;
-    if (!treeOk) {
+    const verdict = rollbackRow
+      ? await rollbackTreeVerdict(publisher, context.repository, rollbackRow, mergedSha)
+      : 'unknown';
+    if (verdict === 'mismatch') {
       await database
         .update(rollbackRequests)
         .set({
@@ -1839,6 +1839,39 @@ async function markMerged(
         context,
         '回滚 PR 已合入，但合入提交的 Git tree 不是恢复目标；未标记已回滚。',
       );
+      return false;
+    }
+    if (verdict === 'unknown') {
+      // A read failure is not an outcome. Keep the rollback pending on the real
+      // SHA and put the operation back into its retryable audit state, which only
+      // re-reads remote facts and never calls the merge API again.
+      await database
+        .update(rollbackRequests)
+        .set({
+          state: 'open',
+          prState: 'merged',
+          prHeadSha: pull.headSha,
+          mergedSha,
+          mergedAt,
+          message: `回滚 PR 已合入（${(mergedSha ?? '').slice(0, 7)}），但暂时无法核对合入提交的 Git tree；稍后重试。`,
+          leaseToken: null,
+          leaseExpiresAt: null,
+          updatedAt: new Date(),
+        })
+        .where(eq(rollbackRequests.id, context.operation.rollbackRequestId!));
+      await markOperation(database, context.operation.id, context.leaseToken, {
+        state: 'enqueued',
+        message: '回滚 PR 已合入；暂时无法核对合入提交的 Git tree，稍后重试。',
+        response: {
+          remoteMerged: true,
+          headSha: pull.headSha,
+          mergeCommitSha: mergedSha,
+          mergedAt: pull.mergedAt,
+        },
+        lastCheckedAt: new Date(),
+        leaseToken: null,
+        leaseExpiresAt: null,
+      });
       return false;
     }
   }
@@ -1916,29 +1949,30 @@ export function isRollbackOperation(operation: PublicationMergeOperation): boole
  * columns must never be overwritten with the rollback PR's facts.
  */
 /**
- * Proves that the merge commit really has the restore target's Git tree.
+ * Judges a real merge by its commit's Git tree: the one verdict every landing path
+ * uses (squash, merge queue, external merge, independent rollback sync).
  *
- * GitHub squash-merges the PR head onto the *current* base, so a base that moved
- * after the rollback was built can keep newer commits, and a head whose tree was
- * rewritten is not the restore target either. In both cases a merge happened but
- * the documented contract was not met, and the rollback must not claim 「已回滚」.
+ * `unknown` means the read itself failed, so nothing may be concluded and the
+ * caller must keep the rollback pending and retry. Only a successful read that
+ * differs from the restore target is a `mismatch` -- writing a terminal failure
+ * from a transient 5xx would report a wrong outcome and skip the retry.
  */
-async function rollbackTreeMatches(
+async function rollbackTreeVerdict(
   publisher: GitHubPublisher | null,
   repository: Repository,
   rollback: { baseParentSha: string | null },
   mergedSha: string | null,
-): Promise<boolean> {
+): Promise<'match' | 'mismatch' | 'unknown'> {
   const treeReader = publisher ? asRollbackPublisher(publisher) : null;
-  if (!treeReader?.getCommit || !mergedSha || !rollback.baseParentSha) return false;
+  if (!treeReader?.getCommit || !mergedSha || !rollback.baseParentSha) return 'unknown';
   try {
     const [merged, target] = await Promise.all([
       treeReader.getCommit(repository.fullName, mergedSha),
       treeReader.getCommit(repository.fullName, rollback.baseParentSha),
     ]);
-    return merged.treeSha === target.treeSha;
+    return merged.treeSha === target.treeSha ? 'match' : 'mismatch';
   } catch {
-    return false;
+    return 'unknown';
   }
 }
 
@@ -1959,11 +1993,30 @@ async function recordExternalRollbackMerge(
   // Only a merge whose commit really has the restore target's tree counts as
   // rolled back. A merge that landed another tree is reported as a failed rollback
   // with the actual SHA, so the team feed never claims a restore that did not happen.
-  const treeOk =
+  const verdict =
     publisher && repository
-      ? await rollbackTreeMatches(publisher, repository, existing, pull.mergeCommitSha)
-      : false;
-  if (!treeOk) {
+      ? await rollbackTreeVerdict(publisher, repository, existing, pull.mergeCommitSha)
+      : 'unknown';
+  if (verdict === 'unknown') {
+    // Keep it pending on the real SHA so a later read can decide; a transient read
+    // failure must not be recorded as a failed rollback.
+    await database
+      .update(rollbackRequests)
+      .set({
+        state: 'open',
+        prState: 'merged',
+        prHeadSha: pull.headSha,
+        mergedSha: pull.mergeCommitSha,
+        mergedAt: pull.mergedAt ? new Date(pull.mergedAt) : new Date(),
+        message: `回滚 PR 已合入（${(pull.mergeCommitSha ?? '').slice(0, 7)}），但暂时无法核对合入提交的 Git tree；稍后重试。`,
+        leaseToken: null,
+        leaseExpiresAt: null,
+        updatedAt: new Date(),
+      })
+      .where(eq(rollbackRequests.id, operation.rollbackRequestId));
+    return;
+  }
+  if (verdict === 'mismatch') {
     await database
       .update(rollbackRequests)
       .set({
@@ -2081,6 +2134,79 @@ async function backfillMergedAudit(
  * Persist the confirmed fact in a retryable state. `pollEnqueued` only reads
  * remote state; it never calls the merge API, so this cannot merge twice.
  */
+/**
+ * Records a merge the queue reported, without a readable PR detail.
+ *
+ * The queue's merge SHA is a real GitHub fact, so the tree judgement can still be
+ * made from it. `unknown` keeps the rollback pending instead of claiming either
+ * outcome, so a later reconcile can finish the check.
+ */
+async function recordQueueMergedRollback(
+  database: Database,
+  context: ProcessContext,
+  publisher: GitHubMergePublisher,
+  merged: { headSha: string; mergeCommitSha: string | null; mergedAt: Date },
+): Promise<void> {
+  const [rollback] = await database
+    .select()
+    .from(rollbackRequests)
+    .where(eq(rollbackRequests.id, context.operation.rollbackRequestId!))
+    .limit(1);
+  if (!rollback) return;
+  const verdict = await rollbackTreeVerdict(
+    publisher,
+    context.repository,
+    rollback,
+    merged.mergeCommitSha,
+  );
+  const base = {
+    prState: 'merged' as const,
+    prHeadSha: merged.headSha,
+    mergedSha: merged.mergeCommitSha,
+    mergedAt: merged.mergedAt,
+    leaseToken: null,
+    leaseExpiresAt: null,
+    updatedAt: new Date(),
+  };
+  const patch =
+    verdict === 'match'
+      ? {
+          ...base,
+          state: 'merged' as const,
+          message: '回滚 PR 已由其他操作合入；已按 GitHub 事实更新记录。',
+        }
+      : verdict === 'mismatch'
+        ? {
+            ...base,
+            state: 'failed' as const,
+            message: `回滚 PR 已合入（${(merged.mergeCommitSha ?? '').slice(0, 7)}），但合入提交的 Git tree 不是恢复目标；未标记已回滚，请核对后重新发起。`,
+          }
+        : {
+            ...base,
+            state: 'open' as const,
+            message: `回滚 PR 已合入（${(merged.mergeCommitSha ?? '').slice(0, 7)}），但暂时无法核对合入提交的 Git tree；稍后重试。`,
+          };
+  const [updated] = await database
+    .update(rollbackRequests)
+    .set(patch)
+    .where(eq(rollbackRequests.id, context.operation.rollbackRequestId!))
+    .returning();
+  if (!updated || patch.state !== 'merged') return;
+  await database
+    .update(organizationPublications)
+    .set({
+      rollbackState: 'merged',
+      rollbackPrNumber: updated.prNumber,
+      rollbackPrUrl: updated.prUrl,
+      rollbackRequestedBy: updated.requestedBy,
+      rollbackCompleteness: null,
+      rollbackMergedSha: updated.mergedSha,
+      rollbackMergedAt: updated.mergedAt,
+      updatedAt: new Date(),
+    })
+    .where(eq(organizationPublications.id, updated.publicationId));
+}
+
 async function awaitMergedAudit(
   database: Database,
   context: ProcessContext,
@@ -2626,20 +2752,20 @@ async function pollEnqueued(
         detail = null;
       }
       if (detail && detail.headSha === queue.headSha) {
-        await recordExternalMerge(database, publication, detail, context.operation);
+        await recordExternalMerge(database, publication, detail, context.operation, {
+          publisher,
+          repository,
+        });
       } else if (isRollbackOperation(context.operation)) {
-        // Never write the rollback PR's facts onto the original published PR.
-        await database
-          .update(rollbackRequests)
-          .set({
-            state: 'merged',
-            prHeadSha: queue.headSha,
-            mergedSha: queue.mergeCommitSha,
-            mergedAt: queue.mergedAt ? new Date(queue.mergedAt) : new Date(),
-            message: '回滚 PR 已由其他操作合入；已按 GitHub 事实更新记录。',
-            updatedAt: new Date(),
-          })
-          .where(eq(rollbackRequests.id, context.operation.rollbackRequestId!));
+        // The queue confirms a merge of another head, and the PR detail may not be
+        // readable yet. Never write the rollback PR's facts onto the original
+        // published PR, and never claim the restore without checking the merged
+        // commit's tree: the queue's own SHA is enough to make that judgement.
+        await recordQueueMergedRollback(database, context, publisher, {
+          headSha: queue.headSha,
+          mergeCommitSha: queue.mergeCommitSha,
+          mergedAt: queue.mergedAt ? new Date(queue.mergedAt) : new Date(),
+        });
       } else {
         await database
           .update(organizationPublications)
@@ -2671,7 +2797,10 @@ async function pollEnqueued(
     }
     if (detail && detail.headSha !== operation.expectedHeadSha) {
       if (detail.state === 'merged') {
-        await recordExternalMerge(database, publication, detail, context.operation);
+        await recordExternalMerge(database, publication, detail, context.operation, {
+          publisher,
+          repository,
+        });
       }
       await failOperation(
         database,
