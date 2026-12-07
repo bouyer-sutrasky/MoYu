@@ -2225,11 +2225,46 @@ async function rollbackForOperation(
   return { baseParentSha: row?.baseParentSha ?? null };
 }
 
+/**
+ * Stores the merge a queue snapshot confirmed, without touching the operation's
+ * state or lease.
+ *
+ * Once GitHub says a merge happened, that fact must survive a failed projection
+ * write: otherwise the next tick could read a lagging `open` snapshot, find no queue
+ * entry, and wrongly mark the operation `dequeued`.
+ */
+async function persistConfirmedMerge(
+  database: Database,
+  operation: PublicationMergeOperation,
+  queue: GitHubPullRequestQueueState,
+): Promise<void> {
+  const response = {
+    ...(typeof operation.response === 'object' && operation.response !== null
+      ? operation.response
+      : {}),
+    remoteMerged: true,
+    headSha: queue.headSha,
+    mergeCommitSha: queue.mergeCommitSha,
+    mergedAt: queue.mergedAt,
+  };
+  await database
+    .update(publicationMergeOperations)
+    .set({ response, updatedAt: new Date() })
+    .where(
+      and(
+        eq(publicationMergeOperations.id, operation.id),
+        sql`${publicationMergeOperations.state} <> 'merged'`,
+      ),
+    );
+}
+
 async function recordQueueMergedRollback(
   database: Database,
   context: ProcessContext,
   publisher: GitHubMergePublisher,
   merged: { headSha: string; mergeCommitSha: string | null; mergedAt: Date },
+  /** A verdict already computed for this exact merge, so it is not read twice. */
+  knownVerdict?: 'match' | 'mismatch' | 'unknown',
 ): Promise<'match' | 'mismatch' | 'unknown'> {
   const [rollback] = await database
     .select()
@@ -2237,12 +2272,9 @@ async function recordQueueMergedRollback(
     .where(eq(rollbackRequests.id, context.operation.rollbackRequestId!))
     .limit(1);
   if (!rollback) return 'unknown';
-  const verdict = await rollbackTreeVerdict(
-    publisher,
-    context.repository,
-    rollback,
-    merged.mergeCommitSha,
-  );
+  const verdict =
+    knownVerdict ??
+    (await rollbackTreeVerdict(publisher, context.repository, rollback, merged.mergeCommitSha));
   const base = {
     prState: 'merged' as const,
     prHeadSha: merged.headSha,
@@ -2856,6 +2888,10 @@ async function pollEnqueued(
   }
 
   if (queue.state === 'merged') {
+    // Persist the confirmed merge before anything that can throw. If a later
+    // transaction or read fails, the next tick must retry *this* merge result --
+    // never go back to a queue snapshot that may have gone stale open.
+    await persistConfirmedMerge(database, operation, queue);
     // The queue snapshot is the authority for what landed: which head merged and
     // which commit it produced. REST may lag (still open, another head) or even
     // disagree on the SHA, so it is only used to enrich the audit when it confirms
@@ -2942,17 +2978,26 @@ async function pollEnqueued(
       // depend on the audit fields. Record it now so the rollback state is correct
       // even while the audit is still catching up.
       if (isRollbackOperation(operation)) {
+        // One read decides both the rollback record and the authorisation outcome:
+        // two reads of the same merge could disagree on a transient failure and
+        // leave a pending rollback next to a failed request.
         const verdict = await rollbackTreeVerdict(
           publisher,
           repository,
           await rollbackForOperation(database, operation),
           queue.mergeCommitSha,
         );
-        await recordQueueMergedRollback(database, context, publisher, {
-          headSha: queue.headSha,
-          mergeCommitSha: queue.mergeCommitSha,
-          mergedAt: queue.mergedAt ? new Date(queue.mergedAt) : new Date(),
-        });
+        await recordQueueMergedRollback(
+          database,
+          context,
+          publisher,
+          {
+            headSha: queue.headSha,
+            mergeCommitSha: queue.mergeCommitSha,
+            mergedAt: queue.mergedAt ? new Date(queue.mergedAt) : new Date(),
+          },
+          verdict,
+        );
         if (verdict === 'mismatch') {
           await failOperation(
             database,

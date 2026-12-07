@@ -116,6 +116,8 @@ class FakeRollbackPublisher implements GitHubRollbackPublisher {
   failRollbackDetail = false;
   /** Enables the merge queue so the enqueue path is exercised. */
   queueEnabled = false;
+  /** Forces the queue snapshot state while REST keeps its own view (lagging open). */
+  queueStateOverride: 'open' | 'merged' | null = null;
   /** Simulates a lost enqueue response: the request may still have enqueued. */
   loseEnqueueResponse = false;
   /**
@@ -232,6 +234,7 @@ class FakeRollbackPublisher implements GitHubRollbackPublisher {
     this.queueMergedSha = ROLLBACK_MERGED;
     this.failRollbackDetail = false;
     this.queueEnabled = false;
+    this.queueStateOverride = null;
     this.loseEnqueueResponse = false;
     this.queueMergedAfterEnqueue = false;
     this.detailStaleOpen = false;
@@ -507,7 +510,7 @@ class FakeRollbackPublisher implements GitHubRollbackPublisher {
       isMergeQueueEnabled: this.queueEnabled,
       mergeMethod: 'SQUASH',
       entry: null as GitHubMergeQueueEntry | null,
-      state: this.rollbackState,
+      state: this.queueStateOverride ?? this.rollbackState,
       baseBranch: 'main',
       mergeStateStatus: this.rollbackMergeState,
       mergedAt: this.rollbackState === 'merged' ? '2026-12-06T09:00:00.000Z' : null,
@@ -1837,6 +1840,109 @@ describe('member-initiated rollback', () => {
       .where(eq(rollbackRequests.id, row!.id));
     expect(merged?.state).toBe('merged');
     expect(merged?.mergedSha).toBe(ROLLBACK_MERGED);
+  });
+
+  it('retries the confirmed merge from a stale open queue instead of dequeuing it', async () => {
+    const cookie = harness.cookies.get('Rikkanary') ?? '';
+    await initiate(cookie);
+    await runRollbackWorker();
+    const row = await latestRollback();
+    await requestRollbackMerge(adminCookie(), row!.id, row!.prHeadSha!);
+    await stageEnqueuedOperation();
+
+    // First pass: the queue confirms the merge, but the projection write inside the
+    // transaction fails. The confirmed facts must survive so the retry stays on this
+    // merge result.
+    harness.publisher.rollbackState = 'merged';
+    const fail = { value: true };
+    await runMergeWorker(databaseFailingProjectionWrite(fail) as typeof harness.database);
+    const [retrying] = await harness.database
+      .select()
+      .from(publicationMergeOperations)
+      .where(eq(publicationMergeOperations.publicationId, harness.publicationId));
+    expect(retrying?.state).toBe('enqueued');
+    expect((retrying?.response as { remoteMerged?: boolean })?.remoteMerged).toBe(true);
+    expect((retrying?.response as { mergeCommitSha?: string })?.mergeCommitSha).toBe(
+      ROLLBACK_MERGED,
+    );
+
+    // The queue now lags: it reports open with no entry, and REST is still open too.
+    // Without the persisted fact this pass would be marked `dequeued`.
+    fail.value = false;
+    harness.publisher.queueStateOverride = 'open';
+    harness.publisher.detailStaleOpen = true;
+    await stageEnqueuedOperation();
+    await runMergeWorker();
+    let [after] = await harness.database
+      .select()
+      .from(publicationMergeOperations)
+      .where(eq(publicationMergeOperations.publicationId, harness.publicationId));
+    expect(after?.state).not.toBe('dequeued');
+    expect(after?.state).toBe('enqueued');
+    expect(harness.publisher.enqueueCalls).toBe(0);
+    expect(harness.publisher.rollbackMergeCalls).toHaveLength(0);
+
+    // REST and the queue catch up; the original confirmed SHA finishes the merge.
+    harness.publisher.queueStateOverride = null;
+    harness.publisher.detailStaleOpen = false;
+    await runAuditRetry();
+    [after] = await harness.database
+      .select()
+      .from(publicationMergeOperations)
+      .where(eq(publicationMergeOperations.publicationId, harness.publicationId));
+    expect(after?.state).toBe('merged');
+    expect(after?.mergedSha).toBe(ROLLBACK_MERGED);
+    expect(harness.publisher.enqueueCalls).toBe(0);
+    expect(harness.publisher.rollbackMergeCalls).toHaveLength(0);
+    const [rollback] = await harness.database
+      .select()
+      .from(rollbackRequests)
+      .where(eq(rollbackRequests.id, row!.id));
+    expect(rollback?.state).toBe('merged');
+    expect(rollback?.mergedSha).toBe(ROLLBACK_MERGED);
+  });
+
+  it('keeps the rollback and the audit consistent when the tree read is transient', async () => {
+    const cookie = harness.cookies.get('Rikkanary') ?? '';
+    await initiate(cookie);
+    await runRollbackWorker();
+    const row = await latestRollback();
+    await requestRollbackMerge(adminCookie(), row!.id, row!.prHeadSha!);
+    await stageEnqueuedOperation();
+
+    // The merge is confirmed but the tree cannot be read: both records must agree
+    // that the result is still unknown, never one pending and the other failed.
+    harness.publisher.rollbackState = 'merged';
+    harness.publisher.failMergedTreeRead = true;
+    await runMergeWorker();
+    const [pendingRollback] = await harness.database
+      .select()
+      .from(rollbackRequests)
+      .where(eq(rollbackRequests.id, row!.id));
+    const [pendingOperation] = await harness.database
+      .select()
+      .from(publicationMergeOperations)
+      .where(eq(publicationMergeOperations.publicationId, harness.publicationId));
+    expect(pendingRollback?.state).toBe('open');
+    expect(pendingOperation?.state).toBe('enqueued');
+    expect(pendingRollback?.state).not.toBe('failed');
+    expect(pendingOperation?.state).not.toBe('failed');
+
+    // The read recovers; one verdict drives both records to the same outcome.
+    harness.publisher.failMergedTreeRead = false;
+    await runAuditRetry();
+    const [mergedRollback] = await harness.database
+      .select()
+      .from(rollbackRequests)
+      .where(eq(rollbackRequests.id, row!.id));
+    const [mergedOperation] = await harness.database
+      .select()
+      .from(publicationMergeOperations)
+      .where(eq(publicationMergeOperations.publicationId, harness.publicationId));
+    expect(mergedRollback?.state).toBe('merged');
+    expect(mergedOperation?.state).toBe('merged');
+    expect(mergedRollback?.mergedSha).toBe(ROLLBACK_MERGED);
+    expect(mergedOperation?.mergedSha).toBe(ROLLBACK_MERGED);
   });
 
   it('verifies the queue-confirmed merge SHA when REST disagrees on the same head', async () => {
