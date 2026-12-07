@@ -118,6 +118,12 @@ class FakeRollbackPublisher implements GitHubRollbackPublisher {
   queueEnabled = false;
   /** Simulates a lost enqueue response: the request may still have enqueued. */
   loseEnqueueResponse = false;
+  /**
+   * The queue only reports `queueMergedHead` after an enqueue was attempted, so
+   * the first read still sees the open PR and the lost-response re-read is what
+   * observes the other head's merge.
+   */
+  queueMergedAfterEnqueue = false;
   /** REST lags behind the queue: the detail still reports the PR as open. */
   detailStaleOpen = false;
   /** Fails detail reads only once an enqueue attempt happened (lost response). */
@@ -223,6 +229,7 @@ class FakeRollbackPublisher implements GitHubRollbackPublisher {
     this.failRollbackDetail = false;
     this.queueEnabled = false;
     this.loseEnqueueResponse = false;
+    this.queueMergedAfterEnqueue = false;
     this.detailStaleOpen = false;
     this.failRollbackDetailAfterEnqueue = false;
     this.enqueueAttempted = false;
@@ -461,12 +468,14 @@ class FakeRollbackPublisher implements GitHubRollbackPublisher {
   }
 
   async getPullRequestQueueState(): Promise<GitHubPullRequestQueueState> {
-    if (this.queueMergedHead) {
+    const queueMergedHead =
+      this.queueMergedAfterEnqueue && !this.enqueueAttempted ? null : this.queueMergedHead;
+    if (queueMergedHead) {
       // The queue reports a merge of a different head; the PR detail may be
       // unreadable at the same time, which is the path under test.
       return {
         pullRequestId: 'PR_node_78',
-        headSha: this.queueMergedHead,
+        headSha: queueMergedHead,
         isInMergeQueue: false,
         isMergeQueueEnabled: this.queueEnabled,
         mergeMethod: 'SQUASH',
@@ -1460,22 +1469,22 @@ describe('member-initiated rollback', () => {
     expect(publication?.rollbackState).not.toBe('merged');
   });
 
-  it('keeps the source PR intact when a lost enqueue response merged another head', async () => {
+  it('keeps the source PR intact when the first queue read finds another head merged', async () => {
     const cookie = harness.cookies.get('Rikkanary') ?? '';
     await initiate(cookie);
     await runRollbackWorker();
     const row = await latestRollback();
     await requestRollbackMerge(adminCookie(), row!.id, row!.prHeadSha!);
 
-    // The enqueue response is lost; the queue then confirms another head merged and
-    // the PR detail cannot be read. The rollback PR's SHA must never be written onto
-    // the original published PR, and the result still comes from the real tree.
+    // The very first queue read already shows another head merged. The rollback
+    // PR's SHA must never be written onto the original published PR, and the
+    // result still comes from the real tree of what the queue confirmed.
     harness.publisher.queueEnabled = true;
-    harness.publisher.loseEnqueueResponse = true;
     harness.publisher.queueMergedHead = '7'.repeat(40);
     harness.publisher.mergedTreeOverride = 'tree:with-newer-commit';
-    harness.publisher.failRollbackDetailAfterEnqueue = true;
     await runMergeWorker();
+    expect(harness.publisher.enqueueCalls).toBe(0);
+    expect(harness.publisher.rollbackMergeCalls).toHaveLength(0);
 
     const [publication] = await harness.database
       .select()
@@ -1498,6 +1507,55 @@ describe('member-initiated rollback', () => {
     expect(rollback?.state).toBe('failed');
     expect(rollback?.mergedSha).toBe(ROLLBACK_MERGED);
     expect(rollback?.message).toContain('Git tree 不是恢复目标');
+  });
+
+  it('keeps the source PR intact when a lost enqueue response merged another head', async () => {
+    const cookie = harness.cookies.get('Rikkanary') ?? '';
+    await initiate(cookie);
+    await runRollbackWorker();
+    const row = await latestRollback();
+    await requestRollbackMerge(adminCookie(), row!.id, row!.prHeadSha!);
+
+    // The first queue read is the open PR, so the worker tries to enqueue; the
+    // response is lost. The recovery read then finds another head merged while REST
+    // detail is unreadable. The original PR record must survive, and the rollback is
+    // judged from the queue's real merge SHA, not from the rollback PR's facts.
+    harness.publisher.queueEnabled = true;
+    harness.publisher.loseEnqueueResponse = true;
+    harness.publisher.queueMergedAfterEnqueue = true;
+    harness.publisher.queueMergedHead = '7'.repeat(40);
+    harness.publisher.mergedTreeOverride = 'tree:with-newer-commit';
+    harness.publisher.failRollbackDetailAfterEnqueue = true;
+    await runMergeWorker();
+    expect(harness.publisher.enqueueCalls).toBe(1);
+
+    const [publication] = await harness.database
+      .select()
+      .from(organizationPublications)
+      .where(eq(organizationPublications.id, harness.publicationId));
+    expect(publication?.prHeadSha).toBe(SOURCE_HEAD);
+    expect(publication?.mergedSha).toBe(SOURCE_MERGED);
+    expect(publication?.rollbackState).not.toBe('merged');
+
+    const [operation] = await harness.database
+      .select()
+      .from(publicationMergeOperations)
+      .where(eq(publicationMergeOperations.publicationId, harness.publicationId));
+    expect(operation?.state).toBe('superseded');
+
+    const [rollback] = await harness.database
+      .select()
+      .from(rollbackRequests)
+      .where(eq(rollbackRequests.id, row!.id));
+    expect(rollback?.state).toBe('failed');
+    expect(rollback?.mergedSha).toBe(ROLLBACK_MERGED);
+    expect(rollback?.message).toContain('Git tree 不是恢复目标');
+
+    // The old authorisation is terminal: a later tick must not enqueue or merge
+    // again from the stale request.
+    await runMergeWorker();
+    expect(harness.publisher.enqueueCalls).toBe(1);
+    expect(harness.publisher.rollbackMergeCalls).toHaveLength(0);
   });
 
   it('does not trust a stale open REST detail after the queue confirmed the merge', async () => {
