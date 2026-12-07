@@ -1635,6 +1635,170 @@ describe('member-initiated rollback', () => {
     expect(merged?.mergedSha).toBe(ROLLBACK_MERGED);
   });
 
+  it('drives the audit from the tree verdict when REST is unreadable (match)', async () => {
+    const cookie = harness.cookies.get('Rikkanary') ?? '';
+    await initiate(cookie);
+    await runRollbackWorker();
+    const row = await latestRollback();
+    await requestRollbackMerge(adminCookie(), row!.id, row!.prHeadSha!);
+    await stageEnqueuedOperation();
+
+    // The queue confirms the authorised head merged with the restore target's tree;
+    // REST cannot be read at all.
+    harness.publisher.rollbackState = 'merged';
+    harness.publisher.failRollbackDetail = true;
+    await runMergeWorker();
+
+    const [rollback] = await harness.database
+      .select()
+      .from(rollbackRequests)
+      .where(eq(rollbackRequests.id, row!.id));
+    expect(rollback?.state).toBe('merged');
+    const [operation] = await harness.database
+      .select()
+      .from(publicationMergeOperations)
+      .where(eq(publicationMergeOperations.publicationId, harness.publicationId));
+    expect(operation?.state).toBe('merged');
+    expect(operation?.mergedSha).toBe(ROLLBACK_MERGED);
+    const [publication] = await harness.database
+      .select()
+      .from(organizationPublications)
+      .where(eq(organizationPublications.id, harness.publicationId));
+    expect(publication?.rollbackState).toBe('merged');
+  });
+
+  it('drives the audit from the tree verdict when REST is unreadable (mismatch)', async () => {
+    const cookie = harness.cookies.get('Rikkanary') ?? '';
+    await initiate(cookie);
+    await runRollbackWorker();
+    const row = await latestRollback();
+    await requestRollbackMerge(adminCookie(), row!.id, row!.prHeadSha!);
+    await stageEnqueuedOperation();
+
+    harness.publisher.rollbackState = 'merged';
+    harness.publisher.failRollbackDetail = true;
+    harness.publisher.mergedTreeOverride = 'tree:with-newer-commit';
+    await runMergeWorker();
+
+    // A failed restore and a successful audit must never coexist.
+    const [rollback] = await harness.database
+      .select()
+      .from(rollbackRequests)
+      .where(eq(rollbackRequests.id, row!.id));
+    expect(rollback?.state).toBe('failed');
+    const [operation] = await harness.database
+      .select()
+      .from(publicationMergeOperations)
+      .where(eq(publicationMergeOperations.publicationId, harness.publicationId));
+    expect(operation?.state).toBe('failed');
+    const [publication] = await harness.database
+      .select()
+      .from(organizationPublications)
+      .where(eq(organizationPublications.id, harness.publicationId));
+    expect(publication?.rollbackState).not.toBe('merged');
+  });
+
+  it('keeps the audit retryable when the tree cannot be read, then converges once', async () => {
+    const cookie = harness.cookies.get('Rikkanary') ?? '';
+    await initiate(cookie);
+    await runRollbackWorker();
+    const row = await latestRollback();
+    await requestRollbackMerge(adminCookie(), row!.id, row!.prHeadSha!);
+    await stageEnqueuedOperation();
+
+    harness.publisher.rollbackState = 'merged';
+    harness.publisher.failRollbackDetail = true;
+    harness.publisher.failMergedTreeRead = true;
+    await runMergeWorker();
+
+    const [retrying] = await harness.database
+      .select()
+      .from(rollbackRequests)
+      .where(eq(rollbackRequests.id, row!.id));
+    expect(retrying?.state).toBe('open');
+    const [pending] = await harness.database
+      .select()
+      .from(publicationMergeOperations)
+      .where(eq(publicationMergeOperations.publicationId, harness.publicationId));
+    expect(pending?.state).toBe('enqueued');
+    expect(pending?.mergedSha).toBeNull();
+    // The confirmed queue facts were persisted for the retry to reuse.
+    expect((pending?.response as { mergeCommitSha?: string })?.mergeCommitSha).toBe(
+      ROLLBACK_MERGED,
+    );
+
+    harness.publisher.failRollbackDetail = false;
+    harness.publisher.failMergedTreeRead = false;
+    await stageEnqueuedOperation();
+    await runMergeWorker();
+    const [merged] = await harness.database
+      .select()
+      .from(rollbackRequests)
+      .where(eq(rollbackRequests.id, row!.id));
+    expect(merged?.state).toBe('merged');
+    expect(merged?.mergedSha).toBe(ROLLBACK_MERGED);
+    expect(harness.publisher.rollbackMergeCalls).toHaveLength(0);
+  });
+
+  it('keeps the queue-confirmed SHA across inconsistent REST audit reads', async () => {
+    const cookie = harness.cookies.get('Rikkanary') ?? '';
+    await initiate(cookie);
+    await runRollbackWorker();
+    const row = await latestRollback();
+    await requestRollbackMerge(adminCookie(), row!.id, row!.prHeadSha!);
+    await stageEnqueuedOperation();
+
+    // First pass: the merged commit cannot be read, so the audit stays pending on
+    // the queue's confirmed SHA.
+    harness.publisher.rollbackState = 'merged';
+    harness.publisher.failMergedTreeRead = true;
+    await runMergeWorker();
+    let [operation] = await harness.database
+      .select()
+      .from(publicationMergeOperations)
+      .where(eq(publicationMergeOperations.publicationId, harness.publicationId));
+    expect(operation?.state).toBe('enqueued');
+
+    // REST then reports a different head: a lagging snapshot, not a supersession.
+    harness.publisher.detailHeadOverride = 'b'.repeat(40);
+    await stageEnqueuedOperation();
+    await runMergeWorker();
+    [operation] = await harness.database
+      .select()
+      .from(publicationMergeOperations)
+      .where(eq(publicationMergeOperations.publicationId, harness.publicationId));
+    expect(operation?.state).toBe('enqueued');
+
+    // Then the same head but another commit: still not the confirmed SHA.
+    harness.publisher.detailHeadOverride = null;
+    harness.publisher.detailMergeSha = 'c'.repeat(40);
+    harness.publisher.commitTrees.set('c'.repeat(40), 'tree:somewhere-else');
+    harness.publisher.failMergedTreeRead = false;
+    await stageEnqueuedOperation();
+    await runMergeWorker();
+    [operation] = await harness.database
+      .select()
+      .from(publicationMergeOperations)
+      .where(eq(publicationMergeOperations.publicationId, harness.publicationId));
+    expect(operation?.state).toBe('enqueued');
+    const [notYet] = await harness.database
+      .select()
+      .from(rollbackRequests)
+      .where(eq(rollbackRequests.id, row!.id));
+    expect(notYet?.state).toBe('open');
+
+    // REST finally agrees; the original queue SHA is what gets verified.
+    harness.publisher.detailMergeSha = null;
+    await stageEnqueuedOperation();
+    await runMergeWorker();
+    const [merged] = await harness.database
+      .select()
+      .from(rollbackRequests)
+      .where(eq(rollbackRequests.id, row!.id));
+    expect(merged?.state).toBe('merged');
+    expect(merged?.mergedSha).toBe(ROLLBACK_MERGED);
+  });
+
   it('verifies the queue-confirmed merge SHA when REST disagrees on the same head', async () => {
     const cookie = harness.cookies.get('Rikkanary') ?? '';
     await initiate(cookie);
