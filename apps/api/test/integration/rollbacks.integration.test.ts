@@ -113,7 +113,7 @@ class FakeRollbackPublisher implements GitHubRollbackPublisher {
   mergedTreeReads = 0;
   /** When set, the queue reports a merge of this head (not the authorised one). */
   queueMergedHead: string | null = null;
-  queueMergedSha = ROLLBACK_MERGED;
+  queueMergedSha: string | null = ROLLBACK_MERGED;
   /** Makes the rollback PR detail unreadable, as GitHub intermittently is. */
   failRollbackDetail = false;
   /** Enables the merge queue so the enqueue path is exercised. */
@@ -2306,6 +2306,164 @@ describe('member-initiated rollback', () => {
 
     // No later tick may enqueue or squash from the superseded authorisation.
     await runAuditRetry();
+    expect(harness.publisher.enqueueCalls).toBe(0);
+    expect(harness.publisher.rollbackMergeCalls).toHaveLength(0);
+  });
+
+  it('keeps the confirmed queue merge when the projection write aborts the tick', async () => {
+    const cookie = harness.cookies.get('Rikkanary') ?? '';
+    await initiate(cookie);
+    await runRollbackWorker();
+    const row = await latestRollback();
+    await requestRollbackMerge(adminCookie(), row!.id, row!.prHeadSha!);
+
+    // The enqueue response is lost; the recovery read confirms another head merged
+    // while REST stays unreadable. The tree is readable, so the rollback record and
+    // the team-feed projection are written together -- but that projection throws.
+    harness.publisher.queueEnabled = true;
+    harness.publisher.loseEnqueueResponse = true;
+    harness.publisher.queueMergedAfterEnqueue = true;
+    harness.publisher.queueMergedHead = '7'.repeat(40);
+    harness.publisher.failRollbackDetailAfterEnqueue = true;
+    const fail = { value: true };
+    await runMergeWorker(databaseFailingProjectionWrite(fail) as typeof harness.database);
+    expect(harness.publisher.enqueueCalls).toBe(1);
+
+    // The in-memory operation never saw the saved fact, but the stored row did. The
+    // failure must leave a retryable audit state, not `pending`, or the next pass
+    // would run the merge entry point again and issue a new remote request.
+    let [operation] = await harness.database
+      .select()
+      .from(publicationMergeOperations)
+      .where(eq(publicationMergeOperations.publicationId, harness.publicationId));
+    expect(operation?.state).toBe('enqueued');
+    expect((operation?.response as { remoteMerged?: boolean })?.remoteMerged).toBe(true);
+    expect((operation?.response as { mergeCommitSha?: string })?.mergeCommitSha).toBe(
+      ROLLBACK_MERGED,
+    );
+
+    // The remote queue now lags and reports the PR open with no entry. The natural
+    // retry must follow the persisted merge, never enqueue or squash again.
+    fail.value = false;
+    harness.publisher.queueStateOverride = 'open';
+    harness.publisher.failRollbackDetailAfterEnqueue = false;
+    await stageEnqueuedOperation();
+    await runAuditRetry();
+    [operation] = await harness.database
+      .select()
+      .from(publicationMergeOperations)
+      .where(eq(publicationMergeOperations.publicationId, harness.publicationId));
+    expect(operation?.state).toBe('superseded');
+    const [rollback] = await harness.database
+      .select()
+      .from(rollbackRequests)
+      .where(eq(rollbackRequests.id, row!.id));
+    expect(rollback?.state).toBe('merged');
+    expect(rollback?.mergedSha).toBe(ROLLBACK_MERGED);
+    const [publication] = await harness.database
+      .select()
+      .from(organizationPublications)
+      .where(eq(organizationPublications.id, harness.publicationId));
+    expect(publication?.prHeadSha).toBe(SOURCE_HEAD);
+    expect(publication?.mergedSha).toBe(SOURCE_MERGED);
+    expect(publication?.rollbackState).toBe('merged');
+    expect(harness.publisher.enqueueCalls).toBe(1);
+    expect(harness.publisher.rollbackMergeCalls).toHaveLength(0);
+  });
+
+  it('fills a missing queue merge SHA from a consistent REST detail only', async () => {
+    const cookie = harness.cookies.get('Rikkanary') ?? '';
+    await initiate(cookie);
+    await runRollbackWorker();
+    const row = await latestRollback();
+    await requestRollbackMerge(adminCookie(), row!.id, row!.prHeadSha!);
+    await stageEnqueuedOperation();
+
+    // The queue confirms another head merged but omits the commit SHA; REST reports
+    // a different head, which must never be adopted.
+    harness.publisher.queueEnabled = true;
+    harness.publisher.queueMergedHead = '7'.repeat(40);
+    harness.publisher.queueMergedSha = null;
+    harness.publisher.rollbackState = 'merged';
+    harness.publisher.detailHeadOverride = '8'.repeat(40);
+    await runMergeWorker();
+    let [operation] = await harness.database
+      .select()
+      .from(publicationMergeOperations)
+      .where(eq(publicationMergeOperations.publicationId, harness.publicationId));
+    expect(
+      (operation?.response as { mergeCommitSha?: string | null })?.mergeCommitSha ?? null,
+    ).toBeNull();
+    let [rollback] = await harness.database
+      .select()
+      .from(rollbackRequests)
+      .where(eq(rollbackRequests.id, row!.id));
+    expect(rollback?.state).toBe('open');
+
+    // REST catches up with the same merged head and a real SHA; that SHA is stored
+    // and the restore is verified from it.
+    harness.publisher.detailHeadOverride = harness.publisher.queueMergedHead;
+    await runAuditRetry();
+    [operation] = await harness.database
+      .select()
+      .from(publicationMergeOperations)
+      .where(eq(publicationMergeOperations.publicationId, harness.publicationId));
+    expect((operation?.response as { mergeCommitSha?: string })?.mergeCommitSha).toBe(
+      ROLLBACK_MERGED,
+    );
+    expect(operation?.state).toBe('superseded');
+    [rollback] = await harness.database
+      .select()
+      .from(rollbackRequests)
+      .where(eq(rollbackRequests.id, row!.id));
+    expect(rollback?.state).toBe('merged');
+    expect(rollback?.mergedSha).toBe(ROLLBACK_MERGED);
+    expect(harness.publisher.enqueueCalls).toBe(0);
+    expect(harness.publisher.rollbackMergeCalls).toHaveLength(0);
+  });
+
+  it('confirms a queued merge even after the target branch advanced past the tip gate', async () => {
+    const cookie = harness.cookies.get('Rikkanary') ?? '';
+    await initiate(cookie);
+    await runRollbackWorker();
+    const row = await latestRollback();
+    await requestRollbackMerge(adminCookie(), row!.id, row!.prHeadSha!);
+
+    // The queue already reports another head merged while REST still shows this PR
+    // open, and the target branch has moved on to the merge commit. The tip gate for
+    // an unsent squash must not hide the merge that really happened.
+    harness.publisher.queueEnabled = true;
+    harness.publisher.queueMergedHead = '7'.repeat(40);
+    harness.publisher.branchTips.main = ROLLBACK_MERGED;
+    await runMergeWorker();
+
+    const [publication] = await harness.database
+      .select()
+      .from(organizationPublications)
+      .where(eq(organizationPublications.id, harness.publicationId));
+    expect(publication?.prHeadSha).toBe(SOURCE_HEAD);
+    expect(publication?.mergedSha).toBe(SOURCE_MERGED);
+    let [operation] = await harness.database
+      .select()
+      .from(publicationMergeOperations)
+      .where(eq(publicationMergeOperations.publicationId, harness.publicationId));
+    expect((operation?.response as { mergeCommitSha?: string })?.mergeCommitSha).toBe(
+      ROLLBACK_MERGED,
+    );
+    const [rollback] = await harness.database
+      .select()
+      .from(rollbackRequests)
+      .where(eq(rollbackRequests.id, row!.id));
+    expect(rollback?.state).toBe('merged');
+    expect(rollback?.mergedSha).toBe(ROLLBACK_MERGED);
+
+    // The authorisation is invalid, so a later tick must not enqueue or squash.
+    await runAuditRetry();
+    [operation] = await harness.database
+      .select()
+      .from(publicationMergeOperations)
+      .where(eq(publicationMergeOperations.publicationId, harness.publicationId));
+    expect(operation?.state).toBe('superseded');
     expect(harness.publisher.enqueueCalls).toBe(0);
     expect(harness.publisher.rollbackMergeCalls).toHaveLength(0);
   });

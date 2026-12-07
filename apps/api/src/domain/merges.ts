@@ -2174,9 +2174,15 @@ async function backfillMergedAudit(
     // The queue already confirmed that another head merged, and that fact lives on
     // the operation. The same rule as the first poll decides the restore from the
     // recorded SHA, so a permanently unreadable REST PR detail cannot block it.
+    // A queue payload without a merge SHA may only be completed from a REST detail
+    // that confirms the same merged head; a different head is never adopted.
+    const filledSha = consistentMergedSha(confirmed, detail);
+    const mergedSha = confirmed.mergeCommitSha ?? filledSha;
+    if (filledSha !== null)
+      await persistFilledMergeSha(database, operation, confirmed.headSha, filledSha);
     await settleQueuedOtherHead(database, context, publisher, {
       headSha: confirmed.headSha,
-      mergeCommitSha: confirmed.mergeCommitSha,
+      mergeCommitSha: mergedSha,
       mergedAt: confirmed.mergedAt ? new Date(confirmed.mergedAt) : new Date(),
     });
     return;
@@ -2290,9 +2296,12 @@ async function persistConfirmedMerge(
     mergeCommitSha: queue.mergeCommitSha,
     mergedAt: queue.mergedAt,
   };
+  // The operation must enter the read-only audit from this fact alone, so its
+  // state is part of the same write: a projection error afterwards can no longer
+  // send it back to the merge path, and a retained `open` snapshot cannot either.
   await database
     .update(publicationMergeOperations)
-    .set({ response, updatedAt: new Date() })
+    .set({ response, state: 'enqueued', updatedAt: new Date() })
     .where(
       and(
         eq(publicationMergeOperations.id, operation.id),
@@ -2301,6 +2310,41 @@ async function persistConfirmedMerge(
     );
 }
 
+/** The REST merge SHA only when the queue omitted it and the same head merged. */
+function consistentMergedSha(
+  confirmed: { headSha: string; mergeCommitSha: string | null },
+  detail: GitHubPullRequestDetail | null,
+): string | null {
+  if (confirmed.mergeCommitSha !== null) return null;
+  if (!detail || detail.state !== 'merged' || detail.headSha !== confirmed.headSha) return null;
+  return detail.mergeCommitSha;
+}
+
+/** Persists a missing queue SHA completed from a consistent REST merge detail. */
+async function persistFilledMergeSha(
+  database: Database,
+  operation: PublicationMergeOperation,
+  headSha: string,
+  mergedSha: string,
+): Promise<void> {
+  const response = {
+    ...(typeof operation.response === 'object' && operation.response !== null
+      ? operation.response
+      : {}),
+    remoteMerged: true,
+    headSha,
+    mergeCommitSha: mergedSha,
+  };
+  await database
+    .update(publicationMergeOperations)
+    .set({ response, state: 'enqueued', updatedAt: new Date() })
+    .where(
+      and(
+        eq(publicationMergeOperations.id, operation.id),
+        sql`${publicationMergeOperations.state} <> 'merged'`,
+      ),
+    );
+}
 async function recordQueueMergedRollback(
   database: Database,
   context: ProcessContext,
@@ -2408,6 +2452,42 @@ async function settleQueuedOtherHead(
     `PR 已更新为 ${merged.headSha.slice(0, 7)}；成员批准的 head ${context.operation.expectedHeadSha.slice(0, 7)} 未被合并。`,
     'superseded',
   );
+}
+
+/**
+ * Handles a queue snapshot that already reports a merge, before any gate that could
+ * refuse the request. Returns true when the snapshot was consumed.
+ *
+ * A rollback whose confirmation arrived for another head persists the queue facts
+ * first, so a later failure still routes to the read-only audit, then settles through
+ * the shared rule. A queue payload may omit the merge SHA: it is filled only from a
+ * REST detail that confirms the same merged head, never from a different one.
+ */
+async function confirmQueueMergedFirst(
+  database: Database,
+  context: ProcessContext,
+  publisher: GitHubMergePublisher,
+  detail: GitHubPullRequestDetail,
+  queue: GitHubPullRequestQueueState | null,
+): Promise<boolean> {
+  if (!queue || queue.state !== 'merged') return false;
+  if (queue.headSha === context.operation.expectedHeadSha) return false;
+  if (!isRollbackOperation(context.operation)) return false;
+  const filledSha = consistentMergedSha(queue, detail);
+  const mergedSha = queue.mergeCommitSha ?? filledSha;
+  if (filledSha !== null) {
+    await persistFilledMergeSha(database, context.operation, queue.headSha, filledSha);
+  }
+  await persistConfirmedMerge(database, context.operation, {
+    ...queue,
+    mergeCommitSha: mergedSha,
+  });
+  await settleQueuedOtherHead(database, context, publisher, {
+    headSha: queue.headSha,
+    mergeCommitSha: mergedSha,
+    mergedAt: queue.mergedAt ? new Date(queue.mergedAt) : new Date(),
+  });
+  return true;
 }
 
 async function awaitMergedAudit(
@@ -2551,6 +2631,12 @@ async function verifyAndMerge(
     return;
   }
 
+  // A merge GitHub already reported is decided before anything that can refuse it.
+  // The target tip has usually advanced to the merge commit, and a lagging REST
+  // snapshot still shows the old head open, so neither the pre-execution tip gate
+  // nor the eligibility reasons may mask a merge that really happened.
+  if (await confirmQueueMergedFirst(database, context, publisher, pull, facts.queue)) return;
+
   const assessed = assessMergeEligibility({
     pull,
     protection: facts.protection,
@@ -2580,52 +2666,13 @@ async function verifyAndMerge(
     return;
   }
 
-  // Re-check immediately before any remote request. The administrator authorised a
-  // head against a specific target branch; if that branch advanced while this
-  // operation waited, a squash now could keep the newer commits and land a tree
-  // nobody approved. Refusing here is the only place that can prevent it.
-  if (isRollbackOperation(operation)) {
-    const [rollbackRow] = await database
-      .select()
-      .from(rollbackRequests)
-      .where(eq(rollbackRequests.id, operation.rollbackRequestId!))
-      .limit(1);
-    if (!rollbackRow) {
-      await failOperation(database, context, '回滚记录已不存在；未执行合并。');
-      return;
-    }
-    const check = await rollbackMergePrecondition(
-      publisher,
-      repository,
-      rollbackRow,
-      operation.expectedHeadSha,
-    );
-    if (!check.ok) {
-      await failOperation(database, context, check.message);
-      return;
-    }
-  }
-
   const queue = facts.queue;
   if (!queue) {
     await failOperation(database, context, '无法读取目标分支的 merge queue 状态；未执行合并。');
     return;
   }
   if (queue.headSha !== operation.expectedHeadSha) {
-    if (queue.state === 'merged') {
-      if (isRollbackOperation(operation)) {
-        // The queue is the authority for what landed. Persist that fact first, so a
-        // transient tree failure leaves a retryable operation the audit backfill can
-        // finish from the saved SHA, then settle it with the same rule as every
-        // other another-head path.
-        await persistConfirmedMerge(database, operation, queue);
-        await settleQueuedOtherHead(database, context, publisher, {
-          headSha: queue.headSha,
-          mergeCommitSha: queue.mergeCommitSha,
-          mergedAt: queue.mergedAt ? new Date(queue.mergedAt) : new Date(),
-        });
-        return;
-      }
+    if (queue.state === 'merged' && !isRollbackOperation(operation)) {
       await recordExternalMerge(
         database,
         publication,
@@ -2649,6 +2696,32 @@ async function verifyAndMerge(
       'superseded',
     );
     return;
+  }
+
+  // Re-checked only for a remote request that has not been sent yet. The
+  // administrator authorised a head against a specific target branch; if that
+  // branch advanced while this operation waited, a squash now could keep the newer
+  // commits and land a tree nobody approved.
+  if (isRollbackOperation(operation)) {
+    const [rollbackRow] = await database
+      .select()
+      .from(rollbackRequests)
+      .where(eq(rollbackRequests.id, operation.rollbackRequestId!))
+      .limit(1);
+    if (!rollbackRow) {
+      await failOperation(database, context, '回滚记录已不存在；未执行合并。');
+      return;
+    }
+    const check = await rollbackMergePrecondition(
+      publisher,
+      repository,
+      rollbackRow,
+      operation.expectedHeadSha,
+    );
+    if (!check.ok) {
+      await failOperation(database, context, check.message);
+      return;
+    }
   }
 
   if (queue.isMergeQueueEnabled) {
@@ -3347,7 +3420,9 @@ export async function processPublicationMergeOperations(
     const context = await claimOperation(dependencies.database, logger);
     if (!context) break;
     try {
-      if (context.operation.state === 'enqueued') {
+      if (context.operation.state === 'enqueued' || hasConfirmedRemoteMerge(context.operation)) {
+        // A persisted merge fact is itself the routing decision: whatever else
+        // failed, only the read-only audit may run next, never the merge path.
         await pollEnqueued(dependencies, publisher, context);
       } else {
         await verifyAndMerge(dependencies, publisher, context, logger);
@@ -3362,11 +3437,22 @@ export async function processPublicationMergeOperations(
         },
         'merge worker iteration failed',
       );
-      // A failure while handling an already-confirmed merge must not send the
-      // operation back to the beginning: the next pass would re-run the pre-merge
-      // checks and could even issue a new remote request. Keep it on the audit path,
-      // which only re-reads the same confirmed fact.
-      if (context.operation.state === 'enqueued' || hasConfirmedRemoteMerge(context.operation)) {
+      // The in-memory operation predates this pass, so a fact persisted during it
+      // (for example a queue-confirmed merge) is invisible here. Decide from the
+      // latest stored row: a failure while handling an already-confirmed merge must
+      // not send it back to pending, where the next pass could issue a new remote
+      // request or re-run the pre-execution gates.
+      const [latest] = await dependencies.database
+        .select()
+        .from(publicationMergeOperations)
+        .where(eq(publicationMergeOperations.id, context.operation.id))
+        .limit(1);
+      if (
+        latest?.state === 'enqueued' ||
+        (latest && hasConfirmedRemoteMerge(latest)) ||
+        context.operation.state === 'enqueued' ||
+        hasConfirmedRemoteMerge(context.operation)
+      ) {
         await markOperation(dependencies.database, context.operation.id, context.leaseToken, {
           state: 'enqueued',
           message: `合并已由 GitHub 确认，正在重试核对：${errorMessage(error)}`,
