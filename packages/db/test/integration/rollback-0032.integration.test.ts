@@ -241,6 +241,54 @@ describe('0032–0035 rollback guards the rollback history', () => {
       .digest('hex');
   });
 
+  it('reversing only 0039 lands exactly on the 0038 schema', async () => {
+    const database = await createTestDatabase();
+    databases.push(database);
+
+    const down = runScript(database, ROLLBACK_0039, hash0039);
+    expect(down.stderr).toBe('');
+    expect(down.status).toBe(0);
+
+    // 0038 introduced `evidence`; 0039 removed it. A one-step reverse must put the
+    // database back at 0038, so the ledger and the columns have to agree.
+    const state = await stageFiveState(database);
+    expect(state.table).toBe(true);
+    expect(state.restoreTargetColumn).toBe(false);
+    const evidence = await database.pool.query<{ column_name: string }>(
+      `select column_name from information_schema.columns
+        where table_schema = 'public' and table_name = 'rollback_requests'
+          and column_name = 'evidence'`,
+    );
+    expect(evidence.rowCount).toBe(1);
+    // The 0032-era bookkeeping that 0039 dropped is back, with its original names.
+    expect(state.completenessColumns).toBe(true);
+    expect(state.conflictHeadColumn).toBe(true);
+    const constraints = await database.pool.query<{ conname: string }>(
+      `select conname from pg_constraint
+        where conrelid = 'public.rollback_requests'::regclass
+          and conname in (
+            'rollback_requests_completeness_check',
+            'rollback_requests_resolution_task_id_task_links_id_fk'
+          )
+        order by conname`,
+    );
+    expect(constraints.rows.map((row) => row.conname)).toEqual([
+      'rollback_requests_completeness_check',
+      'rollback_requests_resolution_task_id_task_links_id_fk',
+    ]);
+
+    // And 0038's own reverse then removes that column.
+    const evidenceDown = runScript(database, ROLLBACK_0038, hash0038);
+    expect(evidenceDown.stderr).toBe('');
+    expect(evidenceDown.status).toBe(0);
+    const afterEvidence = await database.pool.query<{ column_name: string }>(
+      `select column_name from information_schema.columns
+        where table_schema = 'public' and table_name = 'rollback_requests'
+          and column_name = 'evidence'`,
+    );
+    expect(afterEvidence.rowCount).toBe(0);
+  });
+
   it('refuses to drop the rollback link while a merge operation uses it', async () => {
     const database = await createTestDatabase();
     databases.push(database);

@@ -10,8 +10,9 @@
 -- The deleted history is therefore gone; export `rollback_requests` before reversing
 -- if the old fields must be kept.
 --
--- `evidence` is left absent on purpose: it only exists after 0038, so reversing 0039
--- must land exactly on the pre-0039 schema.
+-- `evidence` is restored because it belongs to 0038: reversing only this migration
+-- has to leave the schema 0038 produced, otherwise the ledger says "at 0038" while
+-- the column that version introduced is missing.
 BEGIN;
 
 -- The guarded DROPs below are expected to be no-ops on a fully migrated database;
@@ -25,6 +26,9 @@ ALTER TABLE "public"."rollback_requests" ADD COLUMN IF NOT EXISTS "missing_files
 ALTER TABLE "public"."rollback_requests" ADD COLUMN IF NOT EXISTS "unverified_files" jsonb NOT NULL DEFAULT '[]';
 ALTER TABLE "public"."rollback_requests" ADD COLUMN IF NOT EXISTS "conflict_files" jsonb NOT NULL DEFAULT '[]';
 ALTER TABLE "public"."rollback_requests" ADD COLUMN IF NOT EXISTS "conflict_head_sha" text;
+-- 0038 added `evidence`; 0039 dropped it. Reversing only 0039 must land exactly on
+-- the 0038 schema, so the column comes back here and 0038's own reverse removes it.
+ALTER TABLE "public"."rollback_requests" ADD COLUMN IF NOT EXISTS "evidence" text;
 ALTER TABLE "public"."rollback_requests" ADD COLUMN IF NOT EXISTS "resolution_conversation_id" uuid;
 ALTER TABLE "public"."rollback_requests" ADD COLUMN IF NOT EXISTS "resolution_task_id" uuid;
 ALTER TABLE "public"."rollback_requests" ADD COLUMN IF NOT EXISTS "resolution_requested_by" uuid;

@@ -105,6 +105,10 @@ class FakeRollbackPublisher implements GitHubRollbackPublisher {
   rollbackTitle = 'Revert "PR #77"（MoYu 回滚）';
   revertCalls: Array<{ number: number; title: string }> = [];
   rollbackMergeCalls: Array<{ number: number; sha: string }> = [];
+  /** How often an enqueue was attempted; a refused precondition must leave it 0. */
+  enqueueCalls = 0;
+  /** Makes the read of the merged commit fail, to exercise the unknown verdict. */
+  failMergedTreeRead = false;
   branchTips: Record<string, string> = { main: TIP };
   createPullRequestCalls = 0;
   createdBranches: string[] = [];
@@ -198,6 +202,8 @@ class FakeRollbackPublisher implements GitHubRollbackPublisher {
     this.rollbackTitle = 'Revert "PR #77"（MoYu 回滚）';
     this.revertCalls = [];
     this.rollbackMergeCalls = [];
+    this.enqueueCalls = 0;
+    this.failMergedTreeRead = false;
     this.branchTips = { main: TIP };
     this.rollbackBranch = 'revert-77-main';
     this.createPullRequestCalls = 0;
@@ -439,6 +445,7 @@ class FakeRollbackPublisher implements GitHubRollbackPublisher {
   }
 
   async enqueuePullRequest(): Promise<GitHubEnqueueResult> {
+    this.enqueueCalls = (this.enqueueCalls ?? 0) + 1;
     return { enqueued: false, entry: null, message: 'not used' };
   }
 
@@ -458,6 +465,9 @@ class FakeRollbackPublisher implements GitHubRollbackPublisher {
   }
 
   async getCommit(_fullName: string, sha: string): Promise<GitHubCommitRef> {
+    if (sha === ROLLBACK_MERGED && this.failMergedTreeRead) {
+      throw new GitHubPublishError('merged commit read failed', { status: 502, retryable: true });
+    }
     if (sha !== ROLLBACK_MERGED) {
       const tree = this.treeBySha.get(sha);
       if (!tree) {
@@ -1048,6 +1058,34 @@ describe('member-initiated rollback', () => {
     expect(harness.publisher.revertCalls).toHaveLength(0);
   });
 
+  it('keeps the first creation baseline when the target branch advances before a retry', async () => {
+    // The first attempt creates the branch, then the target branch moves and the
+    // response is lost. The retry must recognise the object by the *first* baseline
+    // and must not rewrite it with the new tip.
+    harness.publisher.branchExistsOnCreate = true;
+    const cookie = harness.cookies.get('Rikkanary') ?? '';
+    await initiate(cookie);
+    await runRollbackWorker();
+    const first = await latestRollback();
+    expect(first?.baseCommit).toBe(TIP);
+
+    harness.publisher.branchTips.main = 'a'.repeat(40);
+    await harness.database
+      .update(rollbackRequests)
+      .set({ updatedAt: new Date(Date.now() - 60_000), state: 'pending', attempts: 0 })
+      .where(eq(rollbackRequests.publicationId, harness.publicationId));
+    await runRollbackWorker();
+    const retried = await latestRollback();
+    // The baseline is still the one the branch was cut from, so the moved tip is
+    // visible instead of being papered over by the retry.
+    expect(retried?.baseCommit).toBe(TIP);
+    expect(retried?.state).toBe('open');
+    const admin = await rollbacks(adminCookie());
+    expect(admin.data?.rollbacks[0]?.eligibility?.reasons.map((item) => item.code)).toContain(
+      'rollback_base_moved',
+    );
+  });
+
   it('recovers a lost PR-create response by adopting that PR on the next attempt', async () => {
     harness.publisher.losePullRequestResponse = true;
     const cookie = harness.cookies.get('Rikkanary') ?? '';
@@ -1296,6 +1334,95 @@ describe('member-initiated rollback', () => {
     expect((await requestRollbackMerge(adminCookie(), row!.id, row!.prHeadSha!)).statusCode).toBe(
       409,
     );
+  });
+
+  it('refuses at execution time when the target branch advanced after authorisation', async () => {
+    const cookie = harness.cookies.get('Rikkanary') ?? '';
+    await initiate(cookie);
+    await runRollbackWorker();
+    const row = await latestRollback();
+
+    // The administrator authorises this head while the baseline still holds.
+    expect((await requestRollbackMerge(adminCookie(), row!.id, row!.prHeadSha!)).statusCode).toBe(
+      202,
+    );
+    // A new file lands on main before the worker runs. Squashing now could keep it,
+    // so the worker must not even send the request.
+    harness.publisher.branchTips.main = 'a'.repeat(40);
+    await runMergeWorker();
+    const [failed] = await harness.database
+      .select()
+      .from(publicationMergeOperations)
+      .where(eq(publicationMergeOperations.publicationId, harness.publicationId));
+    expect(failed?.state).toBe('failed');
+    expect(failed?.message).toContain('目标分支');
+    expect(harness.publisher.rollbackMergeCalls).toHaveLength(0);
+    expect(harness.publisher.enqueueCalls).toBe(0);
+  });
+
+  it('verifies an external merge against the real commit tree', async () => {
+    const cookie = harness.cookies.get('Rikkanary') ?? '';
+    await initiate(cookie);
+    await runRollbackWorker();
+    const row = await latestRollback();
+    // Nobody used a MoYu merge operation: the PR was merged directly on GitHub and
+    // the independent rollback sync has to make the tree judgement itself.
+    harness.publisher.rollbackState = 'merged';
+    harness.publisher.mergedTreeOverride = 'tree:with-newer-commit';
+    await harness.database
+      .update(rollbackRequests)
+      .set({ updatedAt: new Date(Date.now() - 60_000) })
+      .where(eq(rollbackRequests.publicationId, harness.publicationId));
+    await runRollbackWorker();
+    const [after] = await harness.database
+      .select()
+      .from(rollbackRequests)
+      .where(eq(rollbackRequests.id, row!.id));
+    expect(after?.state).toBe('failed');
+    expect(after?.mergedSha).toBe(ROLLBACK_MERGED);
+    expect(after?.message).toContain('Git tree 不是恢复目标');
+    const [publication] = await harness.database
+      .select()
+      .from(organizationPublications)
+      .where(eq(organizationPublications.id, harness.publicationId));
+    expect(publication?.rollbackState).not.toBe('merged');
+  });
+
+  it('keeps an external merge pending while the tree read fails, then confirms it', async () => {
+    const cookie = harness.cookies.get('Rikkanary') ?? '';
+    await initiate(cookie);
+    await runRollbackWorker();
+    const row = await latestRollback();
+    harness.publisher.rollbackState = 'merged';
+    // The first read of the merged commit fails: nothing may be concluded.
+    harness.publisher.failMergedTreeRead = true;
+    await harness.database
+      .update(rollbackRequests)
+      .set({ updatedAt: new Date(Date.now() - 60_000) })
+      .where(eq(rollbackRequests.publicationId, harness.publicationId));
+    await runRollbackWorker();
+    const [pending] = await harness.database
+      .select()
+      .from(rollbackRequests)
+      .where(eq(rollbackRequests.id, row!.id));
+    expect(pending?.state).toBe('open');
+    expect(pending?.mergedSha).toBe(ROLLBACK_MERGED);
+    expect(pending?.message).toContain('稍后重试');
+
+    // The read recovers on the same head: now the tree matches and it is marked.
+    harness.publisher.failMergedTreeRead = false;
+    await harness.database
+      .update(rollbackRequests)
+      .set({ updatedAt: new Date(Date.now() - 60_000) })
+      .where(eq(rollbackRequests.publicationId, harness.publicationId));
+    await runRollbackWorker();
+    const [merged] = await harness.database
+      .select()
+      .from(rollbackRequests)
+      .where(eq(rollbackRequests.id, row!.id));
+    expect(merged?.state).toBe('merged');
+    expect(merged?.mergedSha).toBe(ROLLBACK_MERGED);
+    expect(merged?.mergedSha).toBe(ROLLBACK_MERGED);
   });
 
   it('does not mark a rollback merged when the real merge landed another tree', async () => {

@@ -915,8 +915,12 @@ async function createRollback(
   }
   const restoreTarget = await publisher.getCommit(repository.fullName, restoreTargetSha);
 
-  const baseTip = await publisher.getBranchTip(repository.fullName, row.sourceBaseBranch);
-  if (!baseTip) {
+  // The baseline is whatever the first attempt recorded, never the current tip: a
+  // retry after the target branch advanced must still describe (and adopt) the
+  // object the first attempt created. Taking the new tip here would silently hide
+  // the movement and could make adoption compare against the wrong parent.
+  const baseCommit = row.baseCommit ?? (await readTargetTip(publisher, repository, row));
+  if (!baseCommit) {
     await markRollback(database, row.id, context.leaseToken, {
       state: 'failed',
       message: `目标分支 ${row.sourceBaseBranch} 不存在；无法回滚。`,
@@ -924,11 +928,11 @@ async function createRollback(
     return;
   }
 
-  // Record the target and the base before touching GitHub, so a retried attempt
+  // Record the target and the baseline before touching GitHub, so a retried attempt
   // reports the same restore target and the member can see what was reset.
   await markRollback(database, row.id, context.leaseToken, {
     state: 'creating',
-    baseCommit: baseTip.sha,
+    baseCommit,
     baseParentSha: restoreTargetSha,
     message: '正在创建回滚 PR。',
   });
@@ -948,7 +952,7 @@ async function createRollback(
   // the restore target tree and the base commit the branch was cut from.
   const adopted = await findRollbackObject(publisher, repository, branch, {
     restoreTargetSha,
-    baseCommit: row.baseCommit ?? baseTip.sha,
+    baseCommit,
     restoreTreeSha: restoreTarget.treeSha,
   });
   if (adopted) {
@@ -980,7 +984,7 @@ async function createRollback(
     const commitSha = await publisher.createCommit(repository.fullName, {
       message: `Revert "PR #${row.sourcePrNumber}"（MoYu 回滚）\n\nRestores the tree of ${restoreTargetSha}, the parent of squash commit ${row.sourceMergedSha}. Later changes on ${row.sourceBaseBranch} are undone with it.`,
       tree: restoreTarget.treeSha,
-      parents: [baseTip.sha],
+      parents: [baseCommit],
       author: authorOf(publisher.label),
     });
     const branchCreated = await publisher.createBranch(repository.fullName, branch, commitSha);
@@ -995,7 +999,7 @@ async function createRollback(
         commit !== null &&
         commit.treeSha === restoreTarget.treeSha &&
         commit.parents.length === 1 &&
-        commit.parents[0] === baseTip.sha;
+        commit.parents[0] === baseCommit;
       if (!sameContent) {
         await markRollback(database, row.id, context.leaseToken, {
           state: 'failed',
@@ -1050,6 +1054,21 @@ async function createRollback(
  * the ref alone could adopt an unrelated same-named PR, and matching on nothing at
  * all would rebuild a second branch on every retry.
  */
+/** The target branch tip, or null when it cannot be read (treated as absent). */
+async function readTargetTip(
+  publisher: GitHubRollbackPublisher,
+  repository: Repository,
+  row: RollbackRequest,
+): Promise<string | null> {
+  if (!publisher.getBranchTip) return null;
+  try {
+    const tip = await publisher.getBranchTip(repository.fullName, row.sourceBaseBranch);
+    return tip?.sha ?? null;
+  } catch {
+    return null;
+  }
+}
+
 async function findRollbackObject(
   publisher: GitHubRollbackPublisher,
   repository: Repository,
@@ -1140,6 +1159,32 @@ async function recordCreatedPullRequest(
  * the resulting PR body and the row's `conflict_files` name exactly what is left,
  * and the member sees 「需要处理冲突」 until the branch is corrected.
  */
+/**
+ * Judges a real merge by its commit's Git tree.
+ *
+ * `unknown` means the read itself failed and nothing may be concluded; only a
+ * successful read that differs from the restore target is a `mismatch`. Every path
+ * that records a merge -- the merge worker and this independent rollback sync --
+ * goes through the same judgement, so an external merge cannot bypass it.
+ */
+async function rollbackTreeVerdict(
+  publisher: GitHubRollbackPublisher,
+  repository: Repository,
+  row: RollbackRequest,
+  mergedSha: string,
+): Promise<{ kind: 'match' } | { kind: 'mismatch' } | { kind: 'unknown' }> {
+  if (!row.baseParentSha || !publisher.getCommit) return { kind: 'unknown' };
+  try {
+    const [merged, target] = await Promise.all([
+      publisher.getCommit(repository.fullName, mergedSha),
+      publisher.getCommit(repository.fullName, row.baseParentSha),
+    ]);
+    return merged.treeSha === target.treeSha ? { kind: 'match' } : { kind: 'mismatch' };
+  } catch {
+    return { kind: 'unknown' };
+  }
+}
+
 async function reconcileOpenRollback(
   dependencies: RollbackServiceDependencies,
   publisher: GitHubRollbackPublisher,
@@ -1180,10 +1225,37 @@ async function reconcileOpenRollback(
       await markRollback(database, row.id, context.leaseToken, patch);
       return;
     }
-    patch.state = 'merged';
-    patch.mergedSha = mergedSha;
-    patch.mergedAt = detail.mergedAt ? new Date(detail.mergedAt) : new Date();
-    patch.message = null;
+    // An external merge (nobody used a MoYu merge operation) arrives here, so this
+    // path has to make the same tree judgement as the merge worker: the merged
+    // commit must have the restore target's tree. A read failure is *not* a
+    // mismatch -- keep the rollback pending and retry, because claiming either
+    // outcome from a failed read would be a guess.
+    const verdict = await rollbackTreeVerdict(publisher, context.repository, row, mergedSha);
+    if (verdict.kind === 'unknown') {
+      patch.state = 'open';
+      patch.mergedSha = mergedSha;
+      patch.mergedAt = detail.mergedAt ? new Date(detail.mergedAt) : new Date();
+      patch.message = `回滚 PR 已合入（${mergedSha.slice(0, 7)}），但暂时无法核对合入提交的 Git tree；稍后重试。`;
+      // Release the lease: the retry is scheduled by the worker interval, and a
+      // held lease would delay it by the whole lease window.
+      await markRollback(database, row.id, context.leaseToken, {
+        ...patch,
+        leaseToken: null,
+        leaseExpiresAt: null,
+      });
+      return;
+    }
+    if (verdict.kind === 'mismatch') {
+      patch.state = 'failed';
+      patch.mergedSha = mergedSha;
+      patch.mergedAt = detail.mergedAt ? new Date(detail.mergedAt) : new Date();
+      patch.message = `回滚 PR 已合入（${mergedSha.slice(0, 7)}），但合入提交的 Git tree 不是恢复目标；未标记已回滚，请核对后重新发起。`;
+    } else {
+      patch.state = 'merged';
+      patch.mergedSha = mergedSha;
+      patch.mergedAt = detail.mergedAt ? new Date(detail.mergedAt) : new Date();
+      patch.message = null;
+    }
   } else if (detail.state === 'closed') {
     patch.state = 'closed';
     patch.message = '回滚 PR 已关闭且未合入；历史保留，可重新发起回滚。';

@@ -1512,38 +1512,16 @@ export async function requestRollbackMerge(
     const detail = assessed.eligibility.reasons.map((item) => item.message).join('；');
     throw ApiProblem.conflict(`当前回滚版本不能合并：${detail}`);
   }
-  // Merging must produce the restore target's tree. GitHub squashes onto the
-  // *current* base, so a branch that has moved since the rollback was built can
-  // keep newer files and land a different tree; a head whose tree is no longer the
-  // restore target is equally not what the administrator reviewed. Both are
-  // checked again here, not only in the rendered overview.
-  const rollbackPublisher = asRollbackPublisher(dependencies.publisher);
-  if (!rollbackPublisher?.getCommit) {
-    throw ApiProblem.conflict('无法读取回滚提交的 Git tree；合并保持关闭');
-  }
-  const [rollbackRow] = await database
-    .select()
-    .from(rollbackRequests)
-    .where(eq(rollbackRequests.id, rollback.id))
-    .limit(1);
-  if (rollbackRow?.baseParentSha) {
-    const [headCommit, targetCommit, tip] = await Promise.all([
-      rollbackPublisher.getCommit(repository.fullName, facts.pull.headSha),
-      rollbackPublisher.getCommit(repository.fullName, rollbackRow.baseParentSha),
-      rollbackPublisher.getBranchTip
-        ? rollbackPublisher.getBranchTip(repository.fullName, rollback.sourceBaseBranch)
-        : Promise.resolve(null),
-    ]);
-    if (headCommit.treeSha !== targetCommit.treeSha) {
-      throw ApiProblem.conflict(
-        '回滚 head 的 Git tree 不是恢复目标；请关闭这个回滚 PR 后重新发起。',
-      );
-    }
-    if (rollbackRow.baseCommit && tip && tip.sha !== rollbackRow.baseCommit) {
-      throw ApiProblem.conflict(
-        '目标分支在回滚 PR 创建后又有新提交；合并可能得不到恢复目标的 tree，请重新发起回滚。',
-      );
-    }
+  // The administrator's request cannot outlive the state it was made against, so the
+  // same precondition the worker applies is checked here too.
+  const precondition = await rollbackMergePrecondition(
+    dependencies.publisher,
+    repository,
+    rollback,
+    facts.pull.headSha,
+  );
+  if (!precondition.ok) {
+    throw ApiProblem.conflict(precondition.message);
   }
 
   const operation = await insertOrReuseOperation(database, {
@@ -1700,6 +1678,69 @@ async function markOperation(
 }
 
 /** Records a merge that happened outside this member request (different head). */
+/**
+ * Refuses a rollback merge that cannot produce the restore target's Git tree.
+ *
+ * GitHub squash-merges onto the *current* target branch, so two facts must hold
+ * right before any remote request: the rollback head still carries the restore
+ * target's tree, and the target branch tip is still the baseline the rollback was
+ * cut from. An unknown baseline, an unreadable tip or a moved tip all mean the
+ * merged tree is not guaranteed, so the merge is refused instead of attempted.
+ *
+ * The same check guards the administrator's request and the worker's execution: a
+ * branch can advance in between, and only the worker can prevent the squash.
+ */
+async function rollbackMergePrecondition(
+  publisher: GitHubPublisher,
+  repository: Repository,
+  rollback: {
+    baseParentSha: string | null;
+    baseCommit: string | null;
+    sourceBaseBranch: string;
+  },
+  headSha: string,
+): Promise<{ ok: true } | { ok: false; message: string }> {
+  const treeReader = asRollbackPublisher(publisher);
+  if (!treeReader?.getCommit || !treeReader.getBranchTip) {
+    return { ok: false, message: '无法读取回滚提交的 Git tree；合并保持关闭。' };
+  }
+  if (!rollback.baseParentSha || !rollback.baseCommit) {
+    return {
+      ok: false,
+      message: '回滚缺少恢复目标或创建基线；合并无法保证得到指定 tree，请重新发起回滚。',
+    };
+  }
+  let headCommit;
+  let targetCommit;
+  let tip;
+  try {
+    [headCommit, targetCommit, tip] = await Promise.all([
+      treeReader.getCommit(repository.fullName, headSha),
+      treeReader.getCommit(repository.fullName, rollback.baseParentSha),
+      treeReader.getBranchTip(repository.fullName, rollback.sourceBaseBranch),
+    ]);
+  } catch {
+    return { ok: false, message: '无法读取目标分支或回滚提交；合并保持关闭，请稍后重试。' };
+  }
+  if (headCommit.treeSha !== targetCommit.treeSha) {
+    return {
+      ok: false,
+      message: '回滚 head 的 Git tree 不是恢复目标；请关闭这个回滚 PR 后重新发起。',
+    };
+  }
+  if (!tip) {
+    return { ok: false, message: '无法读取目标分支 tip；合并保持关闭，请稍后重试。' };
+  }
+  if (tip.sha !== rollback.baseCommit) {
+    return {
+      ok: false,
+      message:
+        '目标分支在回滚 PR 创建后又有新提交；合并可能得不到恢复目标的 tree，请重新发起回滚。',
+    };
+  }
+  return { ok: true };
+}
+
 async function recordExternalMerge(
   database: Database,
   publication: OrganizationPublication,
@@ -2208,6 +2249,32 @@ async function verifyAndMerge(
       `机器人复核未通过：${assessed.eligibility.reasons.map((item) => item.message).join('；')}`,
     );
     return;
+  }
+
+  // Re-check immediately before any remote request. The administrator authorised a
+  // head against a specific target branch; if that branch advanced while this
+  // operation waited, a squash now could keep the newer commits and land a tree
+  // nobody approved. Refusing here is the only place that can prevent it.
+  if (isRollbackOperation(operation)) {
+    const [rollbackRow] = await database
+      .select()
+      .from(rollbackRequests)
+      .where(eq(rollbackRequests.id, operation.rollbackRequestId!))
+      .limit(1);
+    if (!rollbackRow) {
+      await failOperation(database, context, '回滚记录已不存在；未执行合并。');
+      return;
+    }
+    const check = await rollbackMergePrecondition(
+      publisher,
+      repository,
+      rollbackRow,
+      operation.expectedHeadSha,
+    );
+    if (!check.ok) {
+      await failOperation(database, context, check.message);
+      return;
+    }
   }
 
   const queue = facts.queue;
