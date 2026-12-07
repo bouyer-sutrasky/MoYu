@@ -1791,8 +1791,10 @@ async function markMerged(
     // the publication and never turn A's request into a merged audit row with
     // B's squash SHA.
     if (pull.state === 'merged') {
-      await recordExternalMerge(database, context.publication, pull, undefined, {
-        publisher: null,
+      // Pass the operation: a rollback must update its own record, never overwrite
+      // the original PR's merge columns with the rollback PR's facts.
+      await recordExternalMerge(database, context.publication, pull, context.operation, {
+        publisher,
         repository: context.repository,
       });
     }
@@ -1816,9 +1818,17 @@ async function markMerged(
       .from(rollbackRequests)
       .where(eq(rollbackRequests.id, context.operation.rollbackRequestId!))
       .limit(1);
-    const verdict = rollbackRow
-      ? await rollbackTreeVerdict(publisher, context.repository, rollbackRow, mergedSha)
-      : 'unknown';
+    // A rollback already confirmed for this exact merge must not be re-judged:
+    // the audit pass only fills in the actor, and a transient read error here
+    // would otherwise walk a merged rollback back to pending while the team feed
+    // still says it was restored.
+    const alreadyConfirmed =
+      rollbackRow?.state === 'merged' && mergedSha !== null && rollbackRow.mergedSha === mergedSha;
+    const verdict = alreadyConfirmed
+      ? 'match'
+      : rollbackRow
+        ? await rollbackTreeVerdict(publisher, context.repository, rollbackRow, mergedSha)
+        : 'unknown';
     if (verdict === 'mismatch') {
       await database
         .update(rollbackRequests)
@@ -2138,6 +2148,24 @@ async function backfillMergedAudit(
   // reports the same merged head and the same commit. A different head or SHA is a
   // lagging snapshot, not a supersession, and must never replace the confirmed SHA.
   const confirmed = confirmedMergeFacts(operation);
+  if (confirmed && detail && isRollbackOperation(operation)) {
+    if (confirmed.headSha !== operation.expectedHeadSha) {
+      // Another head merged while this request waited. The rollback result still
+      // has to be judged from the confirmed SHA, but the request never succeeded.
+      await recordQueueMergedRollback(database, context, publisher, {
+        headSha: confirmed.headSha,
+        mergeCommitSha: confirmed.mergeCommitSha,
+        mergedAt: confirmed.mergedAt ? new Date(confirmed.mergedAt) : new Date(),
+      });
+      await failOperation(
+        database,
+        context,
+        `PR 已更新为 ${confirmed.headSha.slice(0, 7)}；成员批准的 head ${operation.expectedHeadSha.slice(0, 7)} 未被合并。`,
+        'superseded',
+      );
+      return;
+    }
+  }
   if (confirmed && detail) {
     const sameMerge =
       detail.state === 'merged' &&
