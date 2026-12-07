@@ -1,25 +1,25 @@
 {
   "repository": "bouyer-sutrasky/m4-github-probe",
-  "startedAt": "2026-12-06T17:36:44.721Z",
+  "startedAt": "2026-12-07T04:26:59.831Z",
   "identity": "deployment admin token (Bouyer12), not a GitHub App installation",
   "mergeQueue": "the rehearsal repository has no merge queue enabled",
   "a": {
-    "number": 238,
-    "url": "https://github.com/bouyer-sutrasky/m4-github-probe/pull/238",
-    "headSha": "ba15dbb2254ae520cb22d559f5ee0d3ae039efdd",
-    "squashSha": "bab9ab78532680dbffee7dc0f92cf9ba68d625bc"
+    "number": 260,
+    "url": "https://github.com/bouyer-sutrasky/m4-github-probe/pull/260",
+    "headSha": "7d09e60f3074f493994720f2ee694a23bdf6b5f6",
+    "squashSha": "ae543b97de1a4cb893501ffa1bfec8ac9875ba2e"
   },
   "b": {
-    "number": 239,
-    "url": "https://github.com/bouyer-sutrasky/m4-github-probe/pull/239",
-    "headSha": "06cd5e1afe45d8a2aabd926abf09b4ea6c7f6a31",
-    "squashSha": "c5a83166368c18aa1d4ac9128f6b587c4a97135d"
+    "number": 261,
+    "url": "https://github.com/bouyer-sutrasky/m4-github-probe/pull/261",
+    "headSha": "66632ea71ebb3d949a7f3ec143ace24c0452e24d",
+    "squashSha": "01d1ed1466f8aa9f17ba25571f7b1f6c5c136756"
   },
   "rollback": {
     "state": "open",
-    "prNumber": 240,
-    "prUrl": "https://github.com/bouyer-sutrasky/m4-github-probe/pull/240",
-    "branch": "revert-238-stage5/a-1796578604721",
+    "prNumber": 262,
+    "prUrl": "https://github.com/bouyer-sutrasky/m4-github-probe/pull/262",
+    "branch": "revert-260-stage5/a-1796617619831",
     "conflictFiles": [],
     "completeness": "complete",
     "message": null
@@ -34,71 +34,72 @@
     ]
   },
   "rollbackCiRecovered": {
-    "storedHead": "02a4732ae1c4d31bfd60db20fa97fbf4d9eab99b",
-    "liveHead": "02a4732ae1c4d31bfd60db20fa97fbf4d9eab99b",
+    "storedHead": "9b61b362c72a9dfb34c5d25f3fffa9a2c710a354",
+    "liveHead": "9b61b362c72a9dfb34c5d25f3fffa9a2c710a354",
     "headConverged": true
   },
   "rollbackMerge": {
     "requestedBy": "IceLindesy666",
-    "approvedHead": "02a4732ae1c4d31bfd60db20fa97fbf4d9eab99b"
+    "approvedHead": "9b61b362c72a9dfb34c5d25f3fffa9a2c710a354"
   },
   "rollbackMerged": {
     "state": "merged",
-    "mergedSha": "1772cec70dcd32971d1cb561568c0f0767cef9f2",
-    "rollbackHeadSha": "02a4732ae1c4d31bfd60db20fa97fbf4d9eab99b",
+    "mergedSha": "5fcf7089efbbdc2b716df4b9e385770f25597a5c",
+    "rollbackHeadSha": "9b61b362c72a9dfb34c5d25f3fffa9a2c710a354",
     "sourceMarkedRolledBack": "merged",
     "sourceSquashShaUnchanged": true
   },
   "behaviour": {
-    "aFile": "stage5-a-1796578604721.mjs",
-    "bFile": "stage5-b-1796578604721.mjs",
+    "aFile": "stage5-a-1796617619831.mjs",
+    "bFile": "stage5-b-1796617619831.mjs",
     "aFilePresent": false,
     "aFileContent": null,
     "bFilePresent": true,
-    "mainHead": "1772cec70dcd32971d1cb561568c0f0767cef9f2",
+    "mainHead": "5fcf7089efbbdc2b716df4b9e385770f25597a5c",
     "recentCommits": [
-      "1772cec Revert \"PR #238\"（MoYu 回滚） (#240)",
-      "c5a8316 stage5 rehearsal: add unrelated change B (#239)",
-      "bab9ab7 stage5 rehearsal: add behaviour A (#238)",
-      "b398e78 stage5 rehearsal: rewrite the same overlap line (F) (#236)",
-      "c3a9788 stage5 rehearsal: rewrite the overlap line (E) (#235)",
-      "fc17d3f stage5 rehearsal: add the overlap file (#234)",
-      "5c14f6b stage5 rehearsal: edit the bottom of the same file (#232)",
-      "2e41d57 stage5 rehearsal: edit the top of the shared file (#231)"
+      "5fcf708 Revert \"PR #260\"（MoYu 回滚） (#262)",
+      "01d1ed1 stage5 rehearsal: add unrelated change B (#261)",
+      "ae543b9 stage5 rehearsal: add behaviour A (#260)",
+      "d883694 stage5 rehearsal: rewrite the same overlap line (F) (#258)",
+      "4d24a57 stage5 rehearsal: rewrite the overlap line (E) (#257)",
+      "8da17ee stage5 rehearsal: add the overlap file (#256)",
+      "15b89ad stage5 rehearsal: edit the bottom of the same file (#254)",
+      "d949b56 stage5 rehearsal: edit the top of the shared file (#253)"
     ]
   },
   "sameFile": {
-    "sourcePr": 242,
-    "sourceSquash": "447004a8a29fd1ad9024529a1224828c1e29f28c",
-    "laterPr": 243,
-    "laterSquash": "61784eca02575449bd6e3390837db312d7576620",
-    "rollbackPr": 244,
+    "sourcePr": 264,
+    "sourceSquash": "110f08556f8890247a1b3289c2f882b0e9c921c7",
+    "laterPr": 265,
+    "laterSquash": "eb3fbec1670d263e3bc0a8b8eead42305da4b813",
+    "rollbackPr": 266,
     "completeness": "complete",
     "missingFiles": [],
     "unverifiedFiles": [],
-    "mergedHead": "a58218233f0f490b4e16079864afa3dd8925f754",
+    "mergedHead": "fcafd806932a81423a7f01683dc5cd24f587fb6c",
     "branchContent": "export const top = 'base';\nmiddle-1\nmiddle-2\nmiddle-3\nexport const bottom = 'later-b';\n",
     "keepsLaterEdit": true,
     "dropsSourceEdit": true
   },
   "overlap": {
-    "sourcePr": 246,
-    "sourceSquash": "44ce8c2b7c59a1fee900950e5461ac8f670f86ab",
-    "laterPr": 247,
-    "laterSquash": "0c6d46f5e7ffd67527c4a9aa33ad5fc243bd7d90",
-    "rollbackPr": 248,
+    "sourcePr": 268,
+    "sourceSquash": "dd8f063672968625a9d362ac78531d87c02890da",
+    "laterPr": 269,
+    "laterSquash": "e721c48cc42ae9d4019be65eeec7522c8f838169",
+    "rollbackPr": 270,
     "conflictFiles": [
-      "stage5-overlap-1796578604721.txt"
+      "stage5-overlap-1796617619831.txt"
     ],
     "conflictedCompleteness": "partial",
     "conflictedMergeRefused": true,
-    "resolutionHead": "139751f934b3f896b6704430c3c1b6e1ffa67a7b",
-    "resolvedCompleteness": "complete",
+    "resolutionHead": "cb5635b14aec351d5b9f751cbe05c79e921014ba",
+    "resolvedCompleteness": "unknown",
+    "resolvedEvidence": "complete",
     "resolvedState": "open",
-    "mergedSha": "717e6168193965e0f0c46e4efc32352d7771c253",
+    "mergedSha": "3dccc6d35b52442e5851c530c1bfb5447997600f",
     "keptLaterValue": true,
     "restoredDeletedLine": true
   },
-  "finishedAt": "2026-12-06T17:44:15.716Z",
+  "finishedAt": "2026-12-07T04:35:37.052Z",
   "note": "Real GitHub REST/GraphQL calls and a real PostgreSQL database. The GitHub identity is the deployment admin token because this host has no GitHub App installation; App-installation authorship and App-only permissions remain unverified."
 }

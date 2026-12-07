@@ -991,9 +991,7 @@ async function main() {
       await mergePanel.getByText('已回滚').first().waitFor({ timeout: 60_000 });
       checks.rollbackCompletenessProven = (await mergePanel.innerText()).includes('已完整撤销');
       // The conclusion and the read coverage are separate: this head was fully read.
-      await mergePanel
-        .locator('[data-evidence-summary="complete"]')
-        .waitFor({ timeout: 20_000 });
+      await mergePanel.locator('[data-evidence-summary="complete"]').waitFor({ timeout: 20_000 });
       checks.evidenceCoverageShown = true;
       checks.adminAuthorizedRollbackMerge = true;
       const state = await fetchState();
