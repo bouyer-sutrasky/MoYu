@@ -2179,7 +2179,13 @@ async function backfillMergedAudit(
     const filledSha = consistentMergedSha(confirmed, detail);
     const mergedSha = confirmed.mergeCommitSha ?? filledSha;
     if (filledSha !== null)
-      await persistFilledMergeSha(database, operation, confirmed.headSha, filledSha);
+      await persistFilledMergeSha(
+        database,
+        operation,
+        context.leaseToken,
+        confirmed.headSha,
+        filledSha,
+      );
     await settleQueuedOtherHead(database, context, publisher, {
       headSha: confirmed.headSha,
       mergeCommitSha: mergedSha,
@@ -2285,8 +2291,9 @@ async function rollbackForOperation(
 async function persistConfirmedMerge(
   database: Database,
   operation: PublicationMergeOperation,
+  leaseToken: string,
   queue: GitHubPullRequestQueueState,
-): Promise<void> {
+): Promise<boolean> {
   const response = {
     ...(typeof operation.response === 'object' && operation.response !== null
       ? operation.response
@@ -2296,18 +2303,21 @@ async function persistConfirmedMerge(
     mergeCommitSha: queue.mergeCommitSha,
     mergedAt: queue.mergedAt,
   };
-  // The operation must enter the read-only audit from this fact alone, so its
-  // state is part of the same write: a projection error afterwards can no longer
-  // send it back to the merge path, and a retained `open` snapshot cannot either.
-  await database
+  // Only the worker that holds this claim may record the fact: a late response
+  // from an expired lease must never overwrite newer evidence, and a terminal
+  // operation must never be reopened into the audit path.
+  const [updated] = await database
     .update(publicationMergeOperations)
     .set({ response, state: 'enqueued', updatedAt: new Date() })
     .where(
       and(
         eq(publicationMergeOperations.id, operation.id),
-        sql`${publicationMergeOperations.state} <> 'merged'`,
+        eq(publicationMergeOperations.leaseToken, leaseToken),
+        sql`${publicationMergeOperations.state} not in ('merged', 'failed', 'superseded', 'dequeued')`,
       ),
-    );
+    )
+    .returning({ id: publicationMergeOperations.id });
+  return Boolean(updated);
 }
 
 /** The REST merge SHA only when the queue omitted it and the same head merged. */
@@ -2320,30 +2330,51 @@ function consistentMergedSha(
   return detail.mergeCommitSha;
 }
 
-/** Persists a missing queue SHA completed from a consistent REST merge detail. */
+/**
+ * Persists a missing queue SHA completed from a consistent REST merge detail.
+ *
+ * Guarded like the confirmed-fact write, and additionally re-checked against the
+ * stored row: it only fills the SHA while that row still records the same head and
+ * still has no SHA, so it can never replace a known merge commit.
+ */
 async function persistFilledMergeSha(
   database: Database,
   operation: PublicationMergeOperation,
+  leaseToken: string,
   headSha: string,
   mergedSha: string,
-): Promise<void> {
+): Promise<boolean> {
+  const [current] = await database
+    .select({ response: publicationMergeOperations.response })
+    .from(publicationMergeOperations)
+    .where(
+      and(
+        eq(publicationMergeOperations.id, operation.id),
+        eq(publicationMergeOperations.leaseToken, leaseToken),
+      ),
+    )
+    .limit(1);
+  const stored = current?.response as { headSha?: unknown; mergeCommitSha?: unknown } | undefined;
+  if (!stored || stored.headSha !== headSha) return false;
+  if (typeof stored.mergeCommitSha === 'string') return false;
   const response = {
-    ...(typeof operation.response === 'object' && operation.response !== null
-      ? operation.response
-      : {}),
+    ...(typeof current?.response === 'object' && current?.response !== null ? stored : {}),
     remoteMerged: true,
     headSha,
     mergeCommitSha: mergedSha,
   };
-  await database
+  const [updated] = await database
     .update(publicationMergeOperations)
     .set({ response, state: 'enqueued', updatedAt: new Date() })
     .where(
       and(
         eq(publicationMergeOperations.id, operation.id),
-        sql`${publicationMergeOperations.state} <> 'merged'`,
+        eq(publicationMergeOperations.leaseToken, leaseToken),
+        sql`${publicationMergeOperations.state} not in ('merged', 'failed', 'superseded', 'dequeued')`,
       ),
-    );
+    )
+    .returning({ id: publicationMergeOperations.id });
+  return Boolean(updated);
 }
 async function recordQueueMergedRollback(
   database: Database,
@@ -2473,19 +2504,34 @@ async function confirmQueueMergedFirst(
   if (!queue || queue.state !== 'merged') return false;
   const operation = context.operation;
   if (!isRollbackOperation(operation)) return false;
-  // A REST snapshot that already proves this exact merge is handled by the
-  // existing success/audit path below; only a lagging or contradictory snapshot
-  // may be preempted by the queue fact.
-  if (pull.state === 'merged' && pull.headSha === operation.expectedHeadSha) return false;
+  // A REST snapshot is only usable when it agrees with the queue about which head
+  // merged and which commit it produced. A snapshot that claims another head, or
+  // the same head with a different SHA, is a different merge and must be decided by
+  // the queue fact, never by its own SHA.
+  if (
+    pull.state === 'merged' &&
+    pull.headSha === queue.headSha &&
+    (queue.mergeCommitSha === null || pull.mergeCommitSha === queue.mergeCommitSha)
+  ) {
+    return false;
+  }
   const filledSha = consistentMergedSha(queue, pull);
   const mergedSha = queue.mergeCommitSha ?? filledSha;
   if (filledSha !== null) {
-    await persistFilledMergeSha(database, operation, queue.headSha, filledSha);
+    const filled = await persistFilledMergeSha(
+      database,
+      operation,
+      context.leaseToken,
+      queue.headSha,
+      filledSha,
+    );
+    if (!filled) return true;
   }
-  await persistConfirmedMerge(database, operation, {
+  const persisted = await persistConfirmedMerge(database, operation, context.leaseToken, {
     ...queue,
     mergeCommitSha: mergedSha,
   });
+  if (!persisted) return true;
   if (queue.headSha === operation.expectedHeadSha) {
     // The authorised head is what the queue merged: the restore still has to be
     // judged by that commit's tree, but nothing may be merged again. Enter the
@@ -2786,7 +2832,13 @@ async function verifyAndMerge(
             // confirmed facts first, then settle with the shared rule: a transient
             // tree read keeps retrying the saved SHA instead of ending the request,
             // so the audit backfill can finish it even when REST is unreadable.
-            await persistConfirmedMerge(database, context.operation, confirmed);
+            const persisted = await persistConfirmedMerge(
+              database,
+              context.operation,
+              context.leaseToken,
+              confirmed,
+            );
+            if (!persisted) return;
             await settleQueuedOtherHead(database, context, publisher, {
               headSha: confirmed.headSha,
               mergeCommitSha: confirmed.mergeCommitSha,
@@ -3076,7 +3128,10 @@ async function pollEnqueued(
     // Persist the confirmed merge before anything that can throw. If a later
     // transaction or read fails, the next tick must retry *this* merge result --
     // never go back to a queue snapshot that may have gone stale open.
-    await persistConfirmedMerge(database, operation, queue);
+    const persisted = await persistConfirmedMerge(database, operation, context.leaseToken, queue);
+    // Lost the claim (a newer worker owns the operation, or it reached a terminal
+    // state): stop here so a stale response cannot reopen or overwrite it.
+    if (!persisted) return;
     // The queue snapshot is the authority for what landed: which head merged and
     // which commit it produced. REST may lag (still open, another head) or even
     // disagree on the SHA, so it is only used to enrich the audit when it confirms
