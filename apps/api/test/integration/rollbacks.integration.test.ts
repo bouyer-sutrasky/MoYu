@@ -2177,6 +2177,71 @@ describe('member-initiated rollback', () => {
     expect(harness.publisher.rollbackMergeCalls).toHaveLength(0);
   });
 
+  it('retries a lost enqueue that merged another head when REST and tree both fail', async () => {
+    const cookie = harness.cookies.get('Rikkanary') ?? '';
+    await initiate(cookie);
+    await runRollbackWorker();
+    const row = await latestRollback();
+    await requestRollbackMerge(adminCookie(), row!.id, row!.prHeadSha!);
+
+    // The first queue read is still the open PR, so the worker tries to enqueue and
+    // loses the response. The recovery read then finds another head merged while
+    // REST and the commit API both fail.
+    harness.publisher.queueEnabled = true;
+    harness.publisher.loseEnqueueResponse = true;
+    harness.publisher.queueMergedAfterEnqueue = true;
+    harness.publisher.queueMergedHead = '7'.repeat(40);
+    harness.publisher.failRollbackDetailAfterEnqueue = true;
+    harness.publisher.failMergedTreeRead = true;
+    await runMergeWorker();
+    expect(harness.publisher.enqueueCalls).toBe(1);
+
+    // A failed tree read must not end the request: the confirmed queue facts are
+    // persisted and the operation stays retryable on that saved SHA.
+    let [operation] = await harness.database
+      .select()
+      .from(publicationMergeOperations)
+      .where(eq(publicationMergeOperations.publicationId, harness.publicationId));
+    expect(operation?.state).toBe('enqueued');
+    expect((operation?.response as { remoteMerged?: boolean })?.remoteMerged).toBe(true);
+    expect((operation?.response as { mergeCommitSha?: string })?.mergeCommitSha).toBe(
+      ROLLBACK_MERGED,
+    );
+    let [rollback] = await harness.database
+      .select()
+      .from(rollbackRequests)
+      .where(eq(rollbackRequests.id, row!.id));
+    expect(rollback?.state).toBe('open');
+    expect(rollback?.mergedSha).toBe(ROLLBACK_MERGED);
+
+    // Only the tree recovers; REST stays unreadable. The saved SHA decides the
+    // restore and the old authorisation is superseded, with no second enqueue and
+    // no squash call.
+    harness.publisher.failMergedTreeRead = false;
+    await runAuditRetry();
+
+    [operation] = await harness.database
+      .select()
+      .from(publicationMergeOperations)
+      .where(eq(publicationMergeOperations.publicationId, harness.publicationId));
+    expect(operation?.state).toBe('superseded');
+    [rollback] = await harness.database
+      .select()
+      .from(rollbackRequests)
+      .where(eq(rollbackRequests.id, row!.id));
+    expect(rollback?.state).toBe('merged');
+    expect(rollback?.mergedSha).toBe(ROLLBACK_MERGED);
+    const [publication] = await harness.database
+      .select()
+      .from(organizationPublications)
+      .where(eq(organizationPublications.id, harness.publicationId));
+    expect(publication?.prHeadSha).toBe(SOURCE_HEAD);
+    expect(publication?.mergedSha).toBe(SOURCE_MERGED);
+    expect(publication?.rollbackState).toBe('merged');
+    expect(harness.publisher.enqueueCalls).toBe(1);
+    expect(harness.publisher.rollbackMergeCalls).toHaveLength(0);
+  });
+
   it('keeps retrying the saved another-head SHA while the tree is unreadable', async () => {
     const cookie = harness.cookies.get('Rikkanary') ?? '';
     await initiate(cookie);

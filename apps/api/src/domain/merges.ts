@@ -2613,6 +2613,19 @@ async function verifyAndMerge(
   }
   if (queue.headSha !== operation.expectedHeadSha) {
     if (queue.state === 'merged') {
+      if (isRollbackOperation(operation)) {
+        // The queue is the authority for what landed. Persist that fact first, so a
+        // transient tree failure leaves a retryable operation the audit backfill can
+        // finish from the saved SHA, then settle it with the same rule as every
+        // other another-head path.
+        await persistConfirmedMerge(database, operation, queue);
+        await settleQueuedOtherHead(database, context, publisher, {
+          headSha: queue.headSha,
+          mergeCommitSha: queue.mergeCommitSha,
+          mergedAt: queue.mergedAt ? new Date(queue.mergedAt) : new Date(),
+        });
+        return;
+      }
       await recordExternalMerge(
         database,
         publication,
@@ -2681,6 +2694,19 @@ async function verifyAndMerge(
           confirmed = null;
         }
         if (confirmed && confirmed.headSha !== operation.expectedHeadSha) {
+          if (confirmed.state === 'merged' && isRollbackOperation(context.operation)) {
+            // The lost enqueue response landed another head. Persist the queue's
+            // confirmed facts first, then settle with the shared rule: a transient
+            // tree read keeps retrying the saved SHA instead of ending the request,
+            // so the audit backfill can finish it even when REST is unreadable.
+            await persistConfirmedMerge(database, context.operation, confirmed);
+            await settleQueuedOtherHead(database, context, publisher, {
+              headSha: confirmed.headSha,
+              mergeCommitSha: confirmed.mergeCommitSha,
+              mergedAt: confirmed.mergedAt ? new Date(confirmed.mergedAt) : new Date(),
+            });
+            return;
+          }
           if (confirmed.state === 'merged') {
             let detail: GitHubPullRequestDetail | null = null;
             try {
@@ -2698,15 +2724,7 @@ async function verifyAndMerge(
               detail.mergeCommitSha !== null
                 ? detail
                 : null;
-            if (isRollbackOperation(context.operation)) {
-              // Never write the rollback PR's facts onto the original published PR;
-              // the rollback's own record is judged by the real merge SHA's tree.
-              await recordQueueMergedRollback(database, context, publisher, {
-                headSha: confirmed.headSha,
-                mergeCommitSha: confirmed.mergeCommitSha,
-                mergedAt: confirmed.mergedAt ? new Date(confirmed.mergedAt) : new Date(),
-              });
-            } else if (confirmedDetail) {
+            if (confirmedDetail) {
               await recordExternalMerge(database, publication, confirmedDetail, context.operation, {
                 publisher,
                 repository,
