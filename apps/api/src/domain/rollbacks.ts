@@ -32,6 +32,7 @@ import {
   asRollbackPublisher,
   GitHubPublishError,
   type GitHubMergePublisher,
+  type GitHubPullRequest,
   type GitHubPullRequestDetail,
   type GitHubRollbackPublisher,
 } from '../github/publish';
@@ -112,6 +113,9 @@ interface RollbackReviewFacts {
   filesTruncated: boolean;
   /** The head the diff was read at, or null when it could not be pinned to one. */
   diffHeadSha: string | null;
+  /** The reviewed head's tree, and whether the target branch moved under it. */
+  headTreeSha: string | null;
+  baseMoved: boolean;
   permissionsMissing: string[];
   canRequestMerge: boolean;
 }
@@ -123,6 +127,8 @@ const EMPTY_REVIEW: RollbackReviewFacts = {
   files: [],
   filesTruncated: false,
   diffHeadSha: null,
+  headTreeSha: null,
+  baseMoved: false,
   permissionsMissing: [],
   canRequestMerge: false,
 };
@@ -642,9 +648,69 @@ async function reviewFacts(
     (activeOperation.state === 'pending' ||
       activeOperation.state === 'merging' ||
       activeOperation.state === 'enqueued');
+
+  // The merge must produce the restore target's tree. GitHub squashes the PR head
+  // onto the *current* base, so if the target branch moved after this rollback was
+  // built, merging can keep the newer commits and land a different tree. Two things
+  // are therefore checked, and both are visible to the reviewer:
+  //   1. the rollback head's tree is still the restore target's tree;
+  //   2. the target branch tip is still the base this rollback was cut from.
+  // Either change invalidates the review, so the rollback has to be rebuilt and
+  // re-authorised rather than merged against a base nobody approved.
+  let headTreeSha: string | null = null;
+  let headTreeOk = false;
+  let baseMoved = false;
+  const treeReader = asRollbackPublisher(dependencies.publisher);
+  if (treeReader && treeReader.getCommit) {
+    try {
+      const headCommit = await treeReader.getCommit(repository.fullName, detail.headSha);
+      headTreeSha = headCommit.treeSha;
+      headTreeOk =
+        row.baseParentSha !== null &&
+        headTreeSha === (await restoreTreeOf(treeReader, repository, row.baseParentSha));
+      const tip = treeReader.getBranchTip
+        ? await treeReader.getBranchTip(repository.fullName, row.sourceBaseBranch)
+        : null;
+      baseMoved = row.baseCommit !== null && tip !== null && tip.sha !== row.baseCommit;
+    } catch {
+      permissionsMissing = [...permissionsMissing, '读取回滚 PR 的提交树'];
+    }
+  } else {
+    permissionsMissing = [...permissionsMissing, '读取回滚 PR 的提交树'];
+  }
+  if (!headTreeOk) {
+    assessed.eligibility = {
+      ...assessed.eligibility,
+      eligible: false,
+      reasons: [
+        ...assessed.eligibility.reasons,
+        {
+          code: 'rollback_tree_changed',
+          message:
+            '回滚 head 的 Git tree 已不是恢复目标；请关闭这个回滚 PR 后重新发起，让 MoYu 按恢复目标重建分支。',
+        },
+      ],
+    };
+  }
+  if (baseMoved) {
+    assessed.eligibility = {
+      ...assessed.eligibility,
+      eligible: false,
+      reasons: [
+        ...assessed.eligibility.reasons,
+        {
+          code: 'rollback_base_moved',
+          message:
+            '目标分支在回滚 PR 创建后又有新提交；合并可能得不到恢复目标的 tree。请关闭这个回滚 PR 后重新发起，再重新授权。',
+        },
+      ],
+    };
+  }
   return {
     eligibility: assessed.eligibility,
     headSha: detail.headSha,
+    headTreeSha,
+    baseMoved,
     restoreTargetSha: row.baseParentSha ?? null,
     files,
     filesTruncated,
@@ -667,6 +733,16 @@ async function reviewFacts(
       row.state !== 'merged',
     conflicts: [],
   };
+}
+
+/** The Git tree of the restore target commit: what a merge must reproduce. */
+async function restoreTreeOf(
+  publisher: Pick<GitHubRollbackPublisher, 'getCommit' | 'label'>,
+  repository: Repository,
+  restoreTargetSha: string,
+): Promise<string> {
+  const commit = await publisher.getCommit(repository.fullName, restoreTargetSha);
+  return commit.treeSha;
 }
 
 async function readRollbackMergeFacts(
@@ -859,29 +935,40 @@ async function createRollback(
 
   const title = `Revert "PR #${row.sourcePrNumber}"（MoYu 回滚）`;
 
-  // A previous attempt may have created the PR but lost the response (timeout,
-  // crash). Adopting it is the only way to keep "one rollback per source merge".
-  const expectedBranch = `${REVERT_BRANCH_PREFIX}${row.sourcePrNumber}-${row.sourceBaseBranch.replaceAll('/', '-')}`;
-  const adopted = row.branch
-    ? null
-    : await publisher.findPullRequestByHead(repository.fullName, expectedBranch);
+  // The ref is derived from this request, and creation, adoption and retry all use
+  // the same name. Looking a PR up by a different (unsuffixed) name is how a retry
+  // could adopt an unrelated old PR instead of the object this attempt created.
+  const branch = conflictBranchFor(
+    `${REVERT_BRANCH_PREFIX}${row.sourcePrNumber}-${row.sourceBaseBranch.replaceAll('/', '-')}`,
+    row.id,
+  );
+
+  // A retry must adopt what the previous attempt created instead of building a
+  // second object. Identity is the ref plus the two facts that define the content:
+  // the restore target tree and the base commit the branch was cut from.
+  const adopted = await findRollbackObject(publisher, repository, branch, {
+    restoreTargetSha,
+    baseCommit: row.baseCommit ?? baseTip.sha,
+    restoreTreeSha: restoreTarget.treeSha,
+  });
   if (adopted) {
     await recordCreatedPullRequest(database, context, {
-      prId: adopted.id,
-      prNumber: adopted.number,
-      prUrl: adopted.url,
-      prHeadSha: adopted.headSha,
+      prId: adopted.pull.id,
+      prNumber: adopted.pull.number,
+      prUrl: adopted.pull.url,
+      prHeadSha: adopted.pull.headSha,
       prTitle: title,
-      branch: expectedBranch,
-      response: { revert: 'adopted' },
+      branch,
+      response: { revert: 'adopted', headSha: adopted.headSha },
     });
     logger.info(
       {
         event: 'publication.rollback_adopted',
         publicationId: publication.id,
-        rollbackPrNumber: adopted.number,
+        rollbackPrNumber: adopted.pull.number,
+        branch,
       },
-      'adopted the rollback PR left by an interrupted attempt',
+      'adopted the rollback object left by an interrupted attempt',
     );
     return;
   }
@@ -889,21 +976,30 @@ async function createRollback(
   let created;
   try {
     // One commit on top of the current tip whose tree is the restore target's: the
-    // merge of this PR therefore rewrites the branch back to that exact tree.
+    // merge of this PR rewrites the branch back to that exact tree.
     const commitSha = await publisher.createCommit(repository.fullName, {
       message: `Revert "PR #${row.sourcePrNumber}"（MoYu 回滚）\n\nRestores the tree of ${restoreTargetSha}, the parent of squash commit ${row.sourceMergedSha}. Later changes on ${row.sourceBaseBranch} are undone with it.`,
       tree: restoreTarget.treeSha,
       parents: [baseTip.sha],
       author: authorOf(publisher.label),
     });
-    const branch = conflictBranchFor(expectedBranch, row.id);
     const branchCreated = await publisher.createBranch(repository.fullName, branch, commitSha);
     if (!branchCreated) {
+      // The ref survived an earlier attempt (the response was lost). Reuse it only
+      // when it is exactly the commit this request describes; a different tip is
+      // somebody else's work and must never be overwritten or silently adopted.
       const existing = await publisher.getBranchTip(repository.fullName, branch);
-      if (!existing || existing.sha !== commitSha) {
+      const commit = existing ? await publisher.getCommit(repository.fullName, existing.sha) : null;
+      const sameContent =
+        existing !== null &&
+        commit !== null &&
+        commit.treeSha === restoreTarget.treeSha &&
+        commit.parents.length === 1 &&
+        commit.parents[0] === baseTip.sha;
+      if (!sameContent) {
         await markRollback(database, row.id, context.leaseToken, {
           state: 'failed',
-          message: `回滚分支 ${branch} 已存在且不是本次提交；为避免覆盖他人提交，未改动该分支。`,
+          message: `回滚分支 ${branch} 已存在且内容不是本次恢复目标；为避免覆盖他人提交，未改动该分支。`,
         });
         return;
       }
@@ -931,7 +1027,7 @@ async function createRollback(
     prUrl: created.url,
     prHeadSha: created.headSha,
     prTitle: title,
-    branch: created.headRefName ?? conflictBranchFor(expectedBranch, row.id),
+    branch: created.headRefName ?? branch,
     response: { revert: 'tree-reset', restoreTargetSha, headRefName: created.headRefName },
   });
   logger.info(
@@ -944,6 +1040,38 @@ async function createRollback(
     },
     'member-requested rollback PR created',
   );
+}
+
+/**
+ * Finds the remote object a previous attempt of *this* request created.
+ *
+ * Identity is the request's own ref plus the content that must be there: the tree
+ * of the restore target and the base commit the branch was cut from. Matching on
+ * the ref alone could adopt an unrelated same-named PR, and matching on nothing at
+ * all would rebuild a second branch on every retry.
+ */
+async function findRollbackObject(
+  publisher: GitHubRollbackPublisher,
+  repository: Repository,
+  branch: string,
+  expected: { restoreTargetSha: string; baseCommit: string; restoreTreeSha: string },
+): Promise<{ pull: GitHubPullRequest; headSha: string } | null> {
+  const tip = await publisher.getBranchTip(repository.fullName, branch);
+  if (!tip) return null;
+  let commit;
+  try {
+    commit = await publisher.getCommit(repository.fullName, tip.sha);
+  } catch {
+    return null;
+  }
+  const matches =
+    commit.treeSha === expected.restoreTreeSha &&
+    commit.parents.length === 1 &&
+    commit.parents[0] === expected.baseCommit;
+  if (!matches) return null;
+  const pull = await publisher.findPullRequestByHead(repository.fullName, branch);
+  if (!pull) return null;
+  return { pull, headSha: tip.sha };
 }
 
 async function handleCreationFailure(

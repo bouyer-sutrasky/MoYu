@@ -142,6 +142,22 @@ class FakeRollbackPublisher implements GitHubRollbackPublisher {
   failFileList = false;
   /** When true, the second head read of one review reports a different commit. */
   headMovesOnSecondRead = false;
+  /** The tree a real merge lands; the restore target's tree by default. */
+  mergedTreeSha = `tree:${PARENT}`;
+  /** Simulates a squash keeping newer base commits: the merge lands another tree. */
+  mergedTreeOverride: string | null = null;
+  /** Commit -> tree id, so the tree checks see what a real merge would produce. */
+  commitTrees = new Map<string, string>();
+  /** Ref the adoption lookup was called with, to assert it is this request's ref. */
+  adoptionLookups: string[] = [];
+  /** Commit -> parents, so retries can recognise the commit they built. */
+  commitParents = new Map<string, string[]>();
+  /** Simulates a ref created by a previous attempt whose response was lost. */
+  branchExistsOnCreate = false;
+  /** Simulates the lost response of createPullRequest. */
+  losePullRequestResponse = false;
+  /** The head of the PR whose creation response was lost. */
+  createdPullRequestHead: string | null = null;
   /** When true, GitHub's revert restores content but keeps the executable bit. */
   revertKeepsMode = false;
   /** Files the source PR touched (ahead-of-parent comparison). */
@@ -214,6 +230,16 @@ class FakeRollbackPublisher implements GitHubRollbackPublisher {
     this.unreadableRefs = new Set();
     this.failFileList = false;
     this.headMovesOnSecondRead = false;
+    this.mergedTreeSha = `tree:${PARENT}`;
+    this.mergedTreeOverride = null;
+    this.commitTrees = new Map([
+      [SOURCE_MERGED, `tree:${SOURCE_MERGED}`],
+      [TIP, `tree:${TIP}`],
+      [PARENT, `tree:${PARENT}`],
+    ]);
+    this.adoptionLookups = [];
+    this.branchExistsOnCreate = false;
+    this.losePullRequestResponse = false;
     this.revertKeepsMode = false;
     this.contents = {
       [PARENT]: { 'login.tsx': 'header-old\nbody\nfooter-old\n', 'readme.md': 'r1\n' },
@@ -432,14 +458,25 @@ class FakeRollbackPublisher implements GitHubRollbackPublisher {
   }
 
   async getCommit(_fullName: string, sha: string): Promise<GitHubCommitRef> {
-    const tree = this.treeBySha.get(sha);
-    if (!tree) {
-      throw new GitHubPublishError('unknown commit', { status: 404, retryable: false });
+    if (sha !== ROLLBACK_MERGED) {
+      const tree = this.treeBySha.get(sha);
+      if (!tree) {
+        throw new GitHubPublishError('unknown commit', { status: 404, retryable: false });
+      }
     }
-    const parents = sha === SOURCE_MERGED ? [PARENT] : sha === TIP ? ['9'.repeat(40)] : [];
+    const parents =
+      sha === SOURCE_MERGED
+        ? [PARENT]
+        : sha === TIP
+          ? ['9'.repeat(40)]
+          : (this.commitParents.get(sha) ?? []);
+    const treeSha =
+      sha === ROLLBACK_MERGED
+        ? (this.mergedTreeOverride ?? this.mergedTreeSha)
+        : (this.commitTrees.get(sha) ?? this.commitTrees.get(`tree:${sha}`) ?? `tree:${sha}`);
     return {
       sha,
-      treeSha: `tree:${sha}`,
+      treeSha,
       parents,
       message: '',
     };
@@ -479,10 +516,25 @@ class FakeRollbackPublisher implements GitHubRollbackPublisher {
     });
   }
 
-  async createBranch(_fullName: string, branch: string, sha: string): Promise<boolean> {
+  async createBranch(
+    _fullName: string,
+    branch: string,
+    sha: string,
+    options: { loseResponse?: boolean } = {},
+  ): Promise<boolean> {
     this.createdBranches.push(branch);
+    if (this.branchExistsOnCreate && !this.branchTips[branch]) {
+      // The ref exists from the interrupted attempt, with the same content.
+      this.branchTips[branch] = sha;
+      return false;
+    }
     if (this.branchTips[branch]) return false;
     this.branchTips[branch] = sha;
+    // The ref exists on GitHub even when the response is lost, which is exactly
+    // what a retry has to adopt.
+    if (options.loseResponse) {
+      throw new GitHubPublishError('branch response lost', { status: 502, retryable: true });
+    }
     return true;
   }
 
@@ -547,6 +599,8 @@ class FakeRollbackPublisher implements GitHubRollbackPublisher {
       : (this.treeBySha.get(`tree:${input.tree}`) ?? this.treeBySha.get(input.tree) ?? []);
     this.treeBySha.set(sha, resolved);
     this.treeBySha.set(`tree:${sha}`, resolved);
+    this.commitTrees.set(sha, input.tree);
+    this.commitParents.set(sha, input.parents);
     return sha;
   }
 
@@ -568,6 +622,15 @@ class FakeRollbackPublisher implements GitHubRollbackPublisher {
     input: { title: string; head: string; base: string },
   ): Promise<GitHubPullRequest> {
     this.createPullRequestCalls += 1;
+    if (this.losePullRequestResponse) {
+      // The PR exists (findPullRequestByHead will report it); only the response was
+      // lost, which is what a retry has to recover from.
+      this.createdPullRequestHead = input.head;
+      throw new GitHubPublishError('pull request response lost', {
+        status: 502,
+        retryable: true,
+      });
+    }
     this.rollbackBranch = input.head;
     this.rollbackTitle = input.title;
     // The created PR's head is the branch tip, exactly as GitHub reports it.
@@ -584,7 +647,20 @@ class FakeRollbackPublisher implements GitHubRollbackPublisher {
   }
 
   async findPullRequestByHead(_fullName: string, head: string): Promise<GitHubPullRequest | null> {
-    // A lost revert response leaves a real PR behind; retries must adopt it.
+    this.adoptionLookups.push(head);
+    // A lost PR-creation response leaves a real PR whose head is our own ref.
+    if (this.createdPullRequestHead === head) {
+      return {
+        id: 8200,
+        number: 79,
+        url: 'https://github.com/acme/widgets/pull/79',
+        state: 'open',
+        headSha: this.branchTips[head] ?? ROLLBACK_HEAD,
+        authorLogin: 'moyu-publisher[bot]',
+        authorId: 9001,
+        headRefName: head,
+      };
+    }
     if (this.adoptableBranch && head === this.adoptableBranch) {
       // The existing PR points at whatever the branch tip is now, including a
       // commit a member pushed after the original attempt.
@@ -956,17 +1032,39 @@ describe('member-initiated rollback', () => {
     harness.publisher.mergedShaOverride = undefined;
   });
 
-  it('adopts a revert PR left behind by an interrupted attempt instead of opening a second one', async () => {
-    harness.publisher.adoptableBranch = 'revert-77-main';
+  it('adopts the ref left by an interrupted attempt instead of rebuilding it', async () => {
+    // The ref exists from the previous attempt; the response was lost. A retry must
+    // recognise it by this request's own ref and reuse it.
+    harness.publisher.branchExistsOnCreate = true;
     const cookie = harness.cookies.get('Rikkanary') ?? '';
     await initiate(cookie);
     await runRollbackWorker();
     const row = await latestRollback();
+    // The ref is owned by this request, so the branch name carries its id, and the
+    // surviving ref is reused rather than rebuilt.
+    expect(harness.publisher.createdBranches[0]).toContain('revert-77-main-conflict-');
+    expect(harness.publisher.createPullRequestCalls).toBe(1);
+    expect(row?.state).toBe('open');
+    expect(harness.publisher.revertCalls).toHaveLength(0);
+  });
+
+  it('recovers a lost PR-create response by adopting that PR on the next attempt', async () => {
+    harness.publisher.losePullRequestResponse = true;
+    const cookie = harness.cookies.get('Rikkanary') ?? '';
+    await initiate(cookie);
+    await runRollbackWorker();
+    // The attempt failed over a lost response; the retry finds the same ref and PR.
+    const first = await latestRollback();
+    expect(first?.state).not.toBe('merged');
+    await harness.database
+      .update(rollbackRequests)
+      .set({ updatedAt: new Date(Date.now() - 60_000), state: 'pending', attempts: 0 })
+      .where(eq(rollbackRequests.publicationId, harness.publicationId));
+    await runRollbackWorker();
+    const row = await latestRollback();
     expect(row?.state).toBe('open');
     expect(row?.prNumber).toBe(79);
-    expect(row?.message).toBeNull();
-    // The revert mutation was never re-issued, so no second PR can exist.
-    expect(harness.publisher.revertCalls).toHaveLength(0);
+    expect(harness.publisher.createdBranches).toHaveLength(1);
   });
 
   it('keeps closed history and allows a fresh rollback afterwards', async () => {
@@ -1160,6 +1258,75 @@ describe('member-initiated rollback', () => {
     expect(view.data?.rollbacks[0]?.diffHeadSha).toBeNull();
     expect(view.data?.rollbacks[0]?.canRequestMerge).toBe(false);
     expect(view.data?.rollbacks[0]?.permissionsMissing.join(' ')).toContain('更新');
+  });
+
+  it('refuses to merge when the target branch moved after the rollback was built', async () => {
+    const cookie = harness.cookies.get('Rikkanary') ?? '';
+    await initiate(cookie);
+    await runRollbackWorker();
+    const row = await latestRollback();
+    expect(row?.state).toBe('open');
+
+    // Another change lands on main after the rollback PR was cut. Squashing onto
+    // the new tip can keep that change, so the merge must not claim the restore.
+    harness.publisher.branchTips.main = 'a'.repeat(40);
+    const admin = await rollbacks(adminCookie());
+    expect(admin.data?.rollbacks[0]?.canRequestMerge).toBe(false);
+    expect(admin.data?.rollbacks[0]?.eligibility?.reasons.map((item) => item.code)).toContain(
+      'rollback_base_moved',
+    );
+    expect((await requestRollbackMerge(adminCookie(), row!.id, row!.prHeadSha!)).statusCode).toBe(
+      409,
+    );
+    expect(harness.publisher.rollbackMergeCalls).toHaveLength(0);
+  });
+
+  it('refuses a rollback head whose Git tree is no longer the restore target', async () => {
+    const cookie = harness.cookies.get('Rikkanary') ?? '';
+    await initiate(cookie);
+    await runRollbackWorker();
+    const row = await latestRollback();
+    // The branch was rewritten: the head commit no longer has the restore tree.
+    harness.publisher.commitTrees.set(row!.prHeadSha!, 'tree:somewhere-else');
+    const admin = await rollbacks(adminCookie());
+    expect(admin.data?.rollbacks[0]?.canRequestMerge).toBe(false);
+    expect(admin.data?.rollbacks[0]?.eligibility?.reasons.map((item) => item.code)).toContain(
+      'rollback_tree_changed',
+    );
+    expect((await requestRollbackMerge(adminCookie(), row!.id, row!.prHeadSha!)).statusCode).toBe(
+      409,
+    );
+  });
+
+  it('does not mark a rollback merged when the real merge landed another tree', async () => {
+    const cookie = harness.cookies.get('Rikkanary') ?? '';
+    await initiate(cookie);
+    await runRollbackWorker();
+    const row = await latestRollback();
+    // The merge succeeds at GitHub, but keeps a newer base commit: the merged tree
+    // is not the restore target, so the rollback must not be reported as done.
+    harness.publisher.mergedTreeOverride = 'tree:with-newer-commit';
+    await requestRollbackMerge(adminCookie(), row!.id, row!.prHeadSha!);
+    await waitFor(async () => {
+      await runMergeWorker();
+      const [current] = await harness.database
+        .select()
+        .from(rollbackRequests)
+        .where(eq(rollbackRequests.id, row!.id));
+      return current?.state === 'failed';
+    });
+    const [failed] = await harness.database
+      .select()
+      .from(rollbackRequests)
+      .where(eq(rollbackRequests.id, row!.id));
+    expect(failed?.state).toBe('failed');
+    expect(failed?.mergedSha).toBe(ROLLBACK_MERGED);
+    expect(failed?.message).toContain('Git tree 不是恢复目标');
+    const [publication] = await harness.database
+      .select()
+      .from(organizationPublications)
+      .where(eq(organizationPublications.id, harness.publicationId));
+    expect(publication?.rollbackState).not.toBe('merged');
   });
 
   it('refuses a rollback once the PR was already rolled back', async () => {

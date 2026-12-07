@@ -43,8 +43,10 @@ import {
   type GitHubPullRequestDetail,
   type GitHubPullRequestQueueState,
   type GitHubPullRequestReview,
+  type GitHubPublisher,
   type GitHubStatusContext,
 } from '../github/publish';
+import { asRollbackPublisher } from '../github/publish';
 import { ApiProblem } from '../lib/errors';
 import { isUniqueViolation } from '../lib/pg';
 import { requireOrganizationMember } from './organizations';
@@ -1510,6 +1512,39 @@ export async function requestRollbackMerge(
     const detail = assessed.eligibility.reasons.map((item) => item.message).join('；');
     throw ApiProblem.conflict(`当前回滚版本不能合并：${detail}`);
   }
+  // Merging must produce the restore target's tree. GitHub squashes onto the
+  // *current* base, so a branch that has moved since the rollback was built can
+  // keep newer files and land a different tree; a head whose tree is no longer the
+  // restore target is equally not what the administrator reviewed. Both are
+  // checked again here, not only in the rendered overview.
+  const rollbackPublisher = asRollbackPublisher(dependencies.publisher);
+  if (!rollbackPublisher?.getCommit) {
+    throw ApiProblem.conflict('无法读取回滚提交的 Git tree；合并保持关闭');
+  }
+  const [rollbackRow] = await database
+    .select()
+    .from(rollbackRequests)
+    .where(eq(rollbackRequests.id, rollback.id))
+    .limit(1);
+  if (rollbackRow?.baseParentSha) {
+    const [headCommit, targetCommit, tip] = await Promise.all([
+      rollbackPublisher.getCommit(repository.fullName, facts.pull.headSha),
+      rollbackPublisher.getCommit(repository.fullName, rollbackRow.baseParentSha),
+      rollbackPublisher.getBranchTip
+        ? rollbackPublisher.getBranchTip(repository.fullName, rollback.sourceBaseBranch)
+        : Promise.resolve(null),
+    ]);
+    if (headCommit.treeSha !== targetCommit.treeSha) {
+      throw ApiProblem.conflict(
+        '回滚 head 的 Git tree 不是恢复目标；请关闭这个回滚 PR 后重新发起。',
+      );
+    }
+    if (rollbackRow.baseCommit && tip && tip.sha !== rollbackRow.baseCommit) {
+      throw ApiProblem.conflict(
+        '目标分支在回滚 PR 创建后又有新提交；合并可能得不到恢复目标的 tree，请重新发起回滚。',
+      );
+    }
+  }
 
   const operation = await insertOrReuseOperation(database, {
     publication,
@@ -1670,9 +1705,16 @@ async function recordExternalMerge(
   publication: OrganizationPublication,
   pull: GitHubPullRequestDetail,
   operation?: PublicationMergeOperation,
+  context?: { publisher: GitHubPublisher | null; repository: Repository },
 ): Promise<void> {
   if (operation && isRollbackOperation(operation)) {
-    await recordExternalRollbackMerge(database, operation, pull);
+    await recordExternalRollbackMerge(
+      database,
+      operation,
+      pull,
+      context?.publisher ?? null,
+      context?.repository ?? null,
+    );
     return;
   }
   await database
@@ -1699,15 +1741,19 @@ async function markMerged(
   context: ProcessContext,
   pull: GitHubPullRequestDetail,
   fallbackSha: string | null,
-  publisherLabel: string | null,
+  publisher: GitHubMergePublisher,
   options: { fallbackIdentity?: boolean } = {},
 ): Promise<boolean> {
+  const publisherLabel: string | null = publisher.label;
   if (pull.headSha !== context.operation.expectedHeadSha) {
     // The member approved A, but B is what actually merged. Keep B's fact on
     // the publication and never turn A's request into a merged audit row with
     // B's squash SHA.
     if (pull.state === 'merged') {
-      await recordExternalMerge(database, context.publication, pull);
+      await recordExternalMerge(database, context.publication, pull, undefined, {
+        publisher: null,
+        repository: context.repository,
+      });
     }
     await failOperation(
       database,
@@ -1719,6 +1765,42 @@ async function markMerged(
   }
   const mergedSha = pull.mergeCommitSha ?? fallbackSha;
   const mergedAt = pull.mergedAt ? new Date(pull.mergedAt) : new Date();
+  // A rollback merge only counts when the merged commit really has the restore
+  // target's tree. Squashing onto a base that moved can keep newer commits, and a
+  // rewritten head is not the restore target either; both must be reported as a
+  // failed rollback instead of 「已回滚」.
+  if (isRollbackOperation(context.operation)) {
+    const [rollbackRow] = await database
+      .select()
+      .from(rollbackRequests)
+      .where(eq(rollbackRequests.id, context.operation.rollbackRequestId!))
+      .limit(1);
+    const treeOk = rollbackRow
+      ? await rollbackTreeMatches(publisher, context.repository, rollbackRow, mergedSha)
+      : false;
+    if (!treeOk) {
+      await database
+        .update(rollbackRequests)
+        .set({
+          state: 'failed',
+          prState: 'merged',
+          prHeadSha: pull.headSha,
+          mergedSha,
+          mergedAt,
+          message: `回滚 PR 已合入（${(mergedSha ?? '').slice(0, 7)}），但合入提交的 Git tree 不是恢复目标；未标记已回滚，请核对后重新发起。`,
+          leaseToken: null,
+          leaseExpiresAt: null,
+          updatedAt: new Date(),
+        })
+        .where(eq(rollbackRequests.id, context.operation.rollbackRequestId!));
+      await failOperation(
+        database,
+        context,
+        '回滚 PR 已合入，但合入提交的 Git tree 不是恢复目标；未标记已回滚。',
+      );
+      return false;
+    }
+  }
   return database.transaction(async (transaction) => {
     const [updated] = await transaction
       .update(publicationMergeOperations)
@@ -1792,12 +1874,69 @@ export function isRollbackOperation(operation: PublicationMergeOperation): boole
  * (a different head, or an external merge). The source publication's own PR
  * columns must never be overwritten with the rollback PR's facts.
  */
+/**
+ * Proves that the merge commit really has the restore target's Git tree.
+ *
+ * GitHub squash-merges the PR head onto the *current* base, so a base that moved
+ * after the rollback was built can keep newer commits, and a head whose tree was
+ * rewritten is not the restore target either. In both cases a merge happened but
+ * the documented contract was not met, and the rollback must not claim 「已回滚」.
+ */
+async function rollbackTreeMatches(
+  publisher: GitHubPublisher | null,
+  repository: Repository,
+  rollback: { baseParentSha: string | null },
+  mergedSha: string | null,
+): Promise<boolean> {
+  const treeReader = publisher ? asRollbackPublisher(publisher) : null;
+  if (!treeReader?.getCommit || !mergedSha || !rollback.baseParentSha) return false;
+  try {
+    const [merged, target] = await Promise.all([
+      treeReader.getCommit(repository.fullName, mergedSha),
+      treeReader.getCommit(repository.fullName, rollback.baseParentSha),
+    ]);
+    return merged.treeSha === target.treeSha;
+  } catch {
+    return false;
+  }
+}
+
 async function recordExternalRollbackMerge(
   database: Database,
   operation: PublicationMergeOperation,
   pull: GitHubPullRequestDetail,
+  publisher: GitHubPublisher | null,
+  repository: Repository | null,
 ): Promise<void> {
   if (!operation.rollbackRequestId) return;
+  const [existing] = await database
+    .select()
+    .from(rollbackRequests)
+    .where(eq(rollbackRequests.id, operation.rollbackRequestId))
+    .limit(1);
+  if (!existing) return;
+  // Only a merge whose commit really has the restore target's tree counts as
+  // rolled back. A merge that landed another tree is reported as a failed rollback
+  // with the actual SHA, so the team feed never claims a restore that did not happen.
+  const treeOk =
+    publisher && repository
+      ? await rollbackTreeMatches(publisher, repository, existing, pull.mergeCommitSha)
+      : false;
+  if (!treeOk) {
+    await database
+      .update(rollbackRequests)
+      .set({
+        state: 'failed',
+        prState: 'merged',
+        prHeadSha: pull.headSha,
+        mergedSha: pull.mergeCommitSha,
+        mergedAt: pull.mergedAt ? new Date(pull.mergedAt) : new Date(),
+        message: `回滚 PR 已合入（${(pull.mergeCommitSha ?? '').slice(0, 7)}），但合入提交的 Git tree 不是恢复目标；未标记已回滚，请核对后重新发起。`,
+        updatedAt: new Date(),
+      })
+      .where(eq(rollbackRequests.id, operation.rollbackRequestId));
+    return;
+  }
   const [rollback] = await database
     .update(rollbackRequests)
     .set({
@@ -1881,7 +2020,7 @@ async function backfillMergedAudit(
     return;
   }
   if (detail && completeMergedDetail(detail, operation.expectedHeadSha)) {
-    await markMerged(database, context, detail, operation.mergedSha, publisher.label, {
+    await markMerged(database, context, detail, operation.mergedSha, publisher, {
       fallbackIdentity: false,
     });
     return;
@@ -2006,7 +2145,10 @@ async function verifyAndMerge(
 
   if (pull.headSha !== operation.expectedHeadSha) {
     if (pull.state === 'merged') {
-      await recordExternalMerge(database, publication, pull, context.operation);
+      await recordExternalMerge(database, publication, pull, context.operation, {
+        publisher,
+        repository,
+      });
       await failOperation(
         database,
         context,
@@ -2026,7 +2168,7 @@ async function verifyAndMerge(
   }
   if (pull.state === 'merged') {
     if (completeMergedDetail(pull, operation.expectedHeadSha)) {
-      await markMerged(database, context, pull, operation.mergedSha, publisher.label, {
+      await markMerged(database, context, pull, operation.mergedSha, publisher, {
         fallbackIdentity: false,
       });
     } else {
@@ -2148,7 +2290,10 @@ async function verifyAndMerge(
               detail = null;
             }
             if (detail && detail.headSha === confirmed.headSha) {
-              await recordExternalMerge(database, publication, detail, context.operation);
+              await recordExternalMerge(database, publication, detail, context.operation, {
+                publisher,
+                repository,
+              });
             } else {
               await database
                 .update(organizationPublications)
@@ -2183,7 +2328,10 @@ async function verifyAndMerge(
           }
           if (final && final.headSha !== operation.expectedHeadSha) {
             if (final.state === 'merged') {
-              await recordExternalMerge(database, publication, final, context.operation);
+              await recordExternalMerge(database, publication, final, context.operation, {
+                publisher,
+                repository,
+              });
             }
             await failOperation(
               database,
@@ -2194,7 +2342,7 @@ async function verifyAndMerge(
             return;
           }
           if (final && completeMergedDetail(final, operation.expectedHeadSha)) {
-            await markMerged(database, context, final, operation.mergedSha, publisher.label, {
+            await markMerged(database, context, final, operation.mergedSha, publisher, {
               fallbackIdentity: false,
             });
             return;
@@ -2283,7 +2431,10 @@ async function verifyAndMerge(
     if (after) {
       if (after.headSha !== operation.expectedHeadSha) {
         if (after.state === 'merged') {
-          await recordExternalMerge(database, publication, after, context.operation);
+          await recordExternalMerge(database, publication, after, context.operation, {
+            publisher,
+            repository,
+          });
         }
         await failOperation(
           database,
@@ -2295,7 +2446,7 @@ async function verifyAndMerge(
       }
       if (after.state === 'merged') {
         if (completeMergedDetail(after, operation.expectedHeadSha)) {
-          await markMerged(database, context, after, operation.mergedSha, publisher.label, {
+          await markMerged(database, context, after, operation.mergedSha, publisher, {
             fallbackIdentity: false,
           });
         } else {
@@ -2333,7 +2484,7 @@ async function verifyAndMerge(
     after = null;
   }
   if (after && completeMergedDetail(after, operation.expectedHeadSha)) {
-    const marked = await markMerged(database, context, after, result.sha, publisher.label, {
+    const marked = await markMerged(database, context, after, result.sha, publisher, {
       fallbackIdentity: false,
     });
     if (marked) {
@@ -2464,7 +2615,7 @@ async function pollEnqueued(
       return;
     }
     if (detail && completeMergedDetail(detail, operation.expectedHeadSha)) {
-      await markMerged(database, context, detail, operation.mergedSha, publisher.label, {
+      await markMerged(database, context, detail, operation.mergedSha, publisher, {
         fallbackIdentity: false,
       });
       return;
