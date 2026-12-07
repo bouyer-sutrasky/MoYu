@@ -85,23 +85,14 @@ export const rollbackSummarySchema = z.object({
   sourceMergedSha: z.string().min(7),
   sourceBaseBranch: z.string().min(1),
   pullRequest: rollbackPullRequestSchema.nullable(),
-  completeness: rollbackCompletenessSchema,
-  completenessCheckedAt: isoTimestampSchema.nullable(),
-  /** Public file paths the reverse application has not restored yet. */
-  missingFiles: z.array(z.string()),
   /**
-   * Public file paths whose restoration could not be proven (unreadable content).
-   * The UI lists them so a member knows the result is about missing evidence.
+   * The restore target: the first parent of the source PR's squash commit. Merging
+   * the rollback PR leaves the target branch with exactly this commit's tree, so a
+   * member can compare the diff against a named historical version.
    */
-  unverifiedFiles: z.array(z.string()),
-  /**
-   * How much of the last measurement could be read: `complete`, `partial`, or
-   * `missing` when the whole read failed. Independent of `completeness` (the
-   * conclusion), so a missing read never looks like settled content.
-   */
-  evidence: z.enum(['complete', 'partial', 'missing']).nullable(),
-  /** Public file paths touched both by the PR and by later commits. */
-  conflictFiles: z.array(z.string()),
+  restoreTargetSha: z.string().min(7).nullable(),
+  /** The head the diff was read at; null when it could not be pinned to one. */
+  diffHeadSha: z.string().min(7).nullable(),
   /** True when this rollback's merge operation is live or the PR is open. */
   inProgress: z.boolean(),
   /** The rollback PR's own merge operation, using the stage-4 contract. */
@@ -114,12 +105,6 @@ export const rollbackSummarySchema = z.object({
   permissionsMissing: z.array(z.string()),
   /** True only when this exact rendered rollback head may be merged. */
   canRequestMerge: z.boolean(),
-  /** True when a Superagent conflict-resolution task is attached. */
-  resolutionRequested: z.boolean(),
-  resolutionRequestedBy: mergeAccountSchema.nullable(),
-  resolutionRequestedAt: isoTimestampSchema.nullable(),
-  /** Automatic resolution has stopped; a member must decide or merge by hand. */
-  manualResolutionRequired: z.boolean(),
   message: z.string().nullable(),
   createdAt: isoTimestampSchema,
   updatedAt: isoTimestampSchema,
@@ -171,7 +156,8 @@ export const recoveryGuideSchema = z.object({
     summary: z.string().min(1),
     rollbackPrUrl: z.string().url().nullable(),
     branch: z.string().nullable(),
-    completeness: rollbackCompletenessSchema,
+    /** First parent of the source squash commit: the tree a merge restores. */
+    restoreTargetSha: z.string().min(7).nullable(),
     steps: z.array(z.string().min(1)),
   }),
   database: z.object({

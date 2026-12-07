@@ -1247,439 +1247,71 @@ async function main(): Promise<void> {
     mainHead: git(scratch, ['rev-parse', 'origin/main']).trim(),
     recentCommits: history.trim().split('\n'),
   };
+  // Under this contract B is undone with A: the tree returns to A's parent, which
+  // predates B. The exact expectation is the tree comparison below.
+  evidence.behaviour.bFileUndoneWithA = !tracked.includes(fileB);
   assert(!aPresent, 'A was not reverted on main');
-  assert(tracked.includes(fileB), 'B was lost by the rollback');
 
-  // --- same-file scenario from the review -------------------------------------
-  // A edits the top of a shared file, B edits the bottom of the same file. The
-  // correct rollback of A must keep B's edit, so the rollback branch can never
-  // equal A's pre-PR blob; completeness has to judge the three-way result.
-  const shared = `stage5-shared-${stamp}.mjs`;
-  // A truly multi-line file: the source PR edits the first line and the later commit
-  // edits the last one, so GitHub's own revert merges cleanly and the two edits
-  // are provably independent regions.
-  const sharedBody = (top, bottom) => `${top}\nmiddle-1\nmiddle-2\nmiddle-3\n${bottom}\n`;
-  const sharedTop = (value) =>
-    sharedBody(`export const top = '${value}';`, `export const bottom = 'old';`);
+  // --- the stage-5 contract: A, then B, then roll back A ----------------------
+  //
+  // The rollback restores the tree A's squash commit replaced, so B — which landed
+  // after A — is undone with it. This is the behaviour issue #128 specifies, and it
+  // is verified from the real merge commit rather than from anything we prepared.
+  const targetSha = mergedA.mergeCommitSha!;
+  const targetSquash = await context.publisher.getCommit(fullName, targetSha);
+  const expectedTree = targetSquash.parents[0];
+  assert(expectedTree, 'A squash commit has no parent; the restore target is unclear');
 
-  // The file must exist before the source PR edits it; otherwise "revert the PR"
-  // means "delete the file" and any later edit is a delete/modify conflict.
-  const branchSetup = `stage5/setup-${stamp}`;
-  git(scratch, ['checkout', '-q', '-B', branchSetup, 'origin/main']);
-  git(scratch, ['pull', '-q', 'origin', 'main']);
-  writeFileSync(path.join(scratch, shared), sharedTop('base'));
-  git(scratch, ['add', shared]);
-  git(scratch, ['commit', '-qm', 'stage5 rehearsal: add the shared file']);
-  git(scratch, ['push', '-q', 'origin', branchSetup]);
-  const prSetup = await context.publisher.createPullRequest(fullName, {
-    title: 'stage5 rehearsal: add the shared file',
-    body: 'This is by an automated agent, not a human. Rehearsal setup for the same-file scenario.',
-    head: branchSetup,
-    base: 'main',
-  });
-  await waitForCheck(context.publisher, prSetup.number, 'success');
-  const publicationSetup = await insertPublication(
-    db,
-    seeded.organization.id,
-    repository.id,
-    source.id,
-    prSetup.number,
-    'stage5 shared file setup',
-  );
-  await mergeThroughWorker(
-    context,
-    authOf(fourth.id),
-    seeded.organization.id,
-    publicationSetup,
-    prSetup.number,
-  );
+  const expectedEntries = await context.publisher.getTree(fullName, expectedTree);
+  assert(!expectedEntries.truncated, 'restore target tree was truncated');
+  const actualEntries = await context.publisher.getTree(fullName, rolled.mergedSha!);
+  assert(!actualEntries.truncated, 'merged rollback tree was truncated');
 
-  const branchC = `stage5/c-${stamp}`;
-  git(scratch, ['checkout', '-q', '-B', branchC, 'origin/main']);
-  git(scratch, ['pull', '-q', 'origin', 'main']);
-  writeFileSync(path.join(scratch, shared), sharedTop('feature-a'));
-  git(scratch, ['add', shared]);
-  git(scratch, ['commit', '-qm', 'stage5 rehearsal: edit the top of the shared file']);
-  git(scratch, ['push', '-q', 'origin', branchC]);
-  const prC = await context.publisher.createPullRequest(fullName, {
-    title: 'stage5 rehearsal: edit the top of the shared file',
-    body: 'This is by an automated agent, not a human. Rehearsal PR C (same-file scenario).',
-    head: branchC,
-    base: 'main',
-  });
-  await waitForCheck(context.publisher, prC.number, 'success');
-  const publicationC = await insertPublication(
-    db,
-    seeded.organization.id,
-    repository.id,
-    source.id,
-    prC.number,
-    'stage5 shared-file top edit',
-  );
-  await mergeThroughWorker(
-    context,
-    authOf(fourth.id),
-    seeded.organization.id,
-    publicationC,
-    prC.number,
-  );
-  const mergedC = await context.publisher.getPullRequestDetail(fullName, prC.number);
-  assert(mergedC.state === 'merged', 'PR C did not merge');
+  const key = (entries: typeof expectedEntries.entries): Map<string, string> =>
+    new Map(entries.filter((item) => item.type !== 'tree').map((item) => [item.path, item.sha]));
+  const before = key(expectedEntries.entries);
+  const after = key(actualEntries.entries);
+  const onlyBefore = [...before.keys()].filter((path) => after.get(path) !== before.get(path));
+  const onlyAfter = [...after.keys()].filter((path) => before.get(path) !== after.get(path));
 
-  const branchD = `stage5/d-${stamp}`;
-  git(scratch, ['checkout', '-q', '-B', branchD, 'origin/main']);
-  git(scratch, ['pull', '-q', 'origin', 'main']);
-  writeFileSync(
-    path.join(scratch, shared),
-    sharedBody(`export const top = 'feature-a';`, `export const bottom = 'later-b';`),
-  );
-  git(scratch, ['add', shared]);
-  git(scratch, ['commit', '-qm', 'stage5 rehearsal: edit the bottom of the same file']);
-  git(scratch, ['push', '-q', 'origin', branchD]);
-  const prD = await context.publisher.createPullRequest(fullName, {
-    title: 'stage5 rehearsal: edit the bottom of the same file',
-    body: 'This is by an automated agent, not a human. Rehearsal PR D (same-file scenario).',
-    head: branchD,
-    base: 'main',
-  });
-  await waitForCheck(context.publisher, prD.number, 'success');
-  const publicationD = await insertPublication(
-    db,
-    seeded.organization.id,
-    repository.id,
-    source.id,
-    prD.number,
-    'stage5 shared-file bottom edit',
-  );
-  await mergeThroughWorker(
-    context,
-    authOf(fourth.id),
-    seeded.organization.id,
-    publicationD,
-    prD.number,
-  );
-  const mergedD = await context.publisher.getPullRequestDetail(fullName, prD.number);
-  assert(mergedD.state === 'merged', 'PR D did not merge');
-
-  // The third member rolls back C (the top edit) while D's bottom edit stays.
-  await requestRollback(context, authOf(third.id), seeded.organization.id, publicationC, {
-    clientRequestId: `rehearsal-shared-${stamp}`,
-  });
-  await processRollbackOperations(context, logger);
-  const [sharedRow] = await db
-    .select()
-    .from(rollbackRequests)
-    .where(eq(rollbackRequests.publicationId, publicationC));
-  assert(
-    sharedRow?.state === 'open',
-    `shared rollback state: ${sharedRow?.state} ${sharedRow?.message}`,
-  );
-  // Wait for the new rollback branch's CI: eligibility needs the real check.
-  await waitForCheck(context.publisher, sharedRow.prNumber!, 'success');
-  const sharedEligibility = await eligibility(context.publisher, sharedRow.prNumber!);
-  assert(
-    sharedEligibility.eligible,
-    `same-file rollback was refused: ${JSON.stringify(sharedEligibility.reasons)}`,
-  );
-  // Prove the judged result really keeps D's edit.
-  const sharedContent = await context.publisher.getFileContent(
-    fullName,
-    shared,
-    sharedRow.prHeadSha!,
-  );
-  const sharedText =
-    sharedContent === null
-      ? null
-      : sharedContent.encoding === 'base64'
-        ? // GitHub wraps base64 at 60 chars; strip whitespace before decoding.
-          Buffer.from(sharedContent.content.replace(/\s+/g, ''), 'base64').toString('utf8')
-        : sharedContent.content;
-  evidence.sameFile = {
-    sourcePr: prC.number,
-    sourceSquash: mergedC.mergeCommitSha,
-    laterPr: prD.number,
-    laterSquash: mergedD.mergeCommitSha,
-    rollbackPr: sharedRow.prNumber,
-    completeness: sharedRow.completeness,
-    missingFiles: sharedRow.missingFiles,
-    unverifiedFiles: sharedRow.unverifiedFiles,
-    mergedHead: sharedRow.prHeadSha,
-    branchContent: sharedText,
-    keepsLaterEdit: sharedText?.includes('later-b') === true,
-    dropsSourceEdit: sharedText?.includes('feature-a') === false,
+  evidence.restoreTarget = {
+    sourcePr: prA.number,
+    sourceSquash: targetSha,
+    restoreTargetSha: expectedTree,
+    rollbackPr: rolled.prNumber,
+    rollbackMergedSha: rolled.mergedSha,
   };
-  assert(evidence.sameFile.keepsLaterEdit, 'the correct same-file rollback lost the later edit');
-  assert(
-    evidence.sameFile.dropsSourceEdit,
-    'the same-file rollback did not revert the source edit',
-  );
-  assert(
-    sharedRow.completeness === 'complete',
-    `correct same-file rollback reported ${sharedRow.completeness}`,
-  );
-
-  // --- genuine overlap scenario from the review -------------------------------
-  // E and F both rewrite the SAME line of one file, so the three-way reverse
-  // application genuinely conflicts: no textual answer exists. The flow must go
-  // conflict -> Superagent pushes a resolution -> re-review -> merge.
-  const overlap = `stage5-overlap-${stamp}.txt`;
-  const writeOverlap = (value: string) =>
-    writeFileSync(path.join(scratch, overlap), `line-1\n${value}\nline-3\n`);
-
-  const branchSetup2 = `stage5/e-setup-${stamp}`;
-  git(scratch, ['checkout', '-q', '-B', branchSetup2, 'origin/main']);
-  git(scratch, ['pull', '-q', 'origin', 'main']);
-  writeFileSync(path.join(scratch, overlap), 'line-1\nline-2\nline-3\n');
-  git(scratch, ['add', overlap]);
-  git(scratch, ['commit', '-qm', 'stage5 rehearsal: add the overlap file']);
-  git(scratch, ['push', '-q', 'origin', branchSetup2]);
-  const prSetup2 = await context.publisher.createPullRequest(fullName, {
-    title: 'stage5 rehearsal: add the overlap file',
-    body: 'This is by an automated agent, not a human. Rehearsal setup for the overlap scenario.',
-    head: branchSetup2,
-    base: 'main',
-  });
-  await waitForCheck(context.publisher, prSetup2.number, 'success');
-  const publicationSetup2 = await insertPublication(
-    db,
-    seeded.organization.id,
-    repository.id,
-    source.id,
-    prSetup2.number,
-    'stage5 overlap file setup',
-  );
-  await mergeThroughWorker(
-    context,
-    authOf(fourth.id),
-    seeded.organization.id,
-    publicationSetup2,
-    prSetup2.number,
-  );
-
-  const branchE = `stage5/e-${stamp}`;
-  git(scratch, ['checkout', '-q', '-B', branchE, 'origin/main']);
-  git(scratch, ['pull', '-q', 'origin', 'main']);
-  writeOverlap('value-from-E');
-  git(scratch, ['add', overlap]);
-  git(scratch, ['commit', '-qm', 'stage5 rehearsal: rewrite the overlap line (E)']);
-  git(scratch, ['push', '-q', 'origin', branchE]);
-  const prE = await context.publisher.createPullRequest(fullName, {
-    title: 'stage5 rehearsal: rewrite the overlap line (E)',
-    body: 'This is by an automated agent, not a human. Rehearsal PR E (overlap scenario).',
-    head: branchE,
-    base: 'main',
-  });
-  await waitForCheck(context.publisher, prE.number, 'success');
-  const publicationE = await insertPublication(
-    db,
-    seeded.organization.id,
-    repository.id,
-    source.id,
-    prE.number,
-    'stage5 overlap source edit',
-  );
-  await mergeThroughWorker(
-    context,
-    authOf(fourth.id),
-    seeded.organization.id,
-    publicationE,
-    prE.number,
-  );
-  const mergedE = await context.publisher.getPullRequestDetail(fullName, prE.number);
-  assert(mergedE.state === 'merged', 'PR E did not merge');
-
-  // F keeps E's line and adds one of its own next to it. The three-way merge of
-  // (squash, tip, pre) therefore conflicts on that region, and the only correct
-  // resolution removes E's introduced line while keeping F's added one — a real
-  // edit, never a no-op on the conflicting branch head.
-  const branchF = `stage5/f-${stamp}`;
-  git(scratch, ['checkout', '-q', '-B', branchF, 'origin/main']);
-  git(scratch, ['pull', '-q', 'origin', 'main']);
-  writeFileSync(path.join(scratch, overlap), 'line-1\nvalue-from-E\nline-from-F\nline-3\n');
-  git(scratch, ['add', overlap]);
-  git(scratch, ['commit', '-qm', 'stage5 rehearsal: rewrite the same overlap line (F)']);
-  git(scratch, ['push', '-q', 'origin', branchF]);
-  const prF = await context.publisher.createPullRequest(fullName, {
-    title: 'stage5 rehearsal: rewrite the same overlap line (F)',
-    body: 'This is by an automated agent, not a human. Rehearsal PR F (overlap scenario).',
-    head: branchF,
-    base: 'main',
-  });
-  await waitForCheck(context.publisher, prF.number, 'success');
-  const publicationF = await insertPublication(
-    db,
-    seeded.organization.id,
-    repository.id,
-    source.id,
-    prF.number,
-    'stage5 overlap later edit',
-  );
-  await mergeThroughWorker(
-    context,
-    authOf(fourth.id),
-    seeded.organization.id,
-    publicationF,
-    prF.number,
-  );
-
-  // Roll back E: the reverse application conflicts with F's rewrite of the same line.
-  await requestRollback(context, authOf(third.id), seeded.organization.id, publicationE, {
-    clientRequestId: `rehearsal-overlap-${stamp}`,
-  });
-  // A transient GitHub timeout leaves the row `pending` for a retry; the worker
-  // is the retry loop, so drive it until the row reaches a settled state.
-  let overlapRow: typeof rollbackRequests.$inferSelect | undefined;
-  for (let tick = 0; tick < 30; tick += 1) {
-    await processRollbackOperations(context, logger);
-    [overlapRow] = await db
-      .select()
-      .from(rollbackRequests)
-      .where(eq(rollbackRequests.publicationId, publicationE));
-    if (overlapRow && overlapRow.state !== 'pending' && overlapRow.state !== 'creating') break;
-    await new Promise((resolve) => setTimeout(resolve, 2000));
-  }
-  assert(
-    overlapRow?.state === 'conflict',
-    `overlap rollback expected conflict, got ${overlapRow?.state} ${overlapRow?.message}`,
-  );
-  // The branch may already hold the right content (F rewrote the same line), but a
-  // genuine conflict still requires a pushed resolution: state stays `conflict`
-  // and the merge gate must refuse it until a new head arrives.
-  assert(
-    (overlapRow.conflictFiles ?? []).length > 0,
-    'a genuinely conflicting reverse application must record the conflicted path',
-  );
-  let conflictedMergeRefused = false;
-  try {
-    await requestRollbackMerge(
-      context,
-      adminAuthOf(fourth.id),
-      seeded.organization.id,
-      publicationE,
-      overlapRow.id,
-      { clientRequestId: `rehearsal-overlap-early-${stamp}`, headSha: overlapRow.prHeadSha! },
-    );
-  } catch {
-    conflictedMergeRefused = true;
-  }
-  assert(conflictedMergeRefused, 'the conflicted head was mergeable before a resolution');
-
-  // Superagent pushes the resolution on the rollback branch. Because both sides
-  // rewrote the same line there is no unique text: what must hold is that E's
-  // introduced value is gone and F's later value survives.
-  // E's added value goes away and the line E deleted comes back; F's own added line
-  // stays. Leaving the head at the conflicting branch (or dropping `line-2`) would
-  // still carry E's effect and must stay unmergeable.
-  const resolvedContent = 'line-1\nline-2\nline-from-F\nline-3\n';
-  git(scratch, [
-    'fetch',
-    '-q',
-    'origin',
-    `refs/heads/${overlapRow.branch}:refs/heads/${overlapRow.branch}`,
-  ]);
-  git(scratch, ['checkout', '-q', overlapRow.branch!]);
-  writeFileSync(path.join(scratch, overlap), resolvedContent);
-  git(scratch, ['add', overlap]);
-  git(scratch, ['commit', '-qm', 'stage5 rehearsal: resolve the overlapping rollback']);
-  git(scratch, ['push', '-q', 'origin', overlapRow.branch!]);
-  const resolvedHead = git(scratch, ['rev-parse', 'HEAD']).trim();
-  await waitForCheck(context.publisher, overlapRow.prNumber!, 'success');
-
-  // The worker converges the new head over a few ticks (head binding, conflict
-  // clearing, CI reads), so drive it until the row settles instead of assuming one.
-  let overlapResolved: typeof overlapRow | undefined;
-  for (let tick = 0; tick < 40; tick += 1) {
-    await db
-      .update(rollbackRequests)
-      .set({ updatedAt: new Date(Date.now() - 60_000) })
-      .where(eq(rollbackRequests.id, overlapRow.id));
-    await processRollbackOperations(context, logger);
-    [overlapResolved] = await db
-      .select()
-      .from(rollbackRequests)
-      .where(eq(rollbackRequests.id, overlapRow.id));
-    if (overlapResolved?.state === 'open' && overlapResolved.conflictFiles.length === 0) break;
-    await new Promise((resolve) => setTimeout(resolve, 3000));
-  }
-  assert(
-    overlapResolved?.state === 'open',
-    `resolved overlap should be reviewable, got ${overlapResolved?.state} ${overlapResolved?.message}`,
-  );
-  // The automated verdict is advisory: a genuine overlap resolved by hand cannot be
-  // proven equivalent by counting lines, so it reports `unknown` and the unlocked
-  // administrator decides. What must still hold: it is not `partial` (nothing is
-  // provably missing), the evidence was fully read, and merging is authorised.
-  assert(
-    overlapResolved.completeness !== 'partial',
-    `resolved overlap reported ${overlapResolved.completeness} (${JSON.stringify(overlapResolved.missingFiles)})`,
-  );
-  assert(
-    overlapResolved.evidence === 'complete',
-    `resolved overlap evidence was ${overlapResolved.evidence} (${JSON.stringify(overlapResolved.unverifiedFiles)})`,
-  );
-  assert(
-    overlapResolved.completenessHeadSha === resolvedHead,
-    'the measurement is not bound to the resolution head',
-  );
-  // A CI run for the freshly pushed resolution head can take a moment to appear;
-  // poll a bounded window instead of failing on the first pending read.
-  let resolvedEligibility = await eligibility(context.publisher, overlapResolved.prNumber!);
-  for (let tick = 0; tick < 60 && !resolvedEligibility.eligible; tick += 1) {
-    const pendingOnly = resolvedEligibility.reasons.every(
-      (reason) => reason.code === 'checks_pending' || reason.code === 'approvals_pending',
-    );
-    if (!pendingOnly) break;
-    await new Promise((resolve) => setTimeout(resolve, 5000));
-    resolvedEligibility = await eligibility(context.publisher, overlapResolved.prNumber!);
-  }
-  assert(
-    resolvedEligibility.eligible,
-    `resolved overlap was refused: ${JSON.stringify(resolvedEligibility.reasons)}`,
-  );
-  await requestRollbackMerge(
-    context,
-    adminAuthOf(fourth.id),
-    seeded.organization.id,
-    publicationE,
-    overlapResolved.id,
-    { clientRequestId: `rehearsal-overlap-merge-${stamp}`, headSha: resolvedHead },
-  );
-  for (let tick = 0; tick < 40; tick += 1) {
-    await processPublicationMergeOperations(context, logger);
-    await processRollbackOperations(context, logger);
-    const [row] = await db
-      .select()
-      .from(rollbackRequests)
-      .where(eq(rollbackRequests.id, overlapRow.id));
-    if (row?.state === 'merged') break;
-    await new Promise((resolve) => setTimeout(resolve, 1500));
-  }
-  const [overlapMerged] = await db
-    .select()
-    .from(rollbackRequests)
-    .where(eq(rollbackRequests.id, overlapRow.id));
-  assert(
-    overlapMerged?.state === 'merged',
-    `resolved overlap did not merge: ${overlapMerged?.state} ${overlapMerged?.message}`,
-  );
-  evidence.overlap = {
-    sourcePr: prE.number,
-    sourceSquash: mergedE.mergeCommitSha,
-    laterPr: prF.number,
-    laterSquash: (await context.publisher.getPullRequestDetail(fullName, prF.number))
-      .mergeCommitSha,
-    rollbackPr: overlapRow.prNumber,
-    conflictFiles: overlapRow.conflictFiles,
-    conflictedCompleteness: overlapRow.completeness,
-    conflictedMergeRefused,
-    resolutionHead: resolvedHead,
-    resolvedCompleteness: overlapResolved.completeness,
-    resolvedEvidence: overlapResolved.evidence,
-    resolvedState: overlapResolved.state,
-    mergedSha: overlapMerged.mergedSha,
-    keptLaterValue: resolvedContent.includes('line-from-F'),
-    restoredDeletedLine: resolvedContent.includes('line-2'),
+  evidence.treeComparison = {
+    expectedEntries: before.size,
+    actualEntries: after.size,
+    mismatchCount: onlyBefore.length + onlyAfter.length,
+    mismatches: [...new Set([...onlyBefore, ...onlyAfter])].slice(0, 40),
+    identical: onlyBefore.length === 0 && onlyAfter.length === 0,
   };
+  assert(
+    onlyBefore.length === 0 && onlyAfter.length === 0,
+    `merged rollback tree differs from the restore target: ${JSON.stringify(
+      [...new Set([...onlyBefore, ...onlyAfter])].slice(0, 20),
+    )}`,
+  );
+
+  // Read the same content from a clean checkout of the merge commit, so the
+  // evidence is what a person would see, not only what the API returned.
+  git(scratch, ['fetch', '-q', 'origin', 'main']);
+  git(scratch, ['checkout', '-q', 'main']);
+  git(scratch, ['reset', '-q', '--hard', 'origin/main']);
+  const checkoutTree = git(scratch, ['rev-parse', 'HEAD^{tree}']).trim();
+  const expectedTreeId = git(scratch, ['rev-parse', `${expectedTree}^{tree}`]).trim();
+  evidence.checkout = {
+    head: git(scratch, ['rev-parse', 'HEAD']).trim(),
+    tree: checkoutTree,
+    restoreTargetTree: expectedTreeId,
+    identical: checkoutTree === expectedTreeId,
+  };
+  assert(
+    checkoutTree === expectedTreeId,
+    'the checked-out merge commit tree differs from the restore target',
+  );
 
   evidence.finishedAt = new Date().toISOString();
   evidence.note =

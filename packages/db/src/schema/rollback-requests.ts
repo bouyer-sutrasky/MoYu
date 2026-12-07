@@ -12,12 +12,10 @@ import {
   uuid,
 } from 'drizzle-orm/pg-core';
 
-import { conversations } from './conversations';
 import { organizationPublications } from './organization-publications';
 import { organizations } from './organizations';
 import { owners } from './owners';
 import { repositories } from './repositories';
-import { taskLinks } from './task-links';
 
 /**
  * One member-initiated rollback of a merged task PR.
@@ -69,47 +67,13 @@ export const rollbackRequests = pgTable(
     prTitle: text('pr_title'),
     /** `open` | `merged` | `closed` as last read from GitHub. */
     prState: text('pr_state'),
-    /** File-level completeness of the reverse application. */
-    completeness: text('completeness').notNull().default('unknown'),
     /**
-     * The rollback head this measurement belongs to. A new commit on the rollback
-     * branch invalidates the old result, so the merge gate compares this with the
-     * head a member reviewed instead of trusting a stale value.
+     * The restore target: the first parent of `source_merged_sha`, i.e. the tree
+     * that existed immediately before the source PR landed. Merging the rollback PR
+     * must leave the target branch with exactly this commit's tree, so every later
+     * change on the branch is undone with the source PR.
      */
-    completenessHeadSha: text('completeness_head_sha'),
-    completenessCheckedAt: timestamp('completeness_checked_at', { withTimezone: true }),
-    /** Files the reverse application has not (yet) restored. Public paths only. */
-    missingFiles: jsonb('missing_files').$type<string[]>().notNull().default([]),
-    /** Source paths whose restoration could not be proven (unreadable content). */
-    unverifiedFiles: jsonb('unverified_files').$type<string[]>().notNull().default([]),
-    /**
-     * Read coverage of the last measurement: `complete` when every snapshot was
-     * read, `partial` when some reads failed, `missing` when the whole measurement
-     * could not run. It is separate from `completeness` (the conclusion) so an
-     * incomplete read never looks like readable, settled content.
-     */
-    evidence: text('evidence'),
-    /** Candidate conflict files: source files also touched after the squash commit. */
-    conflictFiles: jsonb('conflict_files').$type<string[]>().notNull().default([]),
-    /**
-     * The rollback head that first showed these conflicts. Clearing them requires a
-     * *different* head, compared with this value rather than with the previous
-     * stored head — otherwise a resolution head whose first measurement failed
-     * would never be able to unblock.
-     */
-    conflictHeadSha: text('conflict_head_sha'),
-    /** Private follow-up task asking Superagent to resolve a conflict on the branch. */
-    resolutionConversationId: uuid('resolution_conversation_id').references(
-      () => conversations.id,
-      { onDelete: 'set null' },
-    ),
-    resolutionTaskId: uuid('resolution_task_id').references(() => taskLinks.id, {
-      onDelete: 'set null',
-    }),
-    resolutionRequestedBy: uuid('resolution_requested_by').references(() => owners.id, {
-      onDelete: 'set null',
-    }),
-    resolutionRequestedAt: timestamp('resolution_requested_at', { withTimezone: true }),
+    baseParentSha: text('base_parent_sha'),
     /** Readable state/disable reason; never contains a credential. */
     message: text('message'),
     /** Raw GitHub revert response subset, kept to diagnose lost responses. */
@@ -139,10 +103,6 @@ export const rollbackRequests = pgTable(
     check(
       'rollback_requests_state_check',
       sql`${table.state} in ('pending', 'creating', 'conflict', 'open', 'closed', 'merged', 'failed')`,
-    ),
-    check(
-      'rollback_requests_completeness_check',
-      sql`${table.completeness} in ('unknown', 'partial', 'complete')`,
     ),
     check(
       'rollback_requests_source_sha_check',

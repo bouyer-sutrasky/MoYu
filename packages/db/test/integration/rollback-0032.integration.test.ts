@@ -47,6 +47,10 @@ const ROLLBACK_0038 = path.join(
   ROOT,
   'packages/db/migrations/rollback/0038_rollback_evidence.down.sql',
 );
+const ROLLBACK_0039 = path.join(
+  ROOT,
+  'packages/db/migrations/rollback/0039_rollback_restore_target.down.sql',
+);
 const FORWARD_0035 = path.join(ROOT, 'packages/db/migrations/0035_rollback_completeness_head.sql');
 const FORWARD_0036 = path.join(ROOT, 'packages/db/migrations/0036_rollback_conflict_head.sql');
 const FORWARD_0037 = path.join(
@@ -54,6 +58,7 @@ const FORWARD_0037 = path.join(
   'packages/db/migrations/0037_rollback_merge_authorization.sql',
 );
 const FORWARD_0038 = path.join(ROOT, 'packages/db/migrations/0038_rollback_evidence.sql');
+const FORWARD_0039 = path.join(ROOT, 'packages/db/migrations/0039_rollback_restore_target.sql');
 const ROLLBACK_0034 = path.join(
   ROOT,
   'packages/db/migrations/rollback/0034_rollback_merge_link.down.sql',
@@ -66,6 +71,7 @@ let hash0035 = '';
 let hash0036 = '';
 let hash0037 = '';
 let hash0038 = '';
+let hash0039 = '';
 const databases: TestDatabase[] = [];
 
 function runScript(database: TestDatabase, file: string, hash: string) {
@@ -77,7 +83,7 @@ function runScript(database: TestDatabase, file: string, hash: string) {
 }
 
 /**
- * Reverse order is 0038 → 0037 → 0036 → 0035 → 0034 → 0033 → 0032; later migrations
+ * Reverse order is 0039 → 0038 → 0037 → 0036 → 0035 → 0034 → 0033 → 0032; later migrations
  * depend on earlier ones.
  *
  * 0037 is reversed per test rather than here, because its guard depends on the
@@ -85,6 +91,8 @@ function runScript(database: TestDatabase, file: string, hash: string) {
  * row, while a terminal one lets the reverse proceed.
  */
 function reverseAll(database: TestDatabase) {
+  const restore = runScript(database, ROLLBACK_0039, hash0039);
+  if (restore.status !== 0) return restore;
   const evidence = runScript(database, ROLLBACK_0038, hash0038);
   if (evidence.status !== 0) return evidence;
   const authorizationDown = runScript(database, ROLLBACK_0037, hash0037);
@@ -107,6 +115,8 @@ async function stageFiveState(database: TestDatabase): Promise<{
   completenessColumns: boolean;
   conflictHeadColumn: boolean;
   authorizationColumns: boolean;
+  /** 0039: the restore target column that replaced the bookkeeping. */
+  restoreTargetColumn: boolean;
 }> {
   const table = await database.pool.query<{ table_name: string }>(
     `select table_name from information_schema.tables
@@ -138,6 +148,11 @@ async function stageFiveState(database: TestDatabase): Promise<{
       where table_schema = 'public' and table_name = 'publication_merge_operations'
         and column_name in ('authorized_by', 'authorized_at')`,
   );
+  const restoreTarget = await database.pool.query<{ column_name: string }>(
+    `select column_name from information_schema.columns
+      where table_schema = 'public' and table_name = 'rollback_requests'
+        and column_name = 'base_parent_sha'`,
+  );
   return {
     table: (table.rowCount ?? 0) > 0,
     projectionColumns: projectionColumns.rows.map((row) => row.column_name),
@@ -145,6 +160,7 @@ async function stageFiveState(database: TestDatabase): Promise<{
     completenessColumns: (completenessColumns.rowCount ?? 0) === 2,
     conflictHeadColumn: (conflictHeadColumn.rowCount ?? 0) === 1,
     authorizationColumns: (authorizationColumns.rowCount ?? 0) === 2,
+    restoreTargetColumn: (restoreTarget.rowCount ?? 0) === 1,
   };
 }
 
@@ -219,6 +235,9 @@ describe('0032–0035 rollback guards the rollback history', () => {
       .digest('hex');
     hash0038 = createHash('sha256')
       .update(await readFile(FORWARD_0038))
+      .digest('hex');
+    hash0039 = createHash('sha256')
+      .update(await readFile(FORWARD_0039))
       .digest('hex');
   });
 
@@ -382,6 +401,7 @@ describe('0032–0035 rollback guards the rollback history', () => {
       completenessColumns: false,
       conflictHeadColumn: false,
       authorizationColumns: false,
+      restoreTargetColumn: false,
     });
 
     await migrateDatabase(database.db);
@@ -394,9 +414,11 @@ describe('0032–0035 rollback guards the rollback history', () => {
     );
     expect(reapplied.authorizationColumns, 'authorisation columns after re-apply').toBe(true);
     expect(reapplied.mergeLinkColumn).toBe(true);
-    expect(reapplied.completenessColumns).toBe(true);
-    expect(reapplied.conflictHeadColumn).toBe(true);
-    expect(reapplied.authorizationColumns).toBe(true);
+    // 0039 removed the reverse-application bookkeeping: the current schema has no
+    // completeness/conflict columns, and re-applying must not bring them back.
+    expect(reapplied.completenessColumns).toBe(false);
+    expect(reapplied.conflictHeadColumn).toBe(false);
+    expect(reapplied.restoreTargetColumn).toBe(true);
     expect(reapplied.projectionColumns).toEqual([
       'rollback_completeness',
       'rollback_merged_at',

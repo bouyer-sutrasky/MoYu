@@ -1,9 +1,15 @@
 import { createSign } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 
-import type { TreeEntry } from '../domain/rollback-merge';
+/** One entry of a git tree: path, mode, object type and object id. */
+export interface TreeEntry {
+  path: string;
+  mode: string;
+  type: string;
+  sha: string;
+}
 
-export type { TreeEntry };
+export type { TreeEntry as GitHubTreeEntry };
 
 import type { ApiConfig } from '../config';
 

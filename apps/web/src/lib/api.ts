@@ -384,19 +384,6 @@ export const api = {
       { method: 'POST', body: input },
     );
   },
-  requestRollbackResolution(
-    organizationId: string,
-    activityId: string,
-    rollbackId: string,
-  ): Promise<RollbackData> {
-    return request(
-      `/api/v1/organizations/${encodeURIComponent(organizationId)}/activity/${encodeURIComponent(
-        activityId,
-      )}/rollbacks/${encodeURIComponent(rollbackId)}/resolution`,
-      rollbackDataSchema,
-      { method: 'POST', body: {} },
-    );
-  },
   requestRollbackMerge(
     organizationId: string,
     activityId: string,

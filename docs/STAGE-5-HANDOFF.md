@@ -10,15 +10,16 @@
 | --- | --- |
 | 已合并 PR 的成员发起回滚（团队动态内） | `apps/web/src/shell/TeamActivityRollback.tsx`、`POST .../rollbacks` |
 | 从目标分支当前版本反向应用原 squash 提交 | `apps/api/src/domain/rollback-merge.ts`、GitHub `revertPullRequest` |
-| 冲突时「需要处理冲突」+ Superagent 分支协助 | `createConflictBranch`、`POST .../rollbacks/:id/resolution` |
+| 恢复目标 = 原 PR squash 提交的第一父提交 | `base_parent_sha`、`rollbackBody` |
 | 回滚 PR 复用阶段 4 的 CI/审批/SHA/机器人合并 | `publication_merge_operations.kind='rollback'`、`requestRollbackMerge` |
 | 只有回滚 PR 真实合入才标记原 PR 已回滚 | `markRollbackMergedInTransaction` |
 | 代码 / 数据库 / 部署三类恢复说明 | `GET .../recovery-guide`、`docs/ROLLBACK-RUNBOOK.md` |
 | 回滚历史与幂等 | `rollback_requests`、部分唯一索引 |
 
 数据库：`0032_rollback_requests`、`0033_rollback_projection`、`0034_rollback_merge_link`、
-`0035_rollback_completeness_head`、`0036_rollback_conflict_head` 与
-`0037_rollback_merge_authorization`，均带自身 rollback SQL，回退顺序 `0037 → 0036 → 0035 → 0034 → 0033 → 0032`。
+`0035_rollback_completeness_head`、`0036_rollback_conflict_head`、`0037_rollback_merge_authorization`、
+`0038_rollback_evidence` 与 `0039_rollback_restore_target`，均带自身 rollback SQL，回退顺序
+`0039 → 0038 → 0037 → 0036 → 0035 → 0034 → 0033 → 0032`。
 
 ## 2. 关键设计决策
 
@@ -27,7 +28,8 @@
    永久卡住。
 2. **一次原合并同时只有一个进行中回滚**（`pending/creating/conflict/open`），重复点击与并发点击
    复用同一条记录；关闭未合入的历史保留，可重新发起。
-3. **GitHub 原生 revert 优先，冲突时自建分支**：GitHub 的 `revertPullRequest` 是真 git 合并，
+3. **回滚分支 = 恢复目标的 tree**：从当前 tip 开一个提交，其 tree 即恢复目标 tree，合入后整棵
+   Git tree 与恢复目标一致；不做三路合并、不做冲突解法与自动完整性判定。
    无冲突即为正常路径；冲突时返回 `GraphQL: Merge conflict`，服务端用父提交 / squash 提交 /
    当前 tip 做**文件级三路合并**，保留主分支后续提交，冲突路径记入 `conflict_files`。
 4. **回滚合并由管理员授权**：成员可发起/跟踪/看差异，Superagent 可协助解冲突；只有通过管理员

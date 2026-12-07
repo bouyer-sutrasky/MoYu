@@ -1251,6 +1251,12 @@ async function insertOrReuseOperation(
           attempts: 0,
           leaseToken: null,
           leaseExpiresAt: null,
+          // A retry is a fresh authorisation by the administrator who just
+          // confirmed this head. Without it, a row left unauthorised by an earlier
+          // attempt would be re-queued and then refused by the worker.
+          ...(input.authorizedBy
+            ? { authorizedBy: input.authorizedBy, authorizedAt: new Date() }
+            : {}),
           updatedAt: new Date(),
         })
         .where(
@@ -1363,6 +1369,11 @@ async function insertOrReuseOperation(
         attempts: 0,
         leaseToken: null,
         leaseExpiresAt: null,
+        // Same reasoning as the by-request retry: the administrator responding now
+        // is the one authorising this attempt.
+        ...(input.authorizedBy
+          ? { authorizedBy: input.authorizedBy, authorizedAt: new Date() }
+          : {}),
         updatedAt: new Date(),
       })
       .where(
@@ -1808,7 +1819,7 @@ async function recordExternalRollbackMerge(
       rollbackPrNumber: rollback.prNumber,
       rollbackPrUrl: rollback.prUrl,
       rollbackRequestedBy: rollback.requestedBy,
-      rollbackCompleteness: rollback.completeness,
+      rollbackCompleteness: null,
       rollbackMergedSha: pull.mergeCommitSha,
       rollbackMergedAt: rollback.mergedAt,
       updatedAt: new Date(),
@@ -2536,7 +2547,7 @@ async function markRollbackMergedInTransaction(
       rollbackPrNumber: rollback.prNumber,
       rollbackPrUrl: rollback.prUrl,
       rollbackRequestedBy: rollback.requestedBy,
-      rollbackCompleteness: rollback.completeness,
+      rollbackCompleteness: null,
       rollbackMergedSha: mergedSha,
       rollbackMergedAt: mergedAt,
       updatedAt: new Date(),

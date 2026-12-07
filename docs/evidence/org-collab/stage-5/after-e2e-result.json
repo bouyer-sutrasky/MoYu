@@ -1,7 +1,7 @@
 {
   "variant": "after",
   "baseUrl": "http://127.0.0.1:4340",
-  "checkedAt": "2026-12-07T04:16:32.455Z",
+  "checkedAt": "2026-12-07T05:28:27.469Z",
   "checks": {
     "apiHealthy": true,
     "rollbackEntryVisible": true,
@@ -9,33 +9,31 @@
     "rollbackDiffRendered": true,
     "rollbackCiDisablesMerge": true,
     "memberCannotAuthorizeRollback": true,
-    "rollbackCompletenessProven": true,
-    "evidenceCoverageShown": true,
+    "restoreTargetShown": true,
+    "reviewedHeadShown": true,
     "adminAuthorizedRollbackMerge": true,
     "rollbackMergeShaAndIdentity": true,
     "mobileInlineRollback": true,
-    "mobileNoHorizontalOverflow": true,
-    "conflictScenarioRendered": true,
-    "conflictExplainHistorical": true,
-    "conflictAssistanceOffered": true
+    "mobileNoHorizontalOverflow": true
   },
   "mock": {
-    "mode": "conflict",
+    "mode": "clean",
     "sourceMerged": true,
     "sourceRolledBack": false,
-    "revertCalls": 2,
+    "revertCalls": 0,
+    "rollbackCreated": true,
     "rollbackChecks": "passed",
     "rollbackMergeable": true,
     "rollbackMerged": true,
     "rollbackMergedSha": "ffffffffffffffffffffffffffffffffffffffff",
-    "rollbackMergedAt": "2026-12-07T04:16:21.083Z",
+    "rollbackMergedAt": "2026-12-07T05:28:21.428Z",
     "rollbackChecksIgnored": 0,
     "mergeCalls": [
       {
         "sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
         "method": "squash",
         "authorization": "Bearer installation-token",
-        "at": "2026-12-07T04:16:21.083Z"
+        "at": "2026-12-07T05:28:21.428Z"
       }
     ]
   },

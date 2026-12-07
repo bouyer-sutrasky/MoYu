@@ -49,6 +49,10 @@ const ROLLBACK_0038 = path.join(
   ROOT,
   'packages/db/migrations/rollback/0038_rollback_evidence.down.sql',
 );
+const ROLLBACK_0039 = path.join(
+  ROOT,
+  'packages/db/migrations/rollback/0039_rollback_restore_target.down.sql',
+);
 const FORWARD_0035 = path.join(ROOT, 'packages/db/migrations/0035_rollback_completeness_head.sql');
 const FORWARD_0036 = path.join(ROOT, 'packages/db/migrations/0036_rollback_conflict_head.sql');
 const FORWARD_0037 = path.join(
@@ -56,6 +60,7 @@ const FORWARD_0037 = path.join(
   'packages/db/migrations/0037_rollback_merge_authorization.sql',
 );
 const FORWARD_0038 = path.join(ROOT, 'packages/db/migrations/0038_rollback_evidence.sql');
+const FORWARD_0039 = path.join(ROOT, 'packages/db/migrations/0039_rollback_restore_target.sql');
 const ROLLBACK_0034 = path.join(
   ROOT,
   'packages/db/migrations/rollback/0034_rollback_merge_link.down.sql',
@@ -70,6 +75,7 @@ let hash0035 = '';
 let hash0036 = '';
 let hash0037 = '';
 let hash0038 = '';
+let hash0039 = '';
 const databases: TestDatabase[] = [];
 
 function runScript(database: TestDatabase) {
@@ -170,6 +176,9 @@ describe('0031 rollback guards the merge audit', () => {
     hash0038 = createHash('sha256')
       .update(await readFile(FORWARD_0038))
       .digest('hex');
+    hash0039 = createHash('sha256')
+      .update(await readFile(FORWARD_0039))
+      .digest('hex');
   });
 
   it('refuses while any merge operation exists', async () => {
@@ -218,7 +227,14 @@ describe('0031 rollback guards the merge audit', () => {
     const database = await createTestDatabase();
     databases.push(database);
 
-    // 0038 (measurement coverage) is newest and goes first.
+    // 0039 (restore target) is newest and goes first.
+    const restoreDown = spawnSync(
+      'psql',
+      [database.url, '-v', 'ON_ERROR_STOP=1', '-v', `hash=${hash0039}`, '-f', ROLLBACK_0039],
+      { encoding: 'utf8' },
+    );
+    expect(restoreDown.stderr).toBe('');
+    // 0038 (measurement coverage) comes next.
     const evidenceDown = spawnSync(
       'psql',
       [database.url, '-v', 'ON_ERROR_STOP=1', '-v', `hash=${hash0038}`, '-f', ROLLBACK_0038],

@@ -18,36 +18,6 @@ const ROLLBACK_STATE_LABELS: Record<RollbackSummary['state'], string> = {
   failed: '回滚创建失败',
 };
 
-const COMPLETENESS_LABELS: Record<RollbackSummary['completeness'], string> = {
-  unknown: '无法自动判定（需人工复核）',
-  partial: '自动核对不完全支持已撤销',
-  complete: '已完整撤销',
-};
-
-/**
- * The conclusion and the read coverage are shown separately: a readable conflict
- * that text cannot settle needs a person, while a failed read means the evidence
- * itself is missing. Collapsing the two once made an unread head look settled.
- */
-function evidenceNote(
-  completeness: RollbackSummary['completeness'],
-  evidence: RollbackSummary['evidence'],
-): string | null {
-  if (evidence === 'missing') {
-    return '这次自动核对没能读取证据（整次读取失败）：结果仅供参考，请管理员直接审查这个 head。';
-  }
-  if (evidence === 'partial') {
-    return '自动核对只读到了部分文件，结论不完整：请管理员复核后再授权。';
-  }
-  if (completeness === 'unknown') {
-    return '自动核对无法判定这个解法是否等价（例如同一行被先后改写，只有最后一条生效）：需管理员人工复核。';
-  }
-  if (completeness === 'partial') {
-    return '自动核对认为有文件未按原样恢复，仅供参考；请管理员确认后再授权。';
-  }
-  return null;
-}
-
 const MERGE_STATE_LABELS: Record<NonNullable<RollbackSummary['mergeOperation']>['state'], string> =
   {
     pending: '机器人正在复核回滚 PR…',
@@ -157,25 +127,6 @@ export function TeamActivityRollback({
       });
       await load(true);
       onChanged();
-    } catch (caught) {
-      if (caught instanceof ApiClientError && caught.status === 401) {
-        onSessionLost();
-        return;
-      }
-      setActionError(describeApiError(caught));
-      await load(true);
-    } finally {
-      if (mountedRef.current) setBusy(null);
-    }
-  }
-
-  async function requestResolution(summary: RollbackSummary) {
-    if (busy) return;
-    setBusy('resolution');
-    setActionError(null);
-    try {
-      await api.requestRollbackResolution(organizationId, activityId, summary.id);
-      await load(true);
     } catch (caught) {
       if (caught instanceof ApiClientError && caught.status === 401) {
         onSessionLost();
@@ -316,26 +267,27 @@ export function TeamActivityRollback({
               </dd>
             </div>
             <div>
-              <dt>撤销完整性（自动核对，仅供参考）</dt>
-              <dd data-completeness={latest.completeness} data-evidence={latest.evidence ?? 'none'}>
-                {COMPLETENESS_LABELS[latest.completeness]}
+              <dt>恢复目标（原 PR 合入前的版本）</dt>
+              <dd data-restore-target={latest.restoreTargetSha ?? 'none'}>
+                {latest.restoreTargetSha ? (
+                  <code>{shortSha(latest.restoreTargetSha)}</code>
+                ) : (
+                  '尚未确定'
+                )}
+                <span className={styles.factMeta}>
+                  合入后目标分支的 Git tree 与这个提交一致；原 PR 之后落在该分支上的改动会一起撤销。
+                </span>
               </dd>
             </div>
             <div>
-              <dt>自动核对读取覆盖</dt>
-              <dd data-evidence-summary={latest.evidence ?? 'none'}>
-                {latest.evidence === 'missing'
-                  ? '证据缺失（整次读取失败）'
-                  : latest.evidence === 'partial'
-                    ? '部分文件未能读取'
-                    : latest.evidence === 'complete'
-                      ? '全部读取完成'
-                      : '尚未运行'}
-                {evidenceNote(latest.completeness, latest.evidence) ? (
-                  <span className={styles.factMeta}>
-                    {evidenceNote(latest.completeness, latest.evidence)}
-                  </span>
-                ) : null}
+              <dt>本次审查的版本</dt>
+              <dd data-diff-head={latest.diffHeadSha ?? 'none'}>
+                {latest.pullRequest ? <code>{shortSha(latest.pullRequest.headSha)}</code> : '—'}
+                <span className={styles.factMeta}>
+                  {latest.diffHeadSha
+                    ? '下方差异与授权按钮都针对这个 head。'
+                    : '差异没能固定在这个 head 上（读取期间版本变化或读取失败）：刷新后再审查。'}
+                </span>
               </dd>
             </div>
           </dl>
@@ -355,71 +307,18 @@ export function TeamActivityRollback({
           {latest.state === 'conflict' ? (
             <div className={styles.conflict} role="status">
               <p>
-                需要处理冲突：反向应用保留了目标分支上的后续提交，但以下路径与后续改动重叠，需要人工或
-                Superagent 在回滚分支上解决。推一个新的 head 后这条记录会转为历史；能否合入仍由
-                GitHub 的可合并状态和已解锁管理员的复核决定。
+                回滚 PR 与目标分支冲突，说明分支内容不是恢复目标的完整 tree。关掉这个回滚 PR
+                后重新发起， MoYu 会按恢复目标重建分支。
               </p>
-              {latest.conflictFiles.length > 0 ? (
-                <ul className={styles.fileList}>
-                  {latest.conflictFiles.map((path) => (
-                    <li key={path}>
-                      <code>{path}</code>
-                    </li>
-                  ))}
-                </ul>
-              ) : null}
-              {latest.missingFiles.length > 0 ? (
-                <p className={styles.note}>
-                  仍未恢复的原文件：
-                  {latest.missingFiles.map((path) => (
-                    <code key={path}>{path}</code>
-                  ))}
-                </p>
-              ) : null}
-              <div className={styles.inlineActions}>
-                <button
-                  type="button"
-                  className={styles.primaryButton}
-                  disabled={busy !== null || latest.resolutionRequested}
-                  onClick={() => void requestResolution(latest)}
-                >
-                  <Icon name="sparkles" size={15} />
-                  {latest.resolutionRequested
-                    ? '已请求 Superagent 协助'
-                    : busy === 'resolution'
-                      ? '正在请求…'
-                      : '让 Superagent 在回滚分支解决冲突'}
-                </button>
-                {latest.manualResolutionRequired ? (
-                  <p className={styles.note}>
-                    自动协助已停止；请由成员直接在回滚分支解决，或关闭回滚 PR 后重新发起。
-                  </p>
-                ) : null}
-              </div>
             </div>
-          ) : null}
-
-          {latest.state !== 'conflict' && latest.conflictFiles.length > 0 ? (
-            <p className={styles.note} data-conflict-history>
-              历史冲突记录（仅供参考）：建立回滚分支时以下路径与后续改动重叠——
-              {latest.conflictFiles.map((path) => (
-                <code key={path}>{path}</code>
-              ))}
-              。当前 head 是否可合入由 GitHub 的可合并状态、必需检查和已解锁管理员的复核决定。
-            </p>
           ) : null}
 
           {latest.state === 'closed' ? (
             <p className={styles.note}>回滚 PR 已关闭且未合入。该记录已保留；可以重新发起回滚。</p>
           ) : null}
 
-          {latest.unverifiedFiles.length > 0 ? (
-            <p className={styles.note} data-unverified>
-              无法证实以下文件已撤销（读取失败或内容无法逐行判定）；复核通过前合并保持禁用：
-              {latest.unverifiedFiles.map((path) => (
-                <code key={path}>{path}</code>
-              ))}
-            </p>
+          {latest.state === 'closed' ? (
+            <p className={styles.note}>回滚 PR 已关闭且未合入。该记录已保留；可以重新发起回滚。</p>
           ) : null}
 
           {latest.message ? <p className={styles.note}>{latest.message}</p> : null}

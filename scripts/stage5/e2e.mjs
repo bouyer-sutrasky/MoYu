@@ -118,6 +118,8 @@ function startMockGitHub() {
     sourceMerged: true,
     sourceRolledBack: false,
     revertCalls: 0,
+    /** Set when the worker creates the rollback PR. */
+    rollbackCreated: false,
     rollbackChecks: 'passed',
     rollbackMergeable: true,
     rollbackMerged: false,
@@ -484,11 +486,15 @@ function startMockGitHub() {
     }
     if (request.method === 'POST' && url.pathname === '/repos/acme/widgets/pulls') {
       readBody((payload) => {
+        // The rollback PR is #78 in this double, so every fixture below matches the
+        // PR the worker actually recorded.
+        void payload;
+        state.rollbackCreated = true;
         send(201, {
-          id: 8101,
-          number: 80,
-          html_url: 'https://github.com/acme/widgets/pull/80',
-          head: { sha: '7'.repeat(40), ref: payload.head },
+          id: 8100,
+          number: 78,
+          html_url: 'https://github.com/acme/widgets/pull/78',
+          head: { sha: ROLLBACK_HEAD, ref: 'revert-77-main' },
           state: 'OPEN',
         });
       });
@@ -509,7 +515,9 @@ function startMockGitHub() {
       return;
     }
     if (request.method === 'GET' && url.pathname === '/repos/acme/widgets/pulls/78') {
-      if (!state.revertCalls) {
+      // The rollback PR exists once the worker has created it; before that GitHub
+      // answers 404 for the number, which the fixture models with `created`.
+      if (!state.rollbackCreated) {
         send(404, { message: 'Not Found' });
         return;
       }
@@ -880,7 +888,11 @@ async function main() {
       await screenshot(page, 'desktop-light');
 
       // The rollback PR's own diff and head are rendered.
-      await rollbackPanel.getByText('apps/web/src/Login.tsx').waitFor();
+      try {
+        await rollbackPanel.getByText('apps/web/src/Login.tsx').waitFor({ timeout: 30_000 });
+      } catch {
+        throw new Error(`diff missing; panel=${JSON.stringify(await rollbackPanel.innerText())}`);
+      }
       await rollbackPanel.locator('code', { hasText: 'bbbbbbb' }).first().waitFor();
       checks.rollbackDiffRendered = true;
 
@@ -989,10 +1001,16 @@ async function main() {
         .getByRole('button', { name: '授权并合并回滚 PR' })
         .click({ timeout: 40_000 });
       await mergePanel.getByText('已回滚').first().waitFor({ timeout: 60_000 });
-      checks.rollbackCompletenessProven = (await mergePanel.innerText()).includes('已完整撤销');
-      // The conclusion and the read coverage are separate: this head was fully read.
-      await mergePanel.locator('[data-evidence-summary="complete"]').waitFor({ timeout: 20_000 });
-      checks.evidenceCoverageShown = true;
+      // The panel names the restore target and the head the diff belongs to, so an
+      // administrator authorises exactly what they reviewed.
+      await mergePanel.locator('[data-diff-head]').waitFor({ timeout: 20_000 });
+      const panelText = await mergePanel.innerText();
+      assert(
+        panelText.includes('恢复目标'),
+        `panel does not show the restore target: ${panelText}`,
+      );
+      checks.restoreTargetShown = true;
+      checks.reviewedHeadShown = true;
       checks.adminAuthorizedRollbackMerge = true;
       const state = await fetchState();
       const call = state.mergeCalls.at(-1);
@@ -1040,38 +1058,6 @@ async function main() {
       await dark.close();
       await adminContext.close();
       await light.close();
-
-      // Conflict scenario on its own row: GitHub refuses the revert, so the worker
-      // builds the branch itself and the panel must show 「需要处理冲突」.
-      await fetchControl({ mode: 'conflict' });
-      const conflictPage = await browser.newPage({
-        viewport: { width: 1440, height: 900 },
-        colorScheme: 'light',
-        locale: 'zh-CN',
-      });
-      await login(conflictPage, 'sutrasky');
-      await openTeam(conflictPage);
-      const conflictRow = conflictPage.locator(`#team-activity-${seedIds.conflictPublicationId}`);
-      await conflictRow.getByRole('button', { name: 'Issue #43 查看改动' }).click();
-      const conflictPanel = conflictPage.getByRole('region', { name: 'Issue #43 的回滚' });
-      await conflictPanel.getByRole('button', { name: '发起回滚' }).click();
-      await conflictPanel.getByText('需要处理冲突').first().waitFor({ timeout: 60_000 });
-      checks.conflictScenarioRendered = true;
-      // The record is historical: the gate is GitHub's mergeability plus the
-      // administrator's review, not the automated text verdict.
-      const conflictText = await conflictPanel.innerText();
-      assert(
-        conflictText.includes('GitHub') && conflictText.includes('管理员'),
-        `conflict panel does not explain the real gate: ${conflictText}`,
-      );
-      checks.conflictExplainHistorical = true;
-      // Superagent assistance is offered for the conflicted branch.
-      await conflictPanel
-        .getByRole('button', { name: /让 Superagent 在回滚分支解决冲突/ })
-        .waitFor();
-      checks.conflictAssistanceOffered = true;
-      await screenshot(conflictPage, 'desktop-light-conflict');
-      await conflictPage.close();
     }
 
     const db = new Client({ connectionString: database.url });
