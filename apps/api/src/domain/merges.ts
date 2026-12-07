@@ -2467,21 +2467,35 @@ async function confirmQueueMergedFirst(
   database: Database,
   context: ProcessContext,
   publisher: GitHubMergePublisher,
-  detail: GitHubPullRequestDetail,
+  pull: GitHubPullRequestDetail,
   queue: GitHubPullRequestQueueState | null,
 ): Promise<boolean> {
   if (!queue || queue.state !== 'merged') return false;
-  if (queue.headSha === context.operation.expectedHeadSha) return false;
-  if (!isRollbackOperation(context.operation)) return false;
-  const filledSha = consistentMergedSha(queue, detail);
+  const operation = context.operation;
+  if (!isRollbackOperation(operation)) return false;
+  // A REST snapshot that already proves this exact merge is handled by the
+  // existing success/audit path below; only a lagging or contradictory snapshot
+  // may be preempted by the queue fact.
+  if (pull.state === 'merged' && pull.headSha === operation.expectedHeadSha) return false;
+  const filledSha = consistentMergedSha(queue, pull);
   const mergedSha = queue.mergeCommitSha ?? filledSha;
   if (filledSha !== null) {
-    await persistFilledMergeSha(database, context.operation, queue.headSha, filledSha);
+    await persistFilledMergeSha(database, operation, queue.headSha, filledSha);
   }
-  await persistConfirmedMerge(database, context.operation, {
+  await persistConfirmedMerge(database, operation, {
     ...queue,
     mergeCommitSha: mergedSha,
   });
+  if (queue.headSha === operation.expectedHeadSha) {
+    // The authorised head is what the queue merged: the restore still has to be
+    // judged by that commit's tree, but nothing may be merged again. Enter the
+    // read-only audit, which fills the actor and finishes from this saved SHA.
+    await awaitMergedAudit(database, context, {
+      ...queue,
+      mergeCommitSha: mergedSha,
+    });
+    return true;
+  }
   await settleQueuedOtherHead(database, context, publisher, {
     headSha: queue.headSha,
     mergeCommitSha: mergedSha,
@@ -2593,6 +2607,12 @@ async function verifyAndMerge(
     // exact head is the conflict gate, and it is re-read below like any other merge.
   }
 
+  // A merge the queue already reported outranks a lagging REST snapshot: the queue
+  // read the real merge and the target tip has usually advanced to it, so no REST
+  // early exit and no pre-execution gate may mask it. Same head enters the read-only
+  // audit; another head is judged by that real SHA and invalidates the authorisation.
+  if (await confirmQueueMergedFirst(database, context, publisher, pull, facts.queue)) return;
+
   if (pull.headSha !== operation.expectedHeadSha) {
     if (pull.state === 'merged') {
       await recordExternalMerge(database, publication, pull, context.operation, {
@@ -2630,12 +2650,6 @@ async function verifyAndMerge(
     await failOperation(database, context, 'PR 已关闭，合并请求不再有效。');
     return;
   }
-
-  // A merge GitHub already reported is decided before anything that can refuse it.
-  // The target tip has usually advanced to the merge commit, and a lagging REST
-  // snapshot still shows the old head open, so neither the pre-execution tip gate
-  // nor the eligibility reasons may mask a merge that really happened.
-  if (await confirmQueueMergedFirst(database, context, publisher, pull, facts.queue)) return;
 
   const assessed = assessMergeEligibility({
     pull,

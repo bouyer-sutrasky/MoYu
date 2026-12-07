@@ -2468,6 +2468,100 @@ describe('member-initiated rollback', () => {
     expect(harness.publisher.rollbackMergeCalls).toHaveLength(0);
   });
 
+  it('verifies the queued another-head SHA even when REST still shows that head open', async () => {
+    const cookie = harness.cookies.get('Rikkanary') ?? '';
+    await initiate(cookie);
+    await runRollbackWorker();
+    const row = await latestRollback();
+    await requestRollbackMerge(adminCookie(), row!.id, row!.prHeadSha!);
+
+    // The queue says another head merged; REST lags and still shows that head open.
+    // The REST head/state early exit used to supersede without saving or verifying
+    // the queue's real merge SHA.
+    harness.publisher.queueEnabled = true;
+    harness.publisher.queueMergedHead = '7'.repeat(40);
+    harness.publisher.detailHeadOverride = '7'.repeat(40);
+    await runMergeWorker();
+
+    const [operation] = await harness.database
+      .select()
+      .from(publicationMergeOperations)
+      .where(eq(publicationMergeOperations.publicationId, harness.publicationId));
+    expect(operation?.state).toBe('superseded');
+    expect((operation?.response as { mergeCommitSha?: string })?.mergeCommitSha).toBe(
+      ROLLBACK_MERGED,
+    );
+    const [rollback] = await harness.database
+      .select()
+      .from(rollbackRequests)
+      .where(eq(rollbackRequests.id, row!.id));
+    expect(rollback?.state).toBe('merged');
+    expect(rollback?.mergedSha).toBe(ROLLBACK_MERGED);
+    // The restore was judged from the real merged commit, not the stale snapshot.
+    expect(harness.publisher.mergedTreeReads).toBeGreaterThan(0);
+    const [publication] = await harness.database
+      .select()
+      .from(organizationPublications)
+      .where(eq(organizationPublications.id, harness.publicationId));
+    expect(publication?.prHeadSha).toBe(SOURCE_HEAD);
+    expect(publication?.mergedSha).toBe(SOURCE_MERGED);
+    expect(harness.publisher.enqueueCalls).toBe(0);
+    expect(harness.publisher.rollbackMergeCalls).toHaveLength(0);
+  });
+
+  it('audits an authorised head the queue merged even when REST still shows it open', async () => {
+    const cookie = harness.cookies.get('Rikkanary') ?? '';
+    await initiate(cookie);
+    await runRollbackWorker();
+    const row = await latestRollback();
+    await requestRollbackMerge(adminCookie(), row!.id, row!.prHeadSha!);
+
+    // The queue merged the exact authorised head, REST still reports it open, and
+    // the target branch already advanced to the merge commit. The pre-execution tip
+    // gate must not turn this real merge into a failure.
+    harness.publisher.queueEnabled = true;
+    harness.publisher.queueMergedHead = row!.prHeadSha!;
+    harness.publisher.detailStaleOpen = true;
+    harness.publisher.branchTips.main = ROLLBACK_MERGED;
+    await runMergeWorker();
+
+    let [operation] = await harness.database
+      .select()
+      .from(publicationMergeOperations)
+      .where(eq(publicationMergeOperations.publicationId, harness.publicationId));
+    expect(operation?.state).toBe('enqueued');
+    expect((operation?.response as { mergeCommitSha?: string })?.mergeCommitSha).toBe(
+      ROLLBACK_MERGED,
+    );
+    const [notFailed] = await harness.database
+      .select()
+      .from(rollbackRequests)
+      .where(eq(rollbackRequests.id, row!.id));
+    expect(notFailed?.state).not.toBe('failed');
+    expect(harness.publisher.enqueueCalls).toBe(0);
+    expect(harness.publisher.rollbackMergeCalls).toHaveLength(0);
+
+    // REST catches up; the audit completes on the same SHA and the restore is judged
+    // by the real merged commit's tree.
+    harness.publisher.detailStaleOpen = false;
+    harness.publisher.rollbackState = 'merged';
+    await runAuditRetry();
+    [operation] = await harness.database
+      .select()
+      .from(publicationMergeOperations)
+      .where(eq(publicationMergeOperations.publicationId, harness.publicationId));
+    expect(operation?.state).toBe('merged');
+    expect(operation?.mergedSha).toBe(ROLLBACK_MERGED);
+    const [merged] = await harness.database
+      .select()
+      .from(rollbackRequests)
+      .where(eq(rollbackRequests.id, row!.id));
+    expect(merged?.state).toBe('merged');
+    expect(merged?.mergedSha).toBe(ROLLBACK_MERGED);
+    expect(harness.publisher.enqueueCalls).toBe(0);
+    expect(harness.publisher.rollbackMergeCalls).toHaveLength(0);
+  });
+
   it('keeps retrying the first queued another-head observation when REST and tree both fail', async () => {
     const cookie = harness.cookies.get('Rikkanary') ?? '';
     await initiate(cookie);
