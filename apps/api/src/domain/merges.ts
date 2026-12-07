@@ -2186,25 +2186,31 @@ async function recordQueueMergedRollback(
             state: 'open' as const,
             message: `回滚 PR 已合入（${(merged.mergeCommitSha ?? '').slice(0, 7)}），但暂时无法核对合入提交的 Git tree；稍后重试。`,
           };
-  const [updated] = await database
-    .update(rollbackRequests)
-    .set(patch)
-    .where(eq(rollbackRequests.id, context.operation.rollbackRequestId!))
-    .returning();
-  if (!updated || patch.state !== 'merged') return;
-  await database
-    .update(organizationPublications)
-    .set({
-      rollbackState: 'merged',
-      rollbackPrNumber: updated.prNumber,
-      rollbackPrUrl: updated.prUrl,
-      rollbackRequestedBy: updated.requestedBy,
-      rollbackCompleteness: null,
-      rollbackMergedSha: updated.mergedSha,
-      rollbackMergedAt: updated.mergedAt,
-      updatedAt: new Date(),
-    })
-    .where(eq(organizationPublications.id, updated.publicationId));
+  // Terminal rollback state and the team-feed projection are one fact: if the
+  // projection write were separate and failed, the rollback would be terminal and
+  // the independent sync would never pick it up again, leaving the feed stale for
+  // good. Both writes therefore share a transaction.
+  await database.transaction(async (transaction) => {
+    const [updated] = await transaction
+      .update(rollbackRequests)
+      .set(patch)
+      .where(eq(rollbackRequests.id, context.operation.rollbackRequestId!))
+      .returning();
+    if (!updated || patch.state !== 'merged') return;
+    await transaction
+      .update(organizationPublications)
+      .set({
+        rollbackState: 'merged',
+        rollbackPrNumber: updated.prNumber,
+        rollbackPrUrl: updated.prUrl,
+        rollbackRequestedBy: updated.requestedBy,
+        rollbackCompleteness: null,
+        rollbackMergedSha: updated.mergedSha,
+        rollbackMergedAt: updated.mergedAt,
+        updatedAt: new Date(),
+      })
+      .where(eq(organizationPublications.id, updated.publicationId));
+  });
 }
 
 async function awaitMergedAudit(
@@ -2764,98 +2770,80 @@ async function pollEnqueued(
     return;
   }
 
-  if (queue.headSha !== operation.expectedHeadSha) {
-    if (queue.state === 'merged') {
-      let detail: GitHubPullRequestDetail | null = null;
-      try {
-        detail = await publisher.getPullRequestDetail(repository.fullName, prNumber);
-      } catch {
-        detail = null;
-      }
-      const confirmedDetail =
-        detail &&
-        detail.state === 'merged' &&
-        detail.headSha === queue.headSha &&
-        detail.mergeCommitSha !== null
-          ? detail
-          : null;
-      if (confirmedDetail) {
-        await recordExternalMerge(database, publication, confirmedDetail, context.operation, {
-          publisher,
-          repository,
-        });
-      } else if (isRollbackOperation(context.operation)) {
-        // The queue confirms a merge of another head, and the PR detail may not be
-        // readable yet. Never write the rollback PR's facts onto the original
-        // published PR, and never claim the restore without checking the merged
-        // commit's tree: the queue's own SHA is enough to make that judgement.
-        await recordQueueMergedRollback(database, context, publisher, {
-          headSha: queue.headSha,
-          mergeCommitSha: queue.mergeCommitSha,
-          mergedAt: queue.mergedAt ? new Date(queue.mergedAt) : new Date(),
-        });
-      } else {
-        await database
-          .update(organizationPublications)
-          .set({
-            prState: 'merged',
-            prHeadSha: queue.headSha,
-            mergedSha: queue.mergeCommitSha,
-            mergedAt: queue.mergedAt ? new Date(queue.mergedAt) : new Date(),
-            updatedAt: new Date(),
-          })
-          .where(eq(organizationPublications.id, publication.id));
-      }
-    }
-    await failOperation(
-      database,
-      context,
-      `PR 已更新为 ${queue.headSha.slice(0, 7)}；成员批准的 head ${operation.expectedHeadSha.slice(0, 7)} 未被合并。`,
-      'superseded',
-    );
-    return;
-  }
-
   if (queue.state === 'merged') {
+    // The queue snapshot is the authority for what landed: which head merged and
+    // which commit it produced. REST may lag (still open, another head) or even
+    // disagree on the SHA, so it is only used to enrich the audit when it confirms
+    // exactly the same facts. Judging the wrong SHA would approve or reject a
+    // restore nobody merged, and marking an authorised head that in fact merged as
+    // "superseded" would deny it the credit it earned.
     let detail: GitHubPullRequestDetail | null = null;
     try {
       detail = await publisher.getPullRequestDetail(repository.fullName, prNumber);
     } catch {
       detail = null;
     }
-    if (detail && detail.headSha !== operation.expectedHeadSha) {
-      if (detail.state === 'merged' && detail.mergeCommitSha !== null) {
-        await recordExternalMerge(database, publication, detail, context.operation, {
-          publisher,
-          repository,
-        });
-      } else if (isRollbackOperation(context.operation)) {
-        // The REST snapshot cannot prove which commit landed, but the queue can:
-        // judge the rollback from the queue's merge SHA (or stay pending).
-        await recordQueueMergedRollback(database, context, publisher, {
-          headSha: queue.headSha,
-          mergeCommitSha: queue.mergeCommitSha,
+    if (!detail) {
+      // Nothing readable at all. A rollback can still be judged from the queue's
+      // confirmed SHA; anything else waits for the audit fields.
+      if (!isRollbackOperation(operation)) {
+        await awaitMergedAudit(database, context, queue);
+        return;
+      }
+      await recordQueueMergedRollback(database, context, publisher, {
+        headSha: queue.headSha,
+        mergeCommitSha: queue.mergeCommitSha,
+        mergedAt: queue.mergedAt ? new Date(queue.mergedAt) : new Date(),
+      });
+      if (queue.headSha === operation.expectedHeadSha) {
+        await markOperation(database, operation.id, context.leaseToken, {
+          state: 'merged',
+          mergedSha: queue.mergeCommitSha,
           mergedAt: queue.mergedAt ? new Date(queue.mergedAt) : new Date(),
+          executionLogin: null,
+          executionId: null,
+          message: '回滚 PR 已合入；已按合并队列确认的 SHA 核对合入提交的 Git tree。',
+          lastCheckedAt: new Date(),
+          leaseToken: null,
+          leaseExpiresAt: null,
         });
+        return;
       }
       await failOperation(
         database,
         context,
-        `PR 已更新为 ${detail.headSha.slice(0, 7)}；成员批准的 head ${operation.expectedHeadSha.slice(0, 7)} 未被合并。`,
+        `PR 已更新为 ${queue.headSha.slice(0, 7)}；成员批准的 head ${operation.expectedHeadSha.slice(0, 7)} 未被合并。`,
         'superseded',
       );
       return;
     }
-    if (detail && completeMergedDetail(detail, operation.expectedHeadSha)) {
-      await markMerged(database, context, detail, operation.mergedSha, publisher, {
+    // The queue decides head and SHA; REST only contributes the audit fields it
+    // happens to have. A disagreeing snapshot is overridden, not preferred.
+    const facts: GitHubPullRequestDetail = {
+      ...detail,
+      state: 'merged',
+      headSha: queue.headSha,
+      mergeCommitSha: queue.mergeCommitSha,
+      mergedAt: queue.mergedAt ?? detail.mergedAt,
+    };
+    if (queue.headSha === operation.expectedHeadSha) {
+      // The authorised head is the one that merged: the request succeeded, so it
+      // is recorded as merged even when REST still shows another head or an open PR.
+      await markMerged(database, context, facts, queue.mergeCommitSha, publisher, {
         fallbackIdentity: false,
       });
       return;
     }
-    // The queue already reported merged, but the final PR facts (commit,
-    // timestamp, actor) are not readable yet. Persist the confirmed merge as a
-    // one-way fact so a later stale open/no-entry read cannot dequeue it.
-    await awaitMergedAudit(database, context, queue);
+    await recordExternalMerge(database, publication, facts, context.operation, {
+      publisher,
+      repository,
+    });
+    await failOperation(
+      database,
+      context,
+      `PR 已更新为 ${queue.headSha.slice(0, 7)}；成员批准的 head ${operation.expectedHeadSha.slice(0, 7)} 未被合并。`,
+      'superseded',
+    );
     return;
   }
 

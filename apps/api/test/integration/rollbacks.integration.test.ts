@@ -126,6 +126,10 @@ class FakeRollbackPublisher implements GitHubRollbackPublisher {
   queueMergedAfterEnqueue = false;
   /** REST lags behind the queue: the detail still reports the PR as open. */
   detailStaleOpen = false;
+  /** REST disagrees with the queue on which commit landed (same head). */
+  detailMergeSha: string | null = null;
+  /** REST reports a different head than the one the queue merged. */
+  detailHeadOverride: string | null = null;
   /** Fails detail reads only once an enqueue attempt happened (lost response). */
   failRollbackDetailAfterEnqueue = false;
   enqueueAttempted = false;
@@ -231,6 +235,8 @@ class FakeRollbackPublisher implements GitHubRollbackPublisher {
     this.loseEnqueueResponse = false;
     this.queueMergedAfterEnqueue = false;
     this.detailStaleOpen = false;
+    this.detailMergeSha = null;
+    this.detailHeadOverride = null;
     this.failRollbackDetailAfterEnqueue = false;
     this.enqueueAttempted = false;
     this.branchTips = { main: TIP };
@@ -329,6 +335,13 @@ class FakeRollbackPublisher implements GitHubRollbackPublisher {
     if (this.detailStaleOpen && number === 78) {
       // The queue is ahead of REST: the PR still looks open with no merge commit.
       return { ...this.rollbackDetail(), state: 'open', mergeCommitSha: null, mergedAt: null };
+    }
+    if (number === 78 && (this.detailMergeSha || this.detailHeadOverride)) {
+      return {
+        ...this.rollbackDetail(),
+        headSha: this.detailHeadOverride ?? this.rollbackHead,
+        mergeCommitSha: this.detailMergeSha ?? this.rollbackDetail().mergeCommitSha,
+      };
     }
     if (
       this.failRollbackDetail ||
@@ -897,11 +910,52 @@ async function stageEnqueuedOperation(): Promise<void> {
     .where(eq(publicationMergeOperations.publicationId, harness.publicationId));
 }
 
-async function runMergeWorker(): Promise<void> {
+async function runMergeWorker(database = harness.database): Promise<void> {
   await processPublicationMergeOperations(
-    { config: harness.config, database: harness.database, publisher: harness.publisher },
+    { config: harness.config, database, publisher: harness.publisher },
     logger,
   );
+}
+
+/**
+ * Wraps the database so the *second* write of the rollback-merge transaction (the
+ * team-feed projection) fails once. Used to prove both writes commit together.
+ */
+function databaseFailingProjectionWrite(fail: { value: boolean }) {
+  const database = harness.database;
+  const wrapTransaction = (tx: unknown) =>
+    new Proxy(tx as object, {
+      get(target, property, receiver) {
+        if (property === 'update') {
+          return (table: unknown) => {
+            if (fail.value && table === organizationPublications) {
+              // Stays on for this tick: the next worker attempt would otherwise
+              // succeed and hide whether the first one was atomic.
+              throw new Error('projection write failed');
+            }
+            return (target as { update: (value: unknown) => unknown }).update(table);
+          };
+        }
+        const value = Reflect.get(target, property, receiver);
+        return typeof value === 'function'
+          ? (value as (...args: unknown[]) => unknown).bind(target)
+          : value;
+      },
+    });
+  return new Proxy(database as object, {
+    get(target, property, receiver) {
+      if (property === 'transaction') {
+        return (callback: (tx: unknown) => Promise<unknown>) =>
+          (
+            target as { transaction: (fn: (tx: unknown) => Promise<unknown>) => Promise<unknown> }
+          ).transaction((tx) => callback(wrapTransaction(tx)));
+      }
+      const value = Reflect.get(target, property, receiver);
+      return typeof value === 'function'
+        ? (value as (...args: unknown[]) => unknown).bind(target)
+        : value;
+    },
+  });
 }
 
 async function latestRollback() {
@@ -1566,25 +1620,35 @@ describe('member-initiated rollback', () => {
     await requestRollbackMerge(adminCookie(), row!.id, row!.prHeadSha!);
     await stageEnqueuedOperation();
 
-    // The queue says this head merged, but REST still returns open with no commit.
+    // The queue says this head merged with a real commit; REST still returns open
+    // with no commit. The queue's SHA is the confirmed fact, so the restore is
+    // verified with it rather than being blocked by the stale snapshot.
     harness.publisher.rollbackState = 'merged';
     harness.publisher.detailStaleOpen = true;
     await runMergeWorker();
-    const [pending] = await harness.database
+    const [merged] = await harness.database
       .select()
       .from(rollbackRequests)
       .where(eq(rollbackRequests.id, row!.id));
-    // The stale detail proves nothing: no success and no terminal failure.
-    expect(pending?.state).toBe('open');
-    const [pendingPublication] = await harness.database
-      .select()
-      .from(organizationPublications)
-      .where(eq(organizationPublications.id, harness.publicationId));
-    expect(pendingPublication?.rollbackState).not.toBe('merged');
+    expect(merged?.state).toBe('merged');
+    // Never the stale detail's missing commit: the queue's confirmed SHA is used.
+    expect(merged?.mergedSha).toBe(ROLLBACK_MERGED);
+  });
 
-    // REST catches up; the confirmed merge is then verified by its real tree.
-    harness.publisher.detailStaleOpen = false;
+  it('verifies the queue-confirmed merge SHA when REST disagrees on the same head', async () => {
+    const cookie = harness.cookies.get('Rikkanary') ?? '';
+    await initiate(cookie);
+    await runRollbackWorker();
+    const row = await latestRollback();
+    await requestRollbackMerge(adminCookie(), row!.id, row!.prHeadSha!);
     await stageEnqueuedOperation();
+
+    // The queue says this head merged as ROLLBACK_MERGED (the restore target's
+    // tree). REST agrees on the head but reports another commit, whose tree is not
+    // the restore target. The queue's confirmed SHA is the one to verify.
+    harness.publisher.rollbackState = 'merged';
+    harness.publisher.detailMergeSha = 'c'.repeat(40);
+    harness.publisher.commitTrees.set('c'.repeat(40), 'tree:somewhere-else');
     await runMergeWorker();
     const [merged] = await harness.database
       .select()
@@ -1592,6 +1656,77 @@ describe('member-initiated rollback', () => {
       .where(eq(rollbackRequests.id, row!.id));
     expect(merged?.state).toBe('merged');
     expect(merged?.mergedSha).toBe(ROLLBACK_MERGED);
+  });
+
+  it('records the authorised head as merged even when REST still shows another head', async () => {
+    const cookie = harness.cookies.get('Rikkanary') ?? '';
+    await initiate(cookie);
+    await runRollbackWorker();
+    const row = await latestRollback();
+    await requestRollbackMerge(adminCookie(), row!.id, row!.prHeadSha!);
+    await stageEnqueuedOperation();
+
+    // The queue confirms the authorised head merged; REST lags showing a different
+    // head and an open PR. The authorisation did succeed and must be recorded so.
+    harness.publisher.rollbackState = 'merged';
+    harness.publisher.detailHeadOverride = 'b'.repeat(40);
+    harness.publisher.detailStaleOpen = true;
+    await runMergeWorker();
+    const [operation] = await harness.database
+      .select()
+      .from(publicationMergeOperations)
+      .where(eq(publicationMergeOperations.publicationId, harness.publicationId));
+    expect(operation?.state).toBe('merged');
+    const [merged] = await harness.database
+      .select()
+      .from(rollbackRequests)
+      .where(eq(rollbackRequests.id, row!.id));
+    expect(merged?.state).toBe('merged');
+    expect(merged?.mergedSha).toBe(ROLLBACK_MERGED);
+    expect(harness.publisher.rollbackMergeCalls).toHaveLength(0);
+  });
+
+  it('commits the rollback state and the team-feed projection together', async () => {
+    const cookie = harness.cookies.get('Rikkanary') ?? '';
+    await initiate(cookie);
+    await runRollbackWorker();
+    const row = await latestRollback();
+    await requestRollbackMerge(adminCookie(), row!.id, row!.prHeadSha!);
+    await stageEnqueuedOperation();
+
+    // The queue confirms the authorised head merged, but the projection write fails
+    // inside the transaction. Nothing may be committed: a terminal rollback with a
+    // stale feed would never be picked up again.
+    harness.publisher.rollbackState = 'merged';
+    const fail = { value: true };
+    await runMergeWorker(databaseFailingProjectionWrite(fail) as typeof harness.database);
+    expect(fail.value).toBe(true);
+    const [rollback] = await harness.database
+      .select()
+      .from(rollbackRequests)
+      .where(eq(rollbackRequests.id, row!.id));
+    expect(rollback?.state).not.toBe('merged');
+    const [stalePublication] = await harness.database
+      .select()
+      .from(organizationPublications)
+      .where(eq(organizationPublications.id, harness.publicationId));
+    expect(stalePublication?.rollbackState).not.toBe('merged');
+
+    // The next tick re-reads the same confirmed merge and converges both writes.
+    fail.value = false;
+    await stageEnqueuedOperation();
+    await runMergeWorker();
+    const [converged] = await harness.database
+      .select()
+      .from(rollbackRequests)
+      .where(eq(rollbackRequests.id, row!.id));
+    expect(converged?.state).toBe('merged');
+    const [publication] = await harness.database
+      .select()
+      .from(organizationPublications)
+      .where(eq(organizationPublications.id, harness.publicationId));
+    expect(publication?.rollbackState).toBe('merged');
+    expect(publication?.rollbackMergedSha).toBe(ROLLBACK_MERGED);
   });
 
   it('does not claim a queued merge with another tree when the PR detail is unreadable', async () => {
