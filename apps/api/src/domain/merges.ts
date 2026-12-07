@@ -2084,6 +2084,11 @@ function hasConfirmedRemoteMerge(operation: PublicationMergeOperation): boolean 
 }
 
 /** Backfills the audit only; it never re-reads or re-issues the merge. */
+/** Whether the snapshot carries who merged it and when. */
+function containsAuditIdentity(detail: GitHubPullRequestDetail): boolean {
+  return detail.mergedAt !== null && detail.mergedByLogin !== null && detail.mergedById !== null;
+}
+
 /** Whether the snapshot carries the audit fields a finished merge needs. */
 function auditFieldsPresent(detail: GitHubPullRequestDetail): boolean {
   return detail.mergedAt !== null && detail.mergedByLogin !== null && detail.mergedById !== null;
@@ -2207,6 +2212,19 @@ async function backfillMergedAudit(
  * made from it. `unknown` keeps the rollback pending instead of claiming either
  * outcome, so a later reconcile can finish the check.
  */
+/** The rollback row an operation belongs to, or a null-shaped placeholder. */
+async function rollbackForOperation(
+  database: Database,
+  operation: PublicationMergeOperation,
+): Promise<{ baseParentSha: string | null }> {
+  const [row] = await database
+    .select()
+    .from(rollbackRequests)
+    .where(eq(rollbackRequests.id, operation.rollbackRequestId!))
+    .limit(1);
+  return { baseParentSha: row?.baseParentSha ?? null };
+}
+
 async function recordQueueMergedRollback(
   database: Database,
   context: ProcessContext,
@@ -2876,23 +2894,11 @@ async function pollEnqueued(
       // the restore happened. A mismatch is a failed request; an unreadable tree
       // stays retryable, so the rollback record and the audit can never disagree.
       if (verdict === 'match') {
-        await markOperation(database, operation.id, context.leaseToken, {
-          state: 'merged',
-          mergedSha: queue.mergeCommitSha,
-          mergedAt,
-          executionLogin: null,
-          executionId: null,
-          response: {
-            remoteMerged: true,
-            headSha: queue.headSha,
-            mergeCommitSha: queue.mergeCommitSha,
-            mergedAt: queue.mergedAt,
-          },
-          message: '回滚 PR 已合入；合入提交的 Git tree 与恢复目标一致。',
-          lastCheckedAt: new Date(),
-          leaseToken: null,
-          leaseExpiresAt: null,
-        });
+        // The tree is confirmed, but the audit is not: nobody knows yet who merged
+        // it. Ending in `merged` here would make the operation terminal, so the
+        // identity could never be filled in later. Keep the confirmed facts and let
+        // the audit retry complete the record.
+        await awaitMergedAudit(database, context, queue);
         return;
       }
       if (verdict === 'mismatch') {
@@ -2931,8 +2937,37 @@ async function pollEnqueued(
           mergedById: null,
         };
     if (queue.headSha === operation.expectedHeadSha) {
-      // The authorised head is the one that merged: the request succeeded, so it
-      // is recorded as merged even when REST still shows another head or an open PR.
+      // The authorised head merged. A rollback still has to be judged by the real
+      // tree before its record may claim the restore, and that judgement does not
+      // depend on the audit fields. Record it now so the rollback state is correct
+      // even while the audit is still catching up.
+      if (isRollbackOperation(operation)) {
+        const verdict = await rollbackTreeVerdict(
+          publisher,
+          repository,
+          await rollbackForOperation(database, operation),
+          queue.mergeCommitSha,
+        );
+        await recordQueueMergedRollback(database, context, publisher, {
+          headSha: queue.headSha,
+          mergeCommitSha: queue.mergeCommitSha,
+          mergedAt: queue.mergedAt ? new Date(queue.mergedAt) : new Date(),
+        });
+        if (verdict === 'mismatch') {
+          await failOperation(
+            database,
+            context,
+            '回滚 PR 已合入，但合入提交的 Git tree 不是恢复目标；未标记已回滚。',
+          );
+          return;
+        }
+      }
+      // Ending the audit needs the actor and timestamp too: without them the record
+      // would be terminal but incomplete, and no later poll could fix it.
+      if (!agrees || !containsAuditIdentity(detail)) {
+        await awaitMergedAudit(database, context, queue);
+        return;
+      }
       await markMerged(database, context, facts, queue.mergeCommitSha, publisher, {
         fallbackIdentity: false,
       });
@@ -3174,10 +3209,24 @@ export async function processPublicationMergeOperations(
         },
         'merge worker iteration failed',
       );
-      await markOperation(dependencies.database, context.operation.id, context.leaseToken, {
-        state: 'pending',
-        message: `合并处理失败，稍后核对：${errorMessage(error)}`,
-      });
+      // A failure while handling an already-confirmed merge must not send the
+      // operation back to the beginning: the next pass would re-run the pre-merge
+      // checks and could even issue a new remote request. Keep it on the audit path,
+      // which only re-reads the same confirmed fact.
+      if (context.operation.state === 'enqueued' || hasConfirmedRemoteMerge(context.operation)) {
+        await markOperation(dependencies.database, context.operation.id, context.leaseToken, {
+          state: 'enqueued',
+          message: `合并已由 GitHub 确认，正在重试核对：${errorMessage(error)}`,
+          lastCheckedAt: new Date(),
+          leaseToken: null,
+          leaseExpiresAt: null,
+        });
+      } else {
+        await markOperation(dependencies.database, context.operation.id, context.leaseToken, {
+          state: 'pending',
+          message: `合并处理失败，稍后核对：${errorMessage(error)}`,
+        });
+      }
       processed += 1;
     }
   }

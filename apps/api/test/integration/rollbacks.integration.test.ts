@@ -910,6 +910,15 @@ async function stageEnqueuedOperation(): Promise<void> {
     .where(eq(publicationMergeOperations.publicationId, harness.publicationId));
 }
 
+/** Makes the next worker tick pick the operation up immediately. */
+async function runAuditRetry(): Promise<void> {
+  await harness.database
+    .update(publicationMergeOperations)
+    .set({ lastCheckedAt: new Date(Date.now() - 120_000), updatedAt: new Date() })
+    .where(eq(publicationMergeOperations.publicationId, harness.publicationId));
+  await runMergeWorker();
+}
+
 async function runMergeWorker(database = harness.database): Promise<void> {
   await processPublicationMergeOperations(
     { config: harness.config, database, publisher: harness.publisher },
@@ -1626,13 +1635,32 @@ describe('member-initiated rollback', () => {
     harness.publisher.rollbackState = 'merged';
     harness.publisher.detailStaleOpen = true;
     await runMergeWorker();
-    const [merged] = await harness.database
+    // The tree is verified from the queue's SHA, so the rollback itself is done...
+    const [restored] = await harness.database
       .select()
       .from(rollbackRequests)
       .where(eq(rollbackRequests.id, row!.id));
-    expect(merged?.state).toBe('merged');
-    // Never the stale detail's missing commit: the queue's confirmed SHA is used.
-    expect(merged?.mergedSha).toBe(ROLLBACK_MERGED);
+    expect(restored?.state).toBe('merged');
+    expect(restored?.mergedSha).toBe(ROLLBACK_MERGED);
+    // ...but the audit is not: a stale open snapshot carries no actor, so the
+    // operation stays retryable instead of ending without an execution identity.
+    let [operation] = await harness.database
+      .select()
+      .from(publicationMergeOperations)
+      .where(eq(publicationMergeOperations.publicationId, harness.publicationId));
+    expect(operation?.state).toBe('enqueued');
+    expect(operation?.executionLogin).toBeNull();
+
+    // REST catches up and the same confirmed SHA fills in the audit identity.
+    harness.publisher.detailStaleOpen = false;
+    await runAuditRetry();
+    [operation] = await harness.database
+      .select()
+      .from(publicationMergeOperations)
+      .where(eq(publicationMergeOperations.publicationId, harness.publicationId));
+    expect(operation?.state).toBe('merged');
+    expect(operation?.mergedSha).toBe(ROLLBACK_MERGED);
+    expect(operation?.executionLogin).toBe('moyu-publisher[bot]');
   });
 
   it('drives the audit from the tree verdict when REST is unreadable (match)', async () => {
@@ -1649,22 +1677,34 @@ describe('member-initiated rollback', () => {
     harness.publisher.failRollbackDetail = true;
     await runMergeWorker();
 
+    // The tree match completes the rollback, but the audit still lacks the actor:
+    // the operation stays retryable rather than becoming terminal and empty.
     const [rollback] = await harness.database
       .select()
       .from(rollbackRequests)
       .where(eq(rollbackRequests.id, row!.id));
     expect(rollback?.state).toBe('merged');
-    const [operation] = await harness.database
+    let [operation] = await harness.database
       .select()
       .from(publicationMergeOperations)
       .where(eq(publicationMergeOperations.publicationId, harness.publicationId));
-    expect(operation?.state).toBe('merged');
-    expect(operation?.mergedSha).toBe(ROLLBACK_MERGED);
+    expect(operation?.state).toBe('enqueued');
     const [publication] = await harness.database
       .select()
       .from(organizationPublications)
       .where(eq(organizationPublications.id, harness.publicationId));
     expect(publication?.rollbackState).toBe('merged');
+
+    // REST recovers: the audit is completed with the same queue-confirmed SHA.
+    harness.publisher.failRollbackDetail = false;
+    await runAuditRetry();
+    [operation] = await harness.database
+      .select()
+      .from(publicationMergeOperations)
+      .where(eq(publicationMergeOperations.publicationId, harness.publicationId));
+    expect(operation?.state).toBe('merged');
+    expect(operation?.mergedSha).toBe(ROLLBACK_MERGED);
+    expect(operation?.executionLogin).toBe('moyu-publisher[bot]');
   });
 
   it('drives the audit from the tree verdict when REST is unreadable (mismatch)', async () => {
@@ -1814,6 +1854,8 @@ describe('member-initiated rollback', () => {
     harness.publisher.detailMergeSha = 'c'.repeat(40);
     harness.publisher.commitTrees.set('c'.repeat(40), 'tree:somewhere-else');
     await runMergeWorker();
+    // The disagreeing snapshot is not used to judge the restore: the queue's SHA is
+    // verified instead, so the rollback is marked by the real merge commit.
     const [merged] = await harness.database
       .select()
       .from(rollbackRequests)
@@ -1836,17 +1878,30 @@ describe('member-initiated rollback', () => {
     harness.publisher.detailHeadOverride = 'b'.repeat(40);
     harness.publisher.detailStaleOpen = true;
     await runMergeWorker();
-    const [operation] = await harness.database
+    // The queue proves the authorised head merged, so the request is not superseded;
+    // it waits for a consistent snapshot instead of ending without an actor.
+    let [operation] = await harness.database
+      .select()
+      .from(publicationMergeOperations)
+      .where(eq(publicationMergeOperations.publicationId, harness.publicationId));
+    expect(operation?.state).toBe('enqueued');
+    const [restored] = await harness.database
+      .select()
+      .from(rollbackRequests)
+      .where(eq(rollbackRequests.id, row!.id));
+    expect(restored?.state).toBe('merged');
+    expect(restored?.mergedSha).toBe(ROLLBACK_MERGED);
+
+    // REST agrees with the queue's facts and the audit completes.
+    harness.publisher.detailStaleOpen = false;
+    harness.publisher.detailHeadOverride = null;
+    await runAuditRetry();
+    [operation] = await harness.database
       .select()
       .from(publicationMergeOperations)
       .where(eq(publicationMergeOperations.publicationId, harness.publicationId));
     expect(operation?.state).toBe('merged');
-    const [merged] = await harness.database
-      .select()
-      .from(rollbackRequests)
-      .where(eq(rollbackRequests.id, row!.id));
-    expect(merged?.state).toBe('merged');
-    expect(merged?.mergedSha).toBe(ROLLBACK_MERGED);
+    expect(operation?.executionLogin).toBe('moyu-publisher[bot]');
     expect(harness.publisher.rollbackMergeCalls).toHaveLength(0);
   });
 
@@ -1875,6 +1930,16 @@ describe('member-initiated rollback', () => {
       .from(organizationPublications)
       .where(eq(organizationPublications.id, harness.publicationId));
     expect(stalePublication?.rollbackState).not.toBe('merged');
+
+    // A failure here must not send the already-merged operation back to the merge
+    // path: that would re-run the pre-merge checks and could issue a new request.
+    const [retrying] = await harness.database
+      .select()
+      .from(publicationMergeOperations)
+      .where(eq(publicationMergeOperations.publicationId, harness.publicationId));
+    expect(retrying?.state).toBe('enqueued');
+    expect(harness.publisher.rollbackMergeCalls).toHaveLength(0);
+    expect(harness.publisher.enqueueCalls).toBe(0);
 
     // The next tick re-reads the same confirmed merge and converges both writes.
     fail.value = false;
