@@ -109,6 +109,8 @@ class FakeRollbackPublisher implements GitHubRollbackPublisher {
   enqueueCalls = 0;
   /** Makes the read of the merged commit fail, to exercise the unknown verdict. */
   failMergedTreeRead = false;
+  /** How many times the merged commit itself was read to judge its tree. */
+  mergedTreeReads = 0;
   /** When set, the queue reports a merge of this head (not the authorised one). */
   queueMergedHead: string | null = null;
   queueMergedSha = ROLLBACK_MERGED;
@@ -230,6 +232,7 @@ class FakeRollbackPublisher implements GitHubRollbackPublisher {
     this.rollbackMergeCalls = [];
     this.enqueueCalls = 0;
     this.failMergedTreeRead = false;
+    this.mergedTreeReads = 0;
     this.queueMergedHead = null;
     this.queueMergedSha = ROLLBACK_MERGED;
     this.failRollbackDetail = false;
@@ -544,6 +547,7 @@ class FakeRollbackPublisher implements GitHubRollbackPublisher {
   }
 
   async getCommit(_fullName: string, sha: string): Promise<GitHubCommitRef> {
+    if (sha === ROLLBACK_MERGED) this.mergedTreeReads += 1;
     if (sha === ROLLBACK_MERGED && this.failMergedTreeRead) {
       throw new GitHubPublishError('merged commit read failed', { status: 502, retryable: true });
     }
@@ -1995,6 +1999,91 @@ describe('member-initiated rollback', () => {
       .from(publicationMergeOperations)
       .where(eq(publicationMergeOperations.publicationId, harness.publicationId));
     expect(operation?.state).toBe('superseded');
+  });
+
+  it('verifies the merged tree once when the queue and REST agree with complete audit fields', async () => {
+    const cookie = harness.cookies.get('Rikkanary') ?? '';
+    await initiate(cookie);
+    await runRollbackWorker();
+    const row = await latestRollback();
+    await requestRollbackMerge(adminCookie(), row!.id, row!.prHeadSha!);
+    await stageEnqueuedOperation();
+
+    // The queue and a complete REST detail both prove the same merge. The rollback
+    // record is written from one tree read; finishing the audit reuses that verdict
+    // instead of reading the exact same commit again.
+    harness.publisher.rollbackState = 'merged';
+    await runMergeWorker();
+
+    const [rollback] = await harness.database
+      .select()
+      .from(rollbackRequests)
+      .where(eq(rollbackRequests.id, row!.id));
+    const [operation] = await harness.database
+      .select()
+      .from(publicationMergeOperations)
+      .where(eq(publicationMergeOperations.publicationId, harness.publicationId));
+    expect(rollback?.state).toBe('merged');
+    expect(rollback?.mergedSha).toBe(ROLLBACK_MERGED);
+    expect(operation?.state).toBe('merged');
+    expect(operation?.executionLogin).toBe('moyu-publisher[bot]');
+    expect(harness.publisher.mergedTreeReads).toBe(1);
+  });
+
+  it('keeps the original PR when another head merged and the rollback projection failed', async () => {
+    const cookie = harness.cookies.get('Rikkanary') ?? '';
+    await initiate(cookie);
+    await runRollbackWorker();
+    const row = await latestRollback();
+    await requestRollbackMerge(adminCookie(), row!.id, row!.prHeadSha!);
+    await stageEnqueuedOperation();
+
+    // The queue confirms a different head merged with the restore target's tree;
+    // REST is unreadable on this tick, so the rollback-projection transaction fails.
+    harness.publisher.queueEnabled = true;
+    harness.publisher.queueMergedHead = '7'.repeat(40);
+    harness.publisher.failRollbackDetail = true;
+    const fail = { value: true };
+    await runMergeWorker(databaseFailingProjectionWrite(fail) as typeof harness.database);
+    expect(harness.publisher.enqueueCalls).toBe(0);
+    expect(harness.publisher.rollbackMergeCalls).toHaveLength(0);
+
+    // Natural retry: REST now reports the same other head merged. The saved real
+    // SHA decides the restore, the old authorisation is superseded, and the original
+    // PR keeps its own head and merge SHA.
+    fail.value = false;
+    harness.publisher.failRollbackDetail = false;
+    harness.publisher.rollbackState = 'merged';
+    harness.publisher.detailHeadOverride = harness.publisher.queueMergedHead;
+    await runAuditRetry();
+
+    const [publication] = await harness.database
+      .select()
+      .from(organizationPublications)
+      .where(eq(organizationPublications.id, harness.publicationId));
+    expect(publication?.prHeadSha).toBe(SOURCE_HEAD);
+    expect(publication?.mergedSha).toBe(SOURCE_MERGED);
+    expect(publication?.rollbackState).toBe('merged');
+
+    const [operation] = await harness.database
+      .select()
+      .from(publicationMergeOperations)
+      .where(eq(publicationMergeOperations.publicationId, harness.publicationId));
+    expect(operation?.state).toBe('superseded');
+
+    const [rollback] = await harness.database
+      .select()
+      .from(rollbackRequests)
+      .where(eq(rollbackRequests.id, row!.id));
+    expect(rollback?.state).toBe('merged');
+    expect(rollback?.mergedSha).toBe(ROLLBACK_MERGED);
+    expect(harness.publisher.enqueueCalls).toBe(0);
+    expect(harness.publisher.rollbackMergeCalls).toHaveLength(0);
+
+    // A later tick cannot resurrect the superseded authorisation.
+    await runMergeWorker();
+    expect(harness.publisher.enqueueCalls).toBe(0);
+    expect(harness.publisher.rollbackMergeCalls).toHaveLength(0);
   });
 
   it('keeps the rollback and the audit consistent when the tree read is transient', async () => {
