@@ -1053,6 +1053,84 @@ function databaseRacedByNewerWorker() {
 }
 
 /**
+ * Wraps the database so the SHA-fill write loses its claim before the update runs:
+ * a newer worker takes the row over, so anything the old round would write after
+ * the rejected fill must not appear.
+ */
+function databaseLosingClaimOnShaFill() {
+  const database = harness.database;
+  let raced = false;
+  const raceOnce = async () => {
+    if (raced) return;
+    raced = true;
+    await database
+      .update(publicationMergeOperations)
+      .set({
+        leaseToken: randomUUID(),
+        state: 'enqueued',
+        updatedAt: new Date(),
+      })
+      .where(eq(publicationMergeOperations.publicationId, harness.publicationId));
+  };
+  const defer = (builder: object, race: Promise<void>): object =>
+    new Proxy(builder, {
+      get(target, property, receiver) {
+        if (property === 'returning' || property === 'then') {
+          return (...args: unknown[]) =>
+            race.then(() => {
+              const value = Reflect.get(target, property, receiver) as (
+                ...rest: unknown[]
+              ) => unknown;
+              return value.apply(target, args);
+            });
+        }
+        const value = Reflect.get(target, property, receiver);
+        if (typeof value !== 'function') return value;
+        return (...args: unknown[]) => {
+          const next = (value as (...rest: unknown[]) => object).apply(target, args);
+          return typeof next === 'object' && next !== null ? defer(next, race) : next;
+        };
+      },
+    });
+  return new Proxy(database as object, {
+    get(target, property, receiver) {
+      if (property === 'update') {
+        return (table: unknown) => {
+          const chain = (target as { update: (value: unknown) => unknown }).update(table);
+          if (table !== publicationMergeOperations) return chain;
+          return new Proxy(chain as object, {
+            get(chainTarget, chainProperty, chainReceiver) {
+              if (chainProperty === 'set') {
+                return (values: { response?: unknown }) => {
+                  const response = values.response as
+                    | { remoteMerged?: unknown; mergeCommitSha?: unknown }
+                    | undefined;
+                  const isShaFill =
+                    typeof response === 'object' &&
+                    response !== null &&
+                    response.remoteMerged === true &&
+                    typeof response.mergeCommitSha === 'string';
+                  const builder = (chainTarget as { set: (value: unknown) => object }).set(values);
+                  return isShaFill ? defer(builder, raceOnce()) : builder;
+                };
+              }
+              const value = Reflect.get(chainTarget, chainProperty, chainReceiver);
+              return typeof value === 'function'
+                ? (value as (...args: unknown[]) => unknown).bind(chainTarget)
+                : value;
+            },
+          });
+        };
+      }
+      const value = Reflect.get(target, property, receiver);
+      return typeof value === 'function'
+        ? (value as (...args: unknown[]) => unknown).bind(target)
+        : value;
+    },
+  });
+}
+
+/**
  * Wraps the database so writing the "old authorisation is superseded" result fails.
  * Used to prove the retry reuses the already recorded rollback verdict instead of
  * re-reading the same merge commit.
@@ -2751,6 +2829,130 @@ describe('member-initiated rollback', () => {
       .from(rollbackRequests)
       .where(eq(rollbackRequests.id, row!.id));
     expect(rollback?.state).not.toBe('merged');
+    expect(harness.publisher.enqueueCalls).toBe(0);
+    expect(harness.publisher.rollbackMergeCalls).toHaveLength(0);
+  });
+
+  it('settles an agreed another-head merge through the retryable queue path', async () => {
+    const cookie = harness.cookies.get('Rikkanary') ?? '';
+    await initiate(cookie);
+    await runRollbackWorker();
+    const row = await latestRollback();
+    await requestRollbackMerge(adminCookie(), row!.id, row!.prHeadSha!);
+
+    // Queue and REST both confirm B merged while the authorisation is for A, and
+    // the first tree read fails. The agreed snapshot must still go through the
+    // persisted queue path, not the plain REST supersession branch.
+    harness.publisher.queueEnabled = true;
+    harness.publisher.queueMergedHead = '7'.repeat(40);
+    harness.publisher.rollbackState = 'merged';
+    harness.publisher.detailHeadOverride = '7'.repeat(40);
+    harness.publisher.failMergedTreeRead = true;
+    await runMergeWorker();
+
+    let [operation] = await harness.database
+      .select()
+      .from(publicationMergeOperations)
+      .where(eq(publicationMergeOperations.publicationId, harness.publicationId));
+    expect(operation?.state).toBe('enqueued');
+    expect((operation?.response as { headSha?: string })?.headSha).toBe('7'.repeat(40));
+    expect((operation?.response as { mergeCommitSha?: string })?.mergeCommitSha).toBe(
+      ROLLBACK_MERGED,
+    );
+    let [rollback] = await harness.database
+      .select()
+      .from(rollbackRequests)
+      .where(eq(rollbackRequests.id, row!.id));
+    expect(rollback?.state).toBe('open');
+    expect(rollback?.mergedSha).toBe(ROLLBACK_MERGED);
+    const [stillPending] = await harness.database
+      .select()
+      .from(organizationPublications)
+      .where(eq(organizationPublications.id, harness.publicationId));
+    expect(stillPending?.rollbackState).not.toBe('merged');
+
+    // REST then becomes unreadable; only the commit/tree API recovers. The saved
+    // queue SHA must still converge.
+    harness.publisher.failRollbackDetail = true;
+    harness.publisher.failMergedTreeRead = false;
+    await runAuditRetry();
+
+    [operation] = await harness.database
+      .select()
+      .from(publicationMergeOperations)
+      .where(eq(publicationMergeOperations.publicationId, harness.publicationId));
+    expect(operation?.state).toBe('superseded');
+    [rollback] = await harness.database
+      .select()
+      .from(rollbackRequests)
+      .where(eq(rollbackRequests.id, row!.id));
+    expect(rollback?.state).toBe('merged');
+    expect(rollback?.mergedSha).toBe(ROLLBACK_MERGED);
+    const [publication] = await harness.database
+      .select()
+      .from(organizationPublications)
+      .where(eq(organizationPublications.id, harness.publicationId));
+    expect(publication?.prHeadSha).toBe(SOURCE_HEAD);
+    expect(publication?.mergedSha).toBe(SOURCE_MERGED);
+    expect(publication?.rollbackState).toBe('merged');
+    expect(harness.publisher.enqueueCalls).toBe(0);
+    expect(harness.publisher.rollbackMergeCalls).toHaveLength(0);
+  });
+
+  it('stops the audit backfill when the SHA fill loses its claim', async () => {
+    const cookie = harness.cookies.get('Rikkanary') ?? '';
+    await initiate(cookie);
+    await runRollbackWorker();
+    const row = await latestRollback();
+    await requestRollbackMerge(adminCookie(), row!.id, row!.prHeadSha!);
+
+    // The queue already confirmed another head but omitted the merge SHA, and that
+    // fact is persisted. The next tick runs the audit backfill, where REST supplies
+    // the same head with a real SHA.
+    await harness.database
+      .update(publicationMergeOperations)
+      .set({
+        state: 'enqueued',
+        enqueuedAt: new Date(),
+        response: {
+          remoteMerged: true,
+          headSha: '7'.repeat(40),
+          mergeCommitSha: null,
+          mergedAt: '2026-12-06T09:00:00.000Z',
+        },
+        lastCheckedAt: new Date(Date.now() - 120_000),
+        leaseToken: null,
+        leaseExpiresAt: null,
+      })
+      .where(eq(publicationMergeOperations.publicationId, harness.publicationId));
+    harness.publisher.queueEnabled = true;
+    harness.publisher.queueMergedHead = '7'.repeat(40);
+    harness.publisher.rollbackState = 'merged';
+    harness.publisher.detailHeadOverride = '7'.repeat(40);
+
+    // While the SHA is being filled, a newer worker takes the operation over. The
+    // rejected fill must end this round before it writes any rollback or projection.
+    await runMergeWorker(databaseLosingClaimOnShaFill() as typeof harness.database);
+
+    const [rollback] = await harness.database
+      .select()
+      .from(rollbackRequests)
+      .where(eq(rollbackRequests.id, row!.id));
+    expect(rollback?.state).toBe('open');
+    expect(rollback?.mergedSha).toBeNull();
+    const [publication] = await harness.database
+      .select()
+      .from(organizationPublications)
+      .where(eq(organizationPublications.id, harness.publicationId));
+    expect(publication?.rollbackState).not.toBe('merged');
+    const [operation] = await harness.database
+      .select()
+      .from(publicationMergeOperations)
+      .where(eq(publicationMergeOperations.publicationId, harness.publicationId));
+    expect(operation?.state).toBe('enqueued');
+    expect(
+      (operation?.response as { mergeCommitSha?: string | null })?.mergeCommitSha ?? null,
+    ).toBeNull();
     expect(harness.publisher.enqueueCalls).toBe(0);
     expect(harness.publisher.rollbackMergeCalls).toHaveLength(0);
   });

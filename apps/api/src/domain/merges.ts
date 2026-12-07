@@ -2178,14 +2178,18 @@ async function backfillMergedAudit(
     // that confirms the same merged head; a different head is never adopted.
     const filledSha = consistentMergedSha(confirmed, detail);
     const mergedSha = confirmed.mergeCommitSha ?? filledSha;
-    if (filledSha !== null)
-      await persistFilledMergeSha(
+    if (filledSha !== null) {
+      const filled = await persistFilledMergeSha(
         database,
         operation,
         context.leaseToken,
         confirmed.headSha,
         filledSha,
       );
+      // The claim was lost or the stored row moved on: this round must not write
+      // any rollback, projection or authorisation state under the stale lease.
+      if (!filled) return;
+    }
     await settleQueuedOtherHead(database, context, publisher, {
       headSha: confirmed.headSha,
       mergeCommitSha: mergedSha,
@@ -2508,7 +2512,12 @@ async function confirmQueueMergedFirst(
   // merged and which commit it produced. A snapshot that claims another head, or
   // the same head with a different SHA, is a different merge and must be decided by
   // the queue fact, never by its own SHA.
+  // When the queue confirmed a merge of a DIFFERENT head, that must always be
+  // persisted and settled through the retryable rule below -- even if REST agrees
+  // with the queue. Only an agreeing snapshot for the same (authorised) head may be
+  // left to the ordinary success/audit path.
   if (
+    queue.headSha === operation.expectedHeadSha &&
     pull.state === 'merged' &&
     pull.headSha === queue.headSha &&
     (queue.mergeCommitSha === null || pull.mergeCommitSha === queue.mergeCommitSha)
