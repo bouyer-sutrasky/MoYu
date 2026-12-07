@@ -56,12 +56,17 @@ const ROLLBACK_0037 = path.join(
   ROOT,
   'packages/db/migrations/rollback/0037_rollback_merge_authorization.down.sql',
 );
+const ROLLBACK_0038 = path.join(
+  ROOT,
+  'packages/db/migrations/rollback/0038_rollback_evidence.down.sql',
+);
 const FORWARD_0035 = path.join(ROOT, 'packages/db/migrations/0035_rollback_completeness_head.sql');
 const FORWARD_0036 = path.join(ROOT, 'packages/db/migrations/0036_rollback_conflict_head.sql');
 const FORWARD_0037 = path.join(
   ROOT,
   'packages/db/migrations/0037_rollback_merge_authorization.sql',
 );
+const FORWARD_0038 = path.join(ROOT, 'packages/db/migrations/0038_rollback_evidence.sql');
 const ROLLBACK_0034 = path.join(
   ROOT,
   'packages/db/migrations/rollback/0034_rollback_merge_link.down.sql',
@@ -77,6 +82,7 @@ let hash0034 = '';
 let hash0035 = '';
 let hash0036 = '';
 let hash0037 = '';
+let hash0038 = '';
 const databases: TestDatabase[] = [];
 
 function runScript(database: TestDatabase, file = ROLLBACK_0029, hash = hash0029) {
@@ -178,6 +184,9 @@ describe('0029 rollback guards the publication log', () => {
     hash0037 = createHash('sha256')
       .update(await readFile(FORWARD_0037))
       .digest('hex');
+    hash0038 = createHash('sha256')
+      .update(await readFile(FORWARD_0038))
+      .digest('hex');
   });
 
   it('refuses while a publication still has an unresolved remote outcome', async () => {
@@ -254,7 +263,12 @@ describe('0029 rollback guards the publication log', () => {
 
     // 0035 adds the head-bound completeness columns and must be reversed first.
 
-    // 0037 (merge authorisation) is newest and goes first.
+    // 0038 (measurement coverage) is newest and goes first.
+    const evidenceDown = runScript(database, ROLLBACK_0038, hash0038);
+    if (evidenceDown.status !== 0) {
+      return evidenceDown;
+    }
+    // 0037 (merge authorisation) comes next.
     const authorizationDown = runScript(database, ROLLBACK_0037, hash0037);
     if (authorizationDown.status !== 0) {
       return authorizationDown;

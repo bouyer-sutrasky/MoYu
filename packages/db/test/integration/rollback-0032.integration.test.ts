@@ -4,7 +4,7 @@ import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { eq } from 'drizzle-orm';
+import { eq, sql } from 'drizzle-orm';
 import { afterEach, beforeAll, describe, expect, it } from 'vitest';
 
 import { migrateDatabase } from '../../src/migrate';
@@ -43,12 +43,17 @@ const ROLLBACK_0037 = path.join(
   ROOT,
   'packages/db/migrations/rollback/0037_rollback_merge_authorization.down.sql',
 );
+const ROLLBACK_0038 = path.join(
+  ROOT,
+  'packages/db/migrations/rollback/0038_rollback_evidence.down.sql',
+);
 const FORWARD_0035 = path.join(ROOT, 'packages/db/migrations/0035_rollback_completeness_head.sql');
 const FORWARD_0036 = path.join(ROOT, 'packages/db/migrations/0036_rollback_conflict_head.sql');
 const FORWARD_0037 = path.join(
   ROOT,
   'packages/db/migrations/0037_rollback_merge_authorization.sql',
 );
+const FORWARD_0038 = path.join(ROOT, 'packages/db/migrations/0038_rollback_evidence.sql');
 const ROLLBACK_0034 = path.join(
   ROOT,
   'packages/db/migrations/rollback/0034_rollback_merge_link.down.sql',
@@ -60,6 +65,7 @@ let hash0034 = '';
 let hash0035 = '';
 let hash0036 = '';
 let hash0037 = '';
+let hash0038 = '';
 const databases: TestDatabase[] = [];
 
 function runScript(database: TestDatabase, file: string, hash: string) {
@@ -71,10 +77,16 @@ function runScript(database: TestDatabase, file: string, hash: string) {
 }
 
 /**
- * Reverse order is 0037 → 0036 → 0035 → 0034 → 0033 → 0032; later migrations depend
- * on earlier ones.
+ * Reverse order is 0038 → 0037 → 0036 → 0035 → 0034 → 0033 → 0032; later migrations
+ * depend on earlier ones.
+ *
+ * 0037 is reversed per test rather than here, because its guard depends on the
+ * operation state: a live (`enqueued`) merge must keep the columns and the ledger
+ * row, while a terminal one lets the reverse proceed.
  */
 function reverseAll(database: TestDatabase) {
+  const evidence = runScript(database, ROLLBACK_0038, hash0038);
+  if (evidence.status !== 0) return evidence;
   const authorizationDown = runScript(database, ROLLBACK_0037, hash0037);
   if (authorizationDown.status !== 0) return authorizationDown;
   const conflictHead = runScript(database, ROLLBACK_0036, hash0036);
@@ -205,6 +217,9 @@ describe('0032–0035 rollback guards the rollback history', () => {
     hash0037 = createHash('sha256')
       .update(await readFile(FORWARD_0037))
       .digest('hex');
+    hash0038 = createHash('sha256')
+      .update(await readFile(FORWARD_0038))
+      .digest('hex');
   });
 
   it('refuses to drop the rollback link while a merge operation uses it', async () => {
@@ -247,6 +262,68 @@ describe('0032–0035 rollback guards the rollback history', () => {
     expect(down.status).not.toBe(0);
     expect(down.stderr).toContain('rollback merge operation(s) exist');
     expect((await stageFiveState(database)).mergeLinkColumn).toBe(true);
+  });
+
+  it('refuses to reverse the authorisation columns while a merge is queued', async () => {
+    const database = await createTestDatabase();
+    databases.push(database);
+    const scope = await seedScope(database);
+    const [rollback] = await database.db
+      .insert(rollbackRequests)
+      .values({
+        organizationId: scope.organization.id,
+        repositoryId: scope.repository.id,
+        publicationId: scope.publication.id,
+        sourcePrNumber: 88,
+        sourcePrUrl: 'https://github.com/acme/widgets/pull/88',
+        sourceMergedSha: 'e'.repeat(40),
+        sourceBaseBranch: 'main',
+        requestedBy: scope.owner.id,
+        clientRequestId: 'rollback-queued',
+        state: 'open',
+        prNumber: 89,
+        prUrl: 'https://github.com/acme/widgets/pull/89',
+        prState: 'open',
+      })
+      .returning();
+    // `enqueued` is live: GitHub's merge queue can still complete the merge
+    // remotely, so the authorisation record of a merge that may still happen must
+    // not be dropped.
+    await database.db.insert(publicationMergeOperations).values({
+      organizationId: scope.organization.id,
+      repositoryId: scope.repository.id,
+      publicationId: scope.publication.id,
+      kind: 'rollback',
+      rollbackRequestId: rollback!.id,
+      prNumber: 89,
+      sourceOwnerId: scope.owner.id,
+      requestedBy: scope.owner.id,
+      clientRequestId: 'merge-queued',
+      expectedHeadSha: 'f'.repeat(40),
+      state: 'enqueued',
+      authorizedBy: scope.owner.id,
+      authorizedAt: new Date(),
+    });
+
+    const before = await database.pool.query<{ n: number }>(
+      'select count(*)::int as n from drizzle.__drizzle_migrations',
+    );
+    const down = runScript(database, ROLLBACK_0037, hash0037);
+    expect(down.status).not.toBe(0);
+    expect(down.stderr).toContain('rollback merge operation(s) are still live');
+    expect((await stageFiveState(database)).authorizationColumns).toBe(true);
+    const after = await database.pool.query<{ n: number }>(
+      'select count(*)::int as n from drizzle.__drizzle_migrations',
+    );
+    expect(after.rows[0]?.n).toBe(before.rows[0]?.n);
+
+    // Once the operation is terminal the reverse may proceed on this database.
+    await database.db.execute(
+      sql`update ${publicationMergeOperations} set state = 'merged' where client_request_id = 'merge-queued'`,
+    );
+    const allowed = runScript(database, ROLLBACK_0037, hash0037);
+    expect(allowed.status).toBe(0);
+    expect((await stageFiveState(database)).authorizationColumns).toBe(false);
   });
 
   it('refuses to drop the projection while a publication records a rollback', async () => {
@@ -312,7 +389,10 @@ describe('0032–0035 rollback guards the rollback history', () => {
     const ledger = await database.pool.query(
       'select count(*)::int as n from drizzle.__drizzle_migrations',
     );
-    expect(reapplied.table, JSON.stringify(ledger.rows)).toBe(true);
+    expect(reapplied.table, `table after re-apply, ledger=${JSON.stringify(ledger.rows)}`).toBe(
+      true,
+    );
+    expect(reapplied.authorizationColumns, 'authorisation columns after re-apply').toBe(true);
     expect(reapplied.mergeLinkColumn).toBe(true);
     expect(reapplied.completenessColumns).toBe(true);
     expect(reapplied.conflictHeadColumn).toBe(true);

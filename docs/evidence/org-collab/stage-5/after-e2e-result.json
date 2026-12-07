@@ -1,7 +1,7 @@
 {
   "variant": "after",
   "baseUrl": "http://127.0.0.1:4340",
-  "checkedAt": "2026-12-06T16:47:15.739Z",
+  "checkedAt": "2026-12-07T04:16:32.455Z",
   "checks": {
     "apiHealthy": true,
     "rollbackEntryVisible": true,
@@ -10,11 +10,13 @@
     "rollbackCiDisablesMerge": true,
     "memberCannotAuthorizeRollback": true,
     "rollbackCompletenessProven": true,
+    "evidenceCoverageShown": true,
     "adminAuthorizedRollbackMerge": true,
     "rollbackMergeShaAndIdentity": true,
     "mobileInlineRollback": true,
     "mobileNoHorizontalOverflow": true,
     "conflictScenarioRendered": true,
+    "conflictExplainHistorical": true,
     "conflictAssistanceOffered": true
   },
   "mock": {
@@ -26,14 +28,14 @@
     "rollbackMergeable": true,
     "rollbackMerged": true,
     "rollbackMergedSha": "ffffffffffffffffffffffffffffffffffffffff",
-    "rollbackMergedAt": "2026-12-06T16:47:04.588Z",
+    "rollbackMergedAt": "2026-12-07T04:16:21.083Z",
     "rollbackChecksIgnored": 0,
     "mergeCalls": [
       {
         "sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
         "method": "squash",
         "authorization": "Bearer installation-token",
-        "at": "2026-12-06T16:47:04.588Z"
+        "at": "2026-12-07T04:16:21.083Z"
       }
     ]
   },

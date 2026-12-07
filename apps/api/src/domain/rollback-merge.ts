@@ -406,17 +406,16 @@ export function judgeRestored(contents: PathContents): PathVerdict {
     }
     return 'restored';
   }
-  // A genuine overlap: `post`, `tip` and `pre` all changed the same lines, so there
-  // is no single textual answer. `resolvesToRevertedLines` rejects the resolutions
-  // that are provably wrong (settled lines lost, the PR's line kept, content
-  // invented). What it cannot do is prove the result is *behaviourally* equivalent:
-  // with `enabled=false` / `enabled=true` / `enabled=true # ops note`, both
-  // orderings of two assignments keep every line the counts allow, yet a shell only
-  // honours the last one. That is a semantic judgement, so the automated verdict
-  // stays `unknown` (advisory) and an administrator decides — never `complete`.
+  // A genuine overlap: `post`, `tip` and `pre` all changed the same lines, so no
+  // text can decide whether the result *behaves* like the original. The automated
+  // verdict therefore only rejects what is provably wrong -- settled lines that
+  // disappeared, a mode change, or a region left exactly as it was -- and reports
+  // everything else as `unknown`, which asks the administrator to review the head.
+  // It never blocks on its own: `canRequestMerge`, the API and the worker treat it
+  // as advisory, and GitHub's mergeability stays the hard conflict gate.
   if (modeChanged) return 'not-restored';
   if (
-    !resolvesToRevertedLines({
+    resolutionIsProvablyWrong({
       post: baseLines,
       pre: theirsLines,
       tip: oursLines,
@@ -428,20 +427,6 @@ export function judgeRestored(contents: PathContents): PathVerdict {
   return 'unknown';
 }
 
-/** Order-insensitive line counts. */
-function lineCounts(lines: string[]): Map<string, number> {
-  const counts = new Map<string, number>();
-  for (const line of lines) counts.set(line, (counts.get(line) ?? 0) + 1);
-  return counts;
-}
-
-/**
- * Verifies a hand-resolved conflicting path: starting from the current tip, the
- * source PR's added lines are gone and the lines it removed are back, with every
- * later line preserved. Ordering is deliberately not checked (the resolution is a
- * human decision); counts are, so a resolution that drops later work or keeps the
- * reverted change cannot pass.
- */
 /**
  * True when any snapshot contains a NUL byte. Such a path cannot be judged by
  * text, so its verdict falls back to the blob object id.
@@ -452,20 +437,28 @@ function contentLooksBinary(contents: PathContents): boolean {
   );
 }
 
-export function resolvesToRevertedLines(input: {
+/**
+ * True when a hand-resolved conflicting path is *provably* wrong, as opposed to
+ * merely unprovable.
+ *
+ * Everything outside a conflicted region is settled by the three-way merge, so
+ * those lines must appear verbatim and in order. Inside a conflicted region the
+ * resolution is a person's decision, and line counting cannot see behaviour (a
+ * shell honours the last assignment, so two orderings of the same lines differ),
+ * so a rewritten region is never called wrong here.
+ */
+export function resolutionIsProvablyWrong(input: {
   post: string[];
   pre: string[];
   tip: string[];
   head: string[];
 }): boolean {
-  // The merge decides what a resolution may touch. Everything outside a
-  // conflicted region is already settled, so those lines must appear unchanged
-  // and in order; only the conflicted regions are a person's to write.
   const { regions } = mergeLineRegions(input.post, input.tip, input.pre);
   if (!regions.some((region) => region.kind === 'conflict')) return false;
 
   let index = 0;
   let pending: ConflictHunk | null = null;
+  let anyConflictTouched = false;
   for (const region of regions) {
     if (region.kind === 'conflict') {
       pending = region.hunk;
@@ -476,18 +469,23 @@ export function resolvesToRevertedLines(input: {
     if (pending) {
       // The head's text up to the next settled chunk is this region's resolution.
       const end = findChunk(input.head, index, chunk);
-      if (end < 0) return false;
-      if (!resolvesHunk(input.head.slice(index, end), pending)) return false;
+      if (end < 0) return true; // a settled line was lost or reordered
+      if (!equalLines(input.head.slice(index, end), pending.ours)) anyConflictTouched = true;
       pending = null;
       index = end + chunk.length;
     } else {
       // No conflict here: these lines must be present verbatim, in order.
-      if (!equalLines(input.head.slice(index, index + chunk.length), chunk)) return false;
+      if (!equalLines(input.head.slice(index, index + chunk.length), chunk)) return true;
       index += chunk.length;
     }
   }
-  if (pending) return resolvesHunk(input.head.slice(index), pending);
-  return index === input.head.length;
+  if (pending) {
+    if (!equalLines(input.head.slice(index), pending.ours)) anyConflictTouched = true;
+  } else if (index !== input.head.length) {
+    return true; // trailing content the resolved merge never produced
+  }
+  // Left byte-identical to the tip: nothing was resolved at all.
+  return !anyConflictTouched;
 }
 
 /** Index of `chunk` in `head` at or after `from`, or -1 when it is absent. */
@@ -507,53 +505,19 @@ function findChunk(head: string[], from: number, chunk: string[]): number {
 }
 
 /**
- * Accepts the replacement text for one conflicted region, or rejects it when it is
- * provably wrong.
+ * Aggregates per-path verdicts.
  *
- * The region conflates two edits to the same lines, so line counts cannot prove
- * behavioural equivalence: with `enabled=false` / `enabled=true` and a later
- * comment on that line, both orderings of two assignments keep every line the
- * counts allow, yet a shell honours only the last one. That is why a conflicted
- * region never returns `complete` (the caller returns `unknown`) and an
- * administrator decides.
+ * Two independent things are reported, because conflating them hid real gaps:
  *
- * What can still be rejected outright:
- * - leaving the region byte-identical to the tip (nothing was resolved);
- * - keeping a line the PR introduced (the change being reverted);
- * - dropping a line later work added (losing someone else's change);
- * - inventing content.
- * Restoring the PR's deleted lines is *not* required: later work may have replaced
- * that line with its own text, so demanding the old line would reject correct
- * resolutions.
- */
-function resolvesHunk(lines: string[], hunk: ConflictHunk): boolean {
-  if (equalLines(lines, hunk.ours)) return false; // nothing was resolved
-  const base = lineCounts(hunk.base);
-  const ours = lineCounts(hunk.ours);
-  const theirs = lineCounts(hunk.theirs);
-  const produced = lineCounts(lines);
-  const universe = new Set([...base.keys(), ...ours.keys(), ...theirs.keys(), ...produced.keys()]);
-  for (const line of universe) {
-    const atBase = base.get(line) ?? 0;
-    const atOurs = ours.get(line) ?? 0;
-    const atTheirs = theirs.get(line) ?? 0;
-    const count = produced.get(line) ?? 0;
-
-    // A line the PR introduced here and that still exists only in the tip version is
-    // the change being reverted: it must be gone. A line that later work also has
-    // may legitimately stay, because then it is no longer only the PR's.
-    const addedByPr = Math.max(0, atBase - atTheirs);
-    const laterAdds = Math.max(0, atOurs - atBase);
-    if (addedByPr > 0 && laterAdds === 0 && count > 0) return false;
-    // Nothing may be invented.
-    if (count > Math.max(atBase, atTheirs, atOurs)) return false;
-  }
-  return true;
-}
-
-/**
- * Aggregates per-path verdicts. A single unproven path keeps the whole rollback
- * `unknown`, which the merge gate treats exactly like an incomplete one.
+ * - `completeness` is the *conclusion*. Any provably wrong path makes it `partial`;
+ *   otherwise any path the text cannot settle makes it `unknown` (a person must
+ *   review); only when every path is proven does it become `complete`.
+ * - `evidence` is the *read coverage*: `complete` when every snapshot was read,
+ *   `partial` when some reads failed, `missing` when the whole measurement could not
+ *   run. The caller sets `missing`, because only it knows about a global failure.
+ *
+ * A readable conflict therefore never reads as `complete`, and an unreadable head
+ * never looks like readable content.
  */
 export function summarizeVerdicts(
   verdicts: Array<{
@@ -561,8 +525,7 @@ export function summarizeVerdicts(
     verdict: PathVerdict;
     /**
      * Set when the verdict is `unknown` because the content could not be read, as
-     * opposed to a genuine conflict that line counting cannot settle. Only the
-     * former means "we did not look"; the latter is a normal review hand-off.
+     * opposed to a readable conflict that line counting cannot settle.
      */
     unreadable?: boolean;
   }>,
@@ -570,18 +533,25 @@ export function summarizeVerdicts(
   completeness: 'complete' | 'partial' | 'unknown';
   missingFiles: string[];
   unverifiedFiles: string[];
+  evidence: 'complete' | 'partial';
 } {
   const missingFiles = verdicts
     .filter((item) => item.verdict === 'not-restored')
     .map((item) => item.path)
     .sort();
-  const unverifiedFiles = verdicts
-    .filter((item) => item.verdict === 'unknown' && item.unreadable)
+  const unproven = verdicts.filter((item) => item.verdict === 'unknown');
+  const unverifiedFiles = unproven
+    .filter((item) => item.unreadable)
     .map((item) => item.path)
     .sort();
-  if (missingFiles.length > 0) return { completeness: 'partial', missingFiles, unverifiedFiles };
-  if (unverifiedFiles.length > 0) return { completeness: 'unknown', missingFiles, unverifiedFiles };
-  return { completeness: 'complete', missingFiles, unverifiedFiles };
+  const evidence = unverifiedFiles.length > 0 ? ('partial' as const) : ('complete' as const);
+  if (missingFiles.length > 0) {
+    return { completeness: 'partial', missingFiles, unverifiedFiles, evidence };
+  }
+  if (unproven.length > 0) {
+    return { completeness: 'unknown', missingFiles, unverifiedFiles, evidence };
+  }
+  return { completeness: 'complete', missingFiles, unverifiedFiles, evidence };
 }
 
 /**

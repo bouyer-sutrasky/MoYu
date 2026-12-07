@@ -156,14 +156,39 @@ describe('rollback completeness per path', () => {
     );
   });
 
-  it('refuses a resolution that keeps the reverted line alongside the later one', () => {
+  it('leaves a keeps-both resolution to the reviewer instead of guessing', () => {
+    // Keeping `a-old` and `a-pr` in either order is exactly the case text cannot
+    // settle: only one ordering is a real revert, and a shell honours the last
+    // assignment. It is reported as needing review, never as `complete`.
     const nearPre = ['a-old', 'b-old', 'c'].join('\n');
     const nearPost = ['a-pr', 'b-old', 'c'].join('\n');
     const nearTip = ['a-pr', 'b-later', 'c'].join('\n');
-    const keepsBoth = ['a-old', 'a-pr', 'b-later', 'c'].join('\n');
-    expect(judgeRestored({ pre: nearPre, post: nearPost, tip: nearTip, head: keepsBoth })).toBe(
-      'not-restored',
-    );
+    for (const head of [
+      ['a-old', 'a-pr', 'b-later', 'c'],
+      ['a-pr', 'a-old', 'b-later', 'c'],
+    ]) {
+      expect(
+        judgeRestored({ pre: nearPre, post: nearPost, tip: nearTip, head: head.join('\n') }),
+      ).toBe('unknown');
+    }
+  });
+
+  it('accepts the reviewer inline comment resolution as needing review, not as wrong', () => {
+    // A flips a switch, B comments that same line. The correct resolution keeps B's
+    // comment on the reverted value: `enabled=false # keep operational note`. Line
+    // counting cannot equate it with the original line, and it must not be called
+    // wrong -- the administrator authorises it.
+    const pre = ['enabled=false', 'other=1'].join('\n');
+    const post = ['enabled=true', 'other=1'].join('\n');
+    const tip = ['enabled=true # ops note', 'other=1'].join('\n');
+    expect(
+      judgeRestored({
+        pre,
+        post,
+        tip,
+        head: ['enabled=false # keep operational note', 'other=1'].join('\n'),
+      }),
+    ).toBe('unknown');
   });
 
   it('refuses a resolution that loses pre-PR content or unrelated lines', () => {
@@ -197,10 +222,11 @@ describe('rollback completeness per path', () => {
     expect(judgeRestored({ pre, post, tip, head: ['footer', 'later', 'header'].join('\n') })).toBe(
       'not-restored',
     );
-    // Keeps the line the PR introduced next to the later one.
+    // Keeps the line the PR introduced next to the later one: suspicious, but the
+    // text cannot prove which assignment wins, so it goes to review.
     expect(
       judgeRestored({ pre, post, tip, head: ['header', 'new', 'later', 'footer'].join('\n') }),
-    ).toBe('not-restored');
+    ).toBe('unknown');
   });
 
   it('only lets a resolution rewrite the conflicted region, not the whole file', () => {
@@ -263,11 +289,12 @@ describe('rollback completeness per path', () => {
     ).not.toBe('restored');
   });
 
-  it('refuses a conflicted head that keeps the line the PR introduced', () => {
+  it('does not declare a rewritten conflict region wrong on line counts alone', () => {
+    // The PR's own line surviving next to the restored one is suspicious, but the
+    // counts cannot see which assignment wins; a person decides.
     const pre = ['header', 'disable', 'footer'].join('\n');
     const post = ['header', 'enable', 'footer'].join('\n');
     const tip = ['header', 'enable --later', 'footer'].join('\n');
-    // `enable` is the PR's own line: it must not survive the resolution.
     expect(
       judgeRestored({
         pre,
@@ -275,7 +302,12 @@ describe('rollback completeness per path', () => {
         tip,
         head: ['header', 'enable', 'disable', 'footer'].join('\n'),
       }),
-    ).toBe('not-restored');
+    ).toBe('unknown');
+    // What *is* provable: losing a settled line, or leaving the tip untouched.
+    expect(judgeRestored({ pre, post, tip, head: ['header', 'disable'].join('\n') })).toBe(
+      'not-restored',
+    );
+    expect(judgeRestored({ pre, post, tip, head: tip })).toBe('not-restored');
   });
 
   it('checks the tree mode on the conflicted branch too', () => {
@@ -470,7 +502,12 @@ describe('aggregating per-path verdicts', () => {
         // person must settle (that one is `unknown` but not `unverified`).
         { path: 'b.ts', verdict: 'unknown', unreadable: true },
       ]),
-    ).toEqual({ completeness: 'unknown', missingFiles: [], unverifiedFiles: ['b.ts'] });
+    ).toEqual({
+      completeness: 'unknown',
+      missingFiles: [],
+      unverifiedFiles: ['b.ts'],
+      evidence: 'partial',
+    });
   });
 
   it('reports partial with the concrete missing files', () => {
@@ -484,6 +521,23 @@ describe('aggregating per-path verdicts', () => {
       completeness: 'partial',
       missingFiles: ['b.ts'],
       unverifiedFiles: ['c.ts'],
+      evidence: 'partial',
+    });
+  });
+
+  it('never calls a readable-but-undecidable conflict complete', () => {
+    // This used to aggregate to `complete`, because only unreadable paths were
+    // counted as unproven. Text that cannot settle a resolution is not a proof.
+    expect(
+      summarizeVerdicts([
+        { path: 'a.ts', verdict: 'restored' },
+        { path: 'b.ts', verdict: 'unknown' },
+      ]),
+    ).toEqual({
+      completeness: 'unknown',
+      missingFiles: [],
+      unverifiedFiles: [],
+      evidence: 'complete',
     });
   });
 
@@ -492,6 +546,7 @@ describe('aggregating per-path verdicts', () => {
       completeness: 'complete',
       missingFiles: [],
       unverifiedFiles: [],
+      evidence: 'complete',
     });
   });
 });

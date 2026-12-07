@@ -1499,14 +1499,6 @@ export async function requestRollbackMerge(
     const detail = assessed.eligibility.reasons.map((item) => item.message).join('；');
     throw ApiProblem.conflict(`当前回滚版本不能合并：${detail}`);
   }
-  // Unresolved conflicts still block: merging a branch that knowingly conflicts is
-  // a state defect, not a judgement call. Everything else about the automated
-  // judgement is advisory — the administrator reviews the head themselves.
-  if ((rollback.conflictFiles ?? []).length > 0) {
-    throw ApiProblem.conflict(
-      '需要处理冲突：请先由 Superagent 或成员在回滚分支解决冲突并推送新的 head，再请求合并。',
-    );
-  }
 
   const operation = await insertOrReuseOperation(database, {
     publication,
@@ -1997,20 +1989,8 @@ async function verifyAndMerge(
       );
       return;
     }
-    const [rollback] = await database
-      .select({ conflictFiles: rollbackRequests.conflictFiles })
-      .from(rollbackRequests)
-      .where(eq(rollbackRequests.id, operation.rollbackRequestId!))
-      .limit(1);
-    // An unresolved conflict is still a hard stop: the branch knowingly needs help.
-    if ((rollback?.conflictFiles ?? []).length > 0) {
-      await failOperation(
-        database,
-        context,
-        '回滚分支仍有未解决的冲突；机器人拒绝合并。请先解决冲突并推送新的 head。',
-      );
-      return;
-    }
+    // A historical conflict record is not a stop: GitHub's mergeability for this
+    // exact head is the conflict gate, and it is re-read below like any other merge.
   }
 
   if (pull.headSha !== operation.expectedHeadSha) {

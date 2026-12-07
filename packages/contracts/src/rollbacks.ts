@@ -91,9 +91,15 @@ export const rollbackSummarySchema = z.object({
   missingFiles: z.array(z.string()),
   /**
    * Public file paths whose restoration could not be proven (unreadable content).
-   * The UI lists them so a member knows the block is about missing evidence.
+   * The UI lists them so a member knows the result is about missing evidence.
    */
   unverifiedFiles: z.array(z.string()),
+  /**
+   * How much of the last measurement could be read: `complete`, `partial`, or
+   * `missing` when the whole read failed. Independent of `completeness` (the
+   * conclusion), so a missing read never looks like settled content.
+   */
+  evidence: z.enum(['complete', 'partial', 'missing']).nullable(),
   /** Public file paths touched both by the PR and by later commits. */
   conflictFiles: z.array(z.string()),
   /** True when this rollback's merge operation is live or the PR is open. */

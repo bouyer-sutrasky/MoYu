@@ -82,6 +82,13 @@ export const rollbackRequests = pgTable(
     missingFiles: jsonb('missing_files').$type<string[]>().notNull().default([]),
     /** Source paths whose restoration could not be proven (unreadable content). */
     unverifiedFiles: jsonb('unverified_files').$type<string[]>().notNull().default([]),
+    /**
+     * Read coverage of the last measurement: `complete` when every snapshot was
+     * read, `partial` when some reads failed, `missing` when the whole measurement
+     * could not run. It is separate from `completeness` (the conclusion) so an
+     * incomplete read never looks like readable, settled content.
+     */
+    evidence: text('evidence'),
     /** Candidate conflict files: source files also touched after the squash commit. */
     conflictFiles: jsonb('conflict_files').$type<string[]>().notNull().default([]),
     /**

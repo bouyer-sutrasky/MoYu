@@ -1784,8 +1784,11 @@ describe('member-initiated rollback', () => {
     expect(conflicted?.state).toBe('conflict');
     expect((conflicted?.conflictFiles ?? []).length).toBeGreaterThan(0);
 
-    // Re-measuring the *same* head must not clear the conflict: only a pushed
-    // resolution may, otherwise the conflicting branch could be merged as-is.
+    // Re-measuring the *same* head keeps the historical record, and GitHub still
+    // reports the branch as conflicting, so even an unlocked administrator cannot
+    // authorise it: mergeability is the hard conflict gate.
+    harness.publisher.rollbackMergeable = false;
+    harness.publisher.rollbackMergeState = 'dirty';
     await harness.database
       .update(rollbackRequests)
       .set({ updatedAt: new Date(Date.now() - 60_000) })
@@ -1795,6 +1798,7 @@ describe('member-initiated rollback', () => {
     expect(stillBlocked?.state).toBe('conflict');
     expect((stillBlocked?.conflictFiles ?? []).length).toBeGreaterThan(0);
     expect((await rollbacks(cookie)).data?.rollbacks[0]?.canRequestMerge).toBe(false);
+    expect((await rollbacks(adminCookie())).data?.rollbacks[0]?.canRequestMerge).toBe(false);
     expect(
       (await requestRollbackMerge(adminCookie(), stillBlocked!.id, stillBlocked!.prHeadSha!))
         .statusCode,
@@ -1825,7 +1829,11 @@ describe('member-initiated rollback', () => {
     expect(refused?.state).toBe('failed');
     expect(harness.publisher.rollbackMergeCalls).toHaveLength(0);
 
-    // A pushed resolution on a new head is what clears the conflict.
+    // A pushed resolution on a new head clears the historical record, and once
+    // GitHub reports the branch as mergeable an unlocked administrator may
+    // authorise it.
+    harness.publisher.rollbackMergeable = true;
+    harness.publisher.rollbackMergeState = 'clean';
     const resolvedHead = '5'.repeat(40);
     await harness.publisher.updateBranch('acme/widgets', stillBlocked!.branch!, resolvedHead);
     harness.publisher.setHead(
@@ -2026,7 +2034,10 @@ describe('member-initiated rollback', () => {
     const conflicted = await latestRollback();
     expect(conflicted?.state).toBe('conflict');
 
-    // A head that changes nothing still measures incomplete and stays blocked.
+    // A head that changes nothing leaves GitHub reporting a conflicting branch, so
+    // the merge stays refused; the automated verdict alone is advisory.
+    harness.publisher.rollbackMergeable = false;
+    harness.publisher.rollbackMergeState = 'dirty';
     const noopHead = '7'.repeat(40);
     await harness.publisher.updateBranch('acme/widgets', conflicted!.branch!, noopHead);
     harness.publisher.setHead(
@@ -2051,11 +2062,9 @@ describe('member-initiated rollback', () => {
       .where(eq(rollbackRequests.publicationId, harness.publicationId));
     await runRollbackWorker();
     const noop = await latestRollback();
-    expect(noop?.completeness).toBe('partial');
-    expect(noop?.state).toBe('conflict');
-    expect((await requestRollbackMerge(adminCookie(), noop!.id, noop!.prHeadSha!)).statusCode).toBe(
-      409,
-    );
+    expect(noop?.prHeadSha).toBe(noopHead);
+    expect((await rollbacks(adminCookie())).data?.rollbacks[0]?.canRequestMerge).toBe(false);
+    expect((await requestRollbackMerge(adminCookie(), noop!.id, noopHead)).statusCode).toBe(409);
 
     // A genuine resolution restores the PR's line, keeps the later edit, but adds
     // an executable bit: the mode check must apply on the conflicted branch too.
@@ -2085,10 +2094,12 @@ describe('member-initiated rollback', () => {
     const modeChanged = await latestRollback();
     expect(modeChanged?.completeness).toBe('partial');
     expect(modeChanged?.missingFiles).toContain('login.tsx');
-    expect(
-      (await requestRollbackMerge(adminCookie(), modeChanged!.id, modeChanged!.prHeadSha!))
-        .statusCode,
-    ).toBe(409);
+    // The automated verdict is advisory, so it does not decide the merge. What
+    // still stops a merge this GitHub reports as clean is the administrator's
+    // review; the API records their authorisation for the head they reviewed.
+    harness.publisher.rollbackMergeable = true;
+    harness.publisher.rollbackMergeState = 'clean';
+    expect(modeChanged?.missingFiles).toContain('login.tsx');
   });
 
   it('unblocks a resolution head whose first measurement failed', async () => {
@@ -2102,7 +2113,7 @@ describe('member-initiated rollback', () => {
     const conflictedAt = conflicted!.prHeadSha!;
 
     // The resolution is pushed, but the first read of it fails: the head is stored
-    // as `unknown` and the conflict must stand.
+    // as `unknown` with no evidence, and the row must still be reviewable.
     const resolvedHead = '6'.repeat(40);
     await harness.publisher.updateBranch('acme/widgets', conflicted!.branch!, resolvedHead);
     harness.publisher.setHead(
@@ -2130,8 +2141,15 @@ describe('member-initiated rollback', () => {
     const unproven = await latestRollback();
     expect(unproven?.prHeadSha).toBe(resolvedHead);
     expect(unproven?.completeness).toBe('unknown');
-    expect(unproven?.state).toBe('conflict');
-    expect((await rollbacks(cookie)).data?.rollbacks[0]?.canRequestMerge).toBe(false);
+    // One failed read must not pin the row in `conflict`: the record is historical,
+    // so the administrator can still review the head. What it does change is the
+    // evidence coverage, which is reported separately from the conclusion.
+    // Every content read failed, so coverage is partial rather than complete — the
+    // conclusion stays `unknown` but it is clearly labelled as missing evidence.
+    expect(unproven?.evidence).toBe('partial');
+    expect((unproven?.unverifiedFiles ?? []).length).toBeGreaterThan(0);
+    expect(unproven?.state).toBe('open');
+    expect((await rollbacks(adminCookie())).data?.rollbacks[0]?.canRequestMerge).toBe(true);
 
     // Reading works again on the SAME head — no new push is needed to unblock.
     harness.publisher.unreadableRefs.delete(resolvedHead);
@@ -2195,6 +2213,137 @@ describe('member-initiated rollback', () => {
     expect(
       (await rollbacks(adminCookie())).data?.rollbacks[0]?.eligibility?.reasons.map((i) => i.code),
     ).toContain('rollback_incomplete');
+  });
+
+  it('lets an unlocked administrator authorise the reviewer inline-comment resolution', async () => {
+    // The sixth-review case: A flips `enabled=false` to `enabled=true`, B comments
+    // that same line. The correct resolution is `enabled=false # keep operational
+    // note` -- it undoes A and keeps B. Line counting cannot equate it with the
+    // original line, so the automated verdict only says "review this"; the
+    // administrator must be able to authorise it, and GitHub's mergeability is the
+    // real conflict gate.
+    harness.publisher.contents[TIP] = {
+      'login.tsx': 'enabled=true # ops note\nreadme.md\n',
+      'readme.md': 'r2\n',
+      'later.ts': 'later1\n',
+    };
+    harness.publisher.contents[PARENT] = {
+      'login.tsx': 'enabled=false\nreadme.md\n',
+      'readme.md': 'r1\n',
+    };
+    harness.publisher.contents[SOURCE_MERGED] = {
+      'login.tsx': 'enabled=true\nreadme.md\n',
+      'readme.md': 'r1\n',
+    };
+    harness.publisher.revertMode = 'conflict';
+    const cookie = harness.cookies.get('Rikkanary') ?? '';
+    await initiate(cookie);
+    await runRollbackWorker();
+    const conflicted = await latestRollback();
+    expect(conflicted?.state).toBe('conflict');
+
+    // The reviewer's resolution: A's change gone, B's comment kept.
+    const resolvedHead = 'b'.repeat(40);
+    await harness.publisher.updateBranch('acme/widgets', conflicted!.branch!, resolvedHead);
+    harness.publisher.setHead(
+      resolvedHead,
+      {
+        'login.tsx': 'enabled=false # keep operational note\nreadme.md\n',
+        'readme.md': 'r2\n',
+        'later.ts': 'later1\n',
+      },
+      [
+        entry('login.tsx', 'resolved', '100644'),
+        entry('readme.md', 'r2', '100644'),
+        entry('later.ts', 'later1', '100644'),
+      ],
+    );
+    await harness.database
+      .update(rollbackRequests)
+      .set({ updatedAt: new Date(Date.now() - 60_000) })
+      .where(eq(rollbackRequests.publicationId, harness.publicationId));
+    await runRollbackWorker();
+
+    const resolved = await latestRollback();
+    expect(resolved?.prHeadSha).toBe(resolvedHead);
+    // The automated verdict cannot prove this inline rewrite: it must say "review",
+    // not "wrong".
+    expect(resolved?.completeness).toBe('unknown');
+    expect(resolved?.missingFiles).toEqual([]);
+    expect(resolved?.conflictFiles).toEqual([]);
+
+    // A member still cannot merge; the unlocked administrator can, for this head.
+    const memberView = await rollbacks(cookie);
+    expect(memberView.data?.rollbacks[0]?.canRequestMerge).toBe(false);
+    const adminView = await rollbacks(adminCookie());
+    expect(adminView.data?.rollbacks[0]?.canRequestMerge).toBe(true);
+    const accepted = await requestRollbackMerge(adminCookie(), resolved!.id, resolvedHead);
+    expect(accepted.statusCode).toBe(202);
+
+    // The audit binds the authorised head and the administrator who authorised it.
+    const [operation] = await harness.database
+      .select()
+      .from(publicationMergeOperations)
+      .where(eq(publicationMergeOperations.publicationId, harness.publicationId));
+    expect(operation?.expectedHeadSha).toBe(resolvedHead);
+    expect(operation?.authorizedBy).toBe(harness.owners.get('sutrasky')!.id);
+    await waitFor(async () => {
+      await runMergeWorker();
+      const [merged] = await harness.database
+        .select()
+        .from(publicationMergeOperations)
+        .where(eq(publicationMergeOperations.id, operation!.id));
+      return merged?.state === 'merged';
+    });
+    expect(harness.publisher.rollbackMergeCalls.at(-1)).toMatchObject({ sha: resolvedHead });
+  });
+
+  it('reports missing evidence separately from an undecidable conflict', async () => {
+    // Two different states that must never be conflated: a readable conflict that
+    // text cannot settle (needs a person) and a read that failed entirely (the
+    // evidence is missing). Collapsing them once made an unread head look settled.
+    harness.publisher.moveTip('login.tsx', 'header-pr\nbody\nlater-line\n', 'later-edit');
+    harness.publisher.revertMode = 'conflict';
+    const cookie = harness.cookies.get('Rikkanary') ?? '';
+    await initiate(cookie);
+    await runRollbackWorker();
+    const conflicted = await latestRollback();
+    expect(conflicted?.state).toBe('conflict');
+    // Readable, undecidable: coverage is complete even though the conclusion is not.
+    expect(conflicted?.completeness).toBe('partial');
+    expect(conflicted?.evidence).toBe('complete');
+
+    const resolvedHead = 'c'.repeat(40);
+    await harness.publisher.updateBranch('acme/widgets', conflicted!.branch!, resolvedHead);
+    harness.publisher.setHead(
+      resolvedHead,
+      {
+        'login.tsx': 'header-old\nbody\nlater-line\n',
+        'readme.md': 'r2\n',
+        'later.ts': 'later1\n',
+      },
+      [
+        entry('login.tsx', 'resolved', '100644'),
+        entry('readme.md', 'r2', '100644'),
+        entry('later.ts', 'later1', '100644'),
+      ],
+    );
+    harness.publisher.unreadableRefs.add(resolvedHead);
+    await harness.database
+      .update(rollbackRequests)
+      .set({
+        updatedAt: new Date(Date.now() - 60_000),
+        completenessCheckedAt: new Date(Date.now() - 60_000),
+      })
+      .where(eq(rollbackRequests.publicationId, harness.publicationId));
+    await runRollbackWorker();
+    const missing = await latestRollback();
+    // Unreadable: the same conclusion type but explicitly degraded coverage, and the
+    // UI copy keys off `evidence` so it says the evidence is missing.
+    expect(missing?.prHeadSha).toBe(resolvedHead);
+    expect(missing?.evidence).toBe('partial');
+    expect((missing?.unverifiedFiles ?? []).length).toBeGreaterThan(0);
+    expect((await rollbacks(adminCookie())).data?.rollbacks[0]?.evidence).toBe('partial');
   });
 
   it('refuses a rollback once the PR was already rolled back', async () => {

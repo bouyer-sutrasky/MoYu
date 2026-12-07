@@ -200,8 +200,14 @@ PR 前、squash 提交、目标 tip、回滚 head 四份**内容与 Git 树条�
 - **合并由管理员复核并授权**：只有 `role = admin` 且该会话已通过管理员 Passkey 解锁的账号，
   才能对**当前完整 head** 请求合并。按钮（`canRequestMerge`）、直接 API 与后台 worker 执行
   同一规则，普通成员直接调用 API 返回 403。
-- 自动完整性结果是**审查参考**，不替代管理员判断：重叠改动是否需要、是否真的撤销了原 PR 的
-  行为，逐行计数无法证明，由管理员判断。
+- 自动完整性结果是**审查参考**，不参与授权门禁：重叠改动的行为是否真的被撤销，逐行计数无法
+  证明（同一行被先后改写时只有最后一条生效），所以文本判断只标记「需人工复核」，不阻止授权。
+  门禁是阶段四同一套：必需检查、仓库审批、GitHub 对**当前完整 head** 的可合并状态。
+- **结论与读取覆盖分开**：`completeness` 是结论（`complete`/`partial`/`unknown`），`evidence`
+  是读取覆盖（`complete`/`partial`/`missing`）。可读但无法判定的冲突是 `unknown` + `evidence:
+  complete`（需人工复核）；整次读取失败是 `unknown` + `evidence: missing`（证据缺失）。
+- **冲突记录是历史**：`conflictFiles` 表示「建立回滚分支时这些路径与后续提交重叠」，推新 head
+  后清空；它不再是合并阻断，真正的冲突门禁是 GitHub 的可合并状态。
 - 授权与 head 绑定：`publication_merge_operations.authorized_by`/`authorized_at` 记录授权管理员
   与时间，`expected_head_sha` 记录被授权的完整 head；head 变更后旧请求作废，需重新授权。
   审计含发起人、授权管理员、确认 head、GitHub 执行身份与实际合并 SHA。

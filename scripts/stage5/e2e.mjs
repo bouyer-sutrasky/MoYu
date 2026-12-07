@@ -990,6 +990,11 @@ async function main() {
         .click({ timeout: 40_000 });
       await mergePanel.getByText('已回滚').first().waitFor({ timeout: 60_000 });
       checks.rollbackCompletenessProven = (await mergePanel.innerText()).includes('已完整撤销');
+      // The conclusion and the read coverage are separate: this head was fully read.
+      await mergePanel
+        .locator('[data-evidence-summary="complete"]')
+        .waitFor({ timeout: 20_000 });
+      checks.evidenceCoverageShown = true;
       checks.adminAuthorizedRollbackMerge = true;
       const state = await fetchState();
       const call = state.mergeCalls.at(-1);
@@ -1054,6 +1059,14 @@ async function main() {
       await conflictPanel.getByRole('button', { name: '发起回滚' }).click();
       await conflictPanel.getByText('需要处理冲突').first().waitFor({ timeout: 60_000 });
       checks.conflictScenarioRendered = true;
+      // The record is historical: the gate is GitHub's mergeability plus the
+      // administrator's review, not the automated text verdict.
+      const conflictText = await conflictPanel.innerText();
+      assert(
+        conflictText.includes('GitHub') && conflictText.includes('管理员'),
+        `conflict panel does not explain the real gate: ${conflictText}`,
+      );
+      checks.conflictExplainHistorical = true;
       // Superagent assistance is offered for the conflicted branch.
       await conflictPanel
         .getByRole('button', { name: /让 Superagent 在回滚分支解决冲突/ })

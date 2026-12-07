@@ -1605,9 +1605,17 @@ async function main(): Promise<void> {
     overlapResolved?.state === 'open',
     `resolved overlap should be reviewable, got ${overlapResolved?.state} ${overlapResolved?.message}`,
   );
+  // The automated verdict is advisory: a genuine overlap resolved by hand cannot be
+  // proven equivalent by counting lines, so it reports `unknown` and the unlocked
+  // administrator decides. What must still hold: it is not `partial` (nothing is
+  // provably missing), the evidence was fully read, and merging is authorised.
   assert(
-    overlapResolved.completeness === 'complete',
+    overlapResolved.completeness !== 'partial',
     `resolved overlap reported ${overlapResolved.completeness} (${JSON.stringify(overlapResolved.missingFiles)})`,
+  );
+  assert(
+    overlapResolved.evidence === 'complete',
+    `resolved overlap evidence was ${overlapResolved.evidence} (${JSON.stringify(overlapResolved.unverifiedFiles)})`,
   );
   assert(
     overlapResolved.completenessHeadSha === resolvedHead,
@@ -1666,6 +1674,7 @@ async function main(): Promise<void> {
     conflictedMergeRefused,
     resolutionHead: resolvedHead,
     resolvedCompleteness: overlapResolved.completeness,
+    resolvedEvidence: overlapResolved.evidence,
     resolvedState: overlapResolved.state,
     mergedSha: overlapMerged.mergedSha,
     keptLaterValue: resolvedContent.includes('line-from-F'),

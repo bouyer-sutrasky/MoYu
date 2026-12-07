@@ -5,8 +5,13 @@
 --   -f packages/db/migrations/rollback/0037_rollback_merge_authorization.down.sql
 --
 -- Safety note: this column is the only record of which administrator authorised a
--- rollback merge. Dropping it while an operation is still pending would let the
--- worker execute a merge nobody authorised, so require them to be terminal.
+-- rollback merge. Dropping it while an operation is still live would let the worker
+-- execute a merge nobody authorised, so require them to be terminal.
+--
+-- `enqueued` counts as live: the operation has already been handed to GitHub's merge
+-- queue, which can complete the merge remotely after our local state has moved on.
+-- Reversing while one is queued would delete the authorisation record of a merge
+-- GitHub may still perform.
 BEGIN;
 
 DO $$
@@ -16,10 +21,10 @@ BEGIN
   SELECT count(*) INTO live
     FROM "public"."publication_merge_operations"
    WHERE kind = 'rollback'
-     AND state IN ('pending', 'merging');
+     AND state IN ('pending', 'merging', 'enqueued');
 
   IF live > 0 THEN
-    RAISE EXCEPTION 'Refusing to reverse 0037: % rollback merge operation(s) are still pending.', live;
+    RAISE EXCEPTION 'Refusing to reverse 0037: % rollback merge operation(s) are still live (pending, merging or enqueued).', live;
   END IF;
 END $$;
 

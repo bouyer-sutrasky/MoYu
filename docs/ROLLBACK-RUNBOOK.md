@@ -65,6 +65,10 @@
   管理员 Passkey 解锁的管理员**复核当前完整 head 后授权；普通成员直接调用 API 会被拒绝。
   自动完整性结果只是审查参考，最终判断由该管理员做出。授权记录发起人、管理员、确认 head、
   GitHub 执行身份与实际合并 SHA。
+- **文本核对不阻断授权**：自动判断只标记「需人工复核」；能否合入由必需检查、仓库审批、GitHub
+  对当前完整 head 的可合并状态和已解锁管理员的复核决定。`completeness`（结论）与 `evidence`
+  （读取覆盖）分开显示：可读但无法判定的冲突要人看，整次读取失败是「证据缺失」。
+- **冲突记录是历史**：推新 head 后即清空；未解决的冲突仍会由 GitHub 的可合并状态拦住。
 - **真冲突可以被解决**：同一区域被 PR 和后续提交同时改写时，没有唯一文本答案。此时只允许
   改写该**冲突区域**：合并已定下来的区域必须原样、按序保留（少一行、删掉无关行或调换顺序都
   会被判为不完整）；冲突区域内必须把原 PR 删除的行恢复回来、去掉原 PR 新增的行、保留后续新增
@@ -107,7 +111,7 @@
      -v hash="$(sha256sum packages/db/migrations/0032_rollback_requests.sql | cut -d' ' -f1)" \
      -f packages/db/migrations/rollback/0032_rollback_requests.down.sql
    ```
-   阶段 5 的回退顺序是 `0037 → 0036 → 0035 → 0034 → 0033 → 0032`，之后才是 `0031 → 0030 → 0029 …`。
+   阶段 5 的回退顺序是 `0038 → 0037 → 0036 → 0035 → 0034 → 0033 → 0032`，之后才是 `0031 → 0030 → 0029 …`。
 5. 每个 rollback 脚本都会在改动前拒绝不安全状态：
    - `0034` 拒绝仍有 `rollback_request_id` 的合并操作；
    - `0033` 拒绝仍记录回滚的发布行；
@@ -143,7 +147,7 @@
      from publication_operations
     where state in ('publishing','pending') order by updated_at;
    -- 合并：未到终态的合并操作（含回滚 PR 的合并）
-   select id, kind, pr_number, state, expected_head_sha, updated_at
+   select id, kind, pr_number, state, expected_head_sha, authorized_by, updated_at
      from publication_merge_operations
     where state in ('pending','merging','enqueued','dequeued') order by updated_at;
    -- 回滚：未创建完成或等待审查的回滚
@@ -153,6 +157,16 @@
    ```
    对每条记录用 GitHub 回读真实状态（PR 是否已合并、回滚 PR 是否已创建/关闭），再决定继续、
    关闭或标记失败；不要仅凭本地状态重建 GitHub 对象。
+
+   操作状态含义：pending 已入队、merging 正在调 GitHub、enqueued 已交给 GitHub 合并队列
+   （远端仍可能完成合并）、dequeued 已移出队列、merged/failed/superseded 是终态。回退迁移 0037
+   （删除回滚合并的授权审计字段）会拒绝 pending/merging/enqueued：处于 enqueued 时远端仍可能
+   真的合并，删除授权记录会让一次真实合并失去审计，因此字段与迁移账本都保留。
+
+   操作状态含义：`pending` 已入队、`merging` 正在调 GitHub、`enqueued` 已交给 GitHub 合并队列
+   （**远端仍可能完成合并**）、`dequeued` 已移出队列、`merged`/`failed`/`superseded` 是终态。
+   回退迁移 `0037`（删除回滚合并的授权审计字段）会拒绝 `pending`/`merging`/`enqueued`：处于
+   `enqueued` 时远端仍可能真的合并，删除授权记录会让一次真实合并失去审计，字段与迁移账本都保留。
 4. **导出关联记录**（恢复前必须完成）：
    ```bash
    pg_dump "$DATABASE_URL" \
@@ -186,5 +200,5 @@
 | `0033_rollback_projection` | 团队动态回滚投影列 | 发布行不得记录回滚 |
 | `0034_rollback_merge_link` | 合并操作关联回滚请求 | 不得存在关联的回滚合并操作 |
 
-回退顺序固定为 `0037 → 0036 → 0035 → 0034 → 0033 → 0032`，再按既有顺序回退 `0031 → 0030 → 0029 → …`。
+回退顺序固定为 `0038 → 0037 → 0036 → 0035 → 0034 → 0033 → 0032`，再按既有顺序回退 `0031 → 0030 → 0029 → …`。
 回退后重新 `pnpm db:migrate` 可原地重建，三张结构均幂等。

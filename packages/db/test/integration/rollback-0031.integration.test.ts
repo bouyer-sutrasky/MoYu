@@ -45,12 +45,17 @@ const ROLLBACK_0037 = path.join(
   ROOT,
   'packages/db/migrations/rollback/0037_rollback_merge_authorization.down.sql',
 );
+const ROLLBACK_0038 = path.join(
+  ROOT,
+  'packages/db/migrations/rollback/0038_rollback_evidence.down.sql',
+);
 const FORWARD_0035 = path.join(ROOT, 'packages/db/migrations/0035_rollback_completeness_head.sql');
 const FORWARD_0036 = path.join(ROOT, 'packages/db/migrations/0036_rollback_conflict_head.sql');
 const FORWARD_0037 = path.join(
   ROOT,
   'packages/db/migrations/0037_rollback_merge_authorization.sql',
 );
+const FORWARD_0038 = path.join(ROOT, 'packages/db/migrations/0038_rollback_evidence.sql');
 const ROLLBACK_0034 = path.join(
   ROOT,
   'packages/db/migrations/rollback/0034_rollback_merge_link.down.sql',
@@ -64,6 +69,7 @@ let hash0034 = '';
 let hash0035 = '';
 let hash0036 = '';
 let hash0037 = '';
+let hash0038 = '';
 const databases: TestDatabase[] = [];
 
 function runScript(database: TestDatabase) {
@@ -161,6 +167,9 @@ describe('0031 rollback guards the merge audit', () => {
     hash0037 = createHash('sha256')
       .update(await readFile(FORWARD_0037))
       .digest('hex');
+    hash0038 = createHash('sha256')
+      .update(await readFile(FORWARD_0038))
+      .digest('hex');
   });
 
   it('refuses while any merge operation exists', async () => {
@@ -209,7 +218,14 @@ describe('0031 rollback guards the merge audit', () => {
     const database = await createTestDatabase();
     databases.push(database);
 
-    // 0037 (merge authorisation) is newest and goes first.
+    // 0038 (measurement coverage) is newest and goes first.
+    const evidenceDown = spawnSync(
+      'psql',
+      [database.url, '-v', 'ON_ERROR_STOP=1', '-v', `hash=${hash0038}`, '-f', ROLLBACK_0038],
+      { encoding: 'utf8' },
+    );
+    expect(evidenceDown.stderr).toBe('');
+    // 0037 (merge authorisation) comes next.
     const authorizationDown = spawnSync(
       'psql',
       [database.url, '-v', 'ON_ERROR_STOP=1', '-v', `hash=${hash0037}`, '-f', ROLLBACK_0037],

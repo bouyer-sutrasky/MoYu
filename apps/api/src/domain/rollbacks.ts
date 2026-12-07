@@ -183,6 +183,7 @@ function toSummary(input: {
     completenessCheckedAt: row.completenessCheckedAt?.toISOString() ?? null,
     missingFiles: row.missingFiles ?? [],
     unverifiedFiles: row.unverifiedFiles ?? [],
+    evidence: (row.evidence as 'complete' | 'partial' | 'missing' | null) ?? null,
     conflictFiles: row.conflictFiles ?? [],
     inProgress: isActiveRollback(row.state),
     mergeOperation: input.mergeOperation
@@ -630,44 +631,50 @@ async function reviewFacts(
     };
   }
   const assessed = assessMergeEligibility({ ...facts, expectedHeadSha: detail.headSha });
-  // The reverse application must be proven for *this* head before the robot may
-  // merge. `partial` means part of the change is still there; `unknown` (or a
-  // measurement taken on a different commit) means we cannot prove anything. In
-  // both cases merging would let the team feed claim a rollback that did not
-  // happen, so it stays disabled until a fresh measurement on the reviewed head
-  // comes back complete.
+  // The automated text check is advisory only, and deliberately outside the
+  // authorisation gate: line counting cannot prove that a resolved conflict
+  // restores the original behaviour (a shell honours only the last assignment), so
+  // it sometimes rejects a correct resolution. What gates a rollback merge is the
+  // same thing that gates every other merge -- required checks, repository
+  // approvals and GitHub's own mergeability for the exact head -- plus a
+  // passkey-unlocked administrator deciding whether the reverse application is
+  // right. We still tell the administrator what the check could not establish.
   const measuredHead = row.completenessHeadSha;
   const measurementCurrent = measuredHead !== null && measuredHead === detail.headSha;
-  const unresolvedConflicts = (row.conflictFiles ?? []).length > 0;
-  if (unresolvedConflicts) {
+  const evidence = (row.evidence as 'complete' | 'partial' | 'missing' | null) ?? null;
+  if (!measurementCurrent || row.completeness !== 'complete' || evidence === 'missing') {
     assessed.eligibility = {
       ...assessed.eligibility,
-      eligible: false,
       reasons: [
         ...assessed.eligibility.reasons,
         {
           code: 'rollback_incomplete',
           message:
-            '需要处理冲突：请先由 Superagent 或成员在回滚分支解决冲突，并推送新的 head 后再审查合并。',
+            evidence === 'missing'
+              ? '自动核对没有读到证据（整次读取失败），结果仅供参考；请管理员直接审查这个 head。'
+              : !measurementCurrent
+                ? '自动核对尚未针对这个 head 运行；请管理员直接审查这个 head。'
+                : row.completeness === 'partial'
+                  ? '自动核对不完全支持「已撤销」（部分文件未能按原样恢复），仅供参考；请管理员审查这个 head。'
+                  : evidence === 'partial'
+                    ? '自动核对只读到了部分文件，结论不完整，仅供参考；请管理员审查这个 head。'
+                    : '自动核对无法判定这个解冲突解法是否等价（仅供参考）；请管理员审查这个 head。',
         },
       ],
     };
   }
-  if (!measurementCurrent || row.completeness !== 'complete') {
-    // Advisory only: merging a rollback is an administrator decision, and the
-    // automated check cannot prove behavioural equivalence. This text tells the
-    // reviewing administrator what the check could not establish.
+  if ((row.conflictFiles ?? []).length > 0) {
+    // Historical, not a gate: these paths overlapped later commits when the branch
+    // was built. GitHub's mergeability decides whether the current head still
+    // conflicts; this note only explains why the branch looks unusual.
     assessed.eligibility = {
       ...assessed.eligibility,
       reasons: [
         ...assessed.eligibility.reasons,
         {
           code: 'rollback_incomplete',
-          message: !measurementCurrent
-            ? '自动核对尚未针对这个 head 运行；请管理员复核后再决定。'
-            : row.completeness === 'partial'
-              ? '自动核对未能完整证明已撤销（部分文件仍未恢复）；请管理员复核后再决定。'
-              : '这个 head 的撤销完整性未被自动证实；请管理员复核后再决定。',
+          message:
+            '这个回滚分支在建立时与后续改动重叠（历史记录）；当前 head 是否可合入由 GitHub 的可合并状态决定。',
         },
       ],
     };
@@ -704,13 +711,11 @@ async function reviewFacts(
     // Merging a rollback is an administrator decision, not a member one: the
     // reverse application's behavioural effect cannot be proven automatically, so a
     // passkey-unlocked administrator reviews this exact head and authorises it. The
-    // automated completeness result is advisory input to that review. The button,
-    // the direct API and the worker all enforce the same rule.
+    // automated completeness result is advisory input to that review and never part
+    // of the gate. The button, the direct API and the worker all enforce one rule.
     canRequestMerge:
       adminUnlocked &&
       assessed.eligibility.eligible &&
-      // An unresolved conflict still hard-stops: the branch knowingly needs help.
-      !unresolvedConflicts &&
       !live &&
       !row.mergedSha &&
       row.state !== 'closed' &&
@@ -788,6 +793,8 @@ async function markRollback(
     completenessCheckedAt: Date | null;
     missingFiles: string[];
     unverifiedFiles: string[];
+    /** `complete` | `partial` | `missing`: how much the last read covered. */
+    evidence: string | null;
     conflictFiles: string[];
     /** The head a conflict was first observed at; null once no conflict stands. */
     conflictHeadSha: string | null;
@@ -931,11 +938,13 @@ async function createRollback(
       completeness: 'complete' | 'partial' | 'unknown';
       missingFiles: string[];
       unverifiedFiles: string[];
+      evidence: 'complete' | 'partial' | 'missing';
       headSha: string;
     } = {
       completeness: 'unknown',
       missingFiles: [],
       unverifiedFiles: [],
+      evidence: 'missing',
       headSha: adopted.headSha,
     };
     if (adopted.headSha) {
@@ -952,6 +961,7 @@ async function createRollback(
           completeness: 'unknown',
           missingFiles: [],
           unverifiedFiles: [],
+          evidence: 'missing',
           headSha: adopted.headSha,
         };
       }
@@ -967,6 +977,7 @@ async function createRollback(
       completenessHeadSha: adoptedCompleteness.headSha,
       missingFiles: adoptedCompleteness.missingFiles,
       unverifiedFiles: adoptedCompleteness.unverifiedFiles,
+      evidence: adoptedCompleteness.evidence,
       response: { revert: 'adopted', completeness: adoptedCompleteness.completeness },
     });
     logger.info(
@@ -1004,11 +1015,13 @@ async function createRollback(
     completeness: 'complete' | 'partial' | 'unknown';
     missingFiles: string[];
     unverifiedFiles: string[];
+    evidence: 'complete' | 'partial' | 'missing';
     headSha: string;
   } = {
     completeness: 'unknown',
     missingFiles: [],
     unverifiedFiles: [],
+    evidence: 'missing',
     headSha: created.headSha,
   };
   if (created.headSha) {
@@ -1025,6 +1038,7 @@ async function createRollback(
         completeness: 'unknown',
         missingFiles: [],
         unverifiedFiles: [],
+        evidence: 'missing',
         headSha: created.headSha,
       };
     }
@@ -1041,6 +1055,7 @@ async function createRollback(
     completenessHeadSha: cleanCompleteness.headSha,
     missingFiles: cleanCompleteness.missingFiles,
     unverifiedFiles: cleanCompleteness.unverifiedFiles,
+    evidence: cleanCompleteness.evidence,
     response: {
       revert: 'github',
       headRefName: created.headRefName ?? expectedBranch,
@@ -1105,12 +1120,15 @@ async function measureCompleteness(
   completeness: 'complete' | 'partial' | 'unknown';
   missingFiles: string[];
   unverifiedFiles: string[];
+  /** `missing` means the whole measurement could not run, not that a file is absent. */
+  evidence: 'complete' | 'partial' | 'missing';
   headSha: string;
 }> {
   const unreadable = {
     completeness: 'unknown' as const,
     missingFiles: [],
     unverifiedFiles: [],
+    evidence: 'missing' as const,
     headSha: rollbackHeadSha,
   };
   const squash = await publisher.getCommit(repository.fullName, row.sourceMergedSha);
@@ -1254,6 +1272,8 @@ async function recordCreatedPullRequest(
     conflictFiles?: string[];
     missingFiles?: string[];
     unverifiedFiles?: string[];
+    /** `complete` | `partial` | `missing`: coverage of the measurement just taken. */
+    evidence?: string | null;
     completeness?: string;
     /** The head the measurement belongs to; required whenever completeness is set. */
     completenessHeadSha?: string;
@@ -1279,6 +1299,7 @@ async function recordCreatedPullRequest(
           : null,
       missingFiles: input.missingFiles ?? [],
       unverifiedFiles: input.unverifiedFiles ?? [],
+      evidence: input.evidence ?? null,
       completeness: input.completeness ?? 'unknown',
       // The measurement only counts for the head it was taken on. An `unknown`
       // result is still bound: it proves we looked at this head and could not
@@ -1467,6 +1488,8 @@ async function createConflictBranch(
     },
     conflictFiles: merged.conflicts.map((conflict) => conflict.path),
     missingFiles: completeness.missingFiles,
+    unverifiedFiles: completeness.unverifiedFiles,
+    evidence: completeness.evidence,
     completeness: completeness.completeness,
   });
   // The conflict is the member-visible state until the branch is corrected.
@@ -1554,38 +1577,33 @@ async function reconcileOpenRollback(
       patch.completenessCheckedAt = new Date();
       patch.missingFiles = measured.missingFiles;
       patch.unverifiedFiles = measured.unverifiedFiles;
-      // A conflict only clears on a head that differs from the one the conflict
-      // was observed at, and only once that head measures complete.
-      //
-      // Comparing with `conflictHeadSha` (not with the previously stored head)
-      // matters: if the first read of a resolution head fails, that head is stored
-      // as `unknown`. A later successful retry sees `headMoved === false`, so a
-      // head-movement test would keep the conflict forever even though the very
-      // same head now proves a complete restore.
+      patch.evidence = measured.evidence;
+      // A conflict is a *historical* observation: "when we tried the reverse
+      // application at head X, these paths overlapped later commits". It is not a
+      // judgement about the current head, and it must not gate merging -- the real
+      // conflict gate is GitHub's mergeability, read fresh for the head an
+      // administrator authorises. So a new head simply clears the record; whether
+      // the resolution is right is the administrator's review, and the automated
+      // verdict stays advisory.
       const conflictedAt = row.conflictHeadSha ?? null;
       const headIsNewer = conflictedAt === null || conflictedAt !== detail.headSha;
-      // A new head that is not provably wrong clears the conflict: the branch no
-      // longer needs help. `unknown` is the expected result for a genuine overlap
-      // (line counting cannot prove behaviour), and the administrator decides
-      // whether to authorise. Two cases keep the conflict: `partial` (work is
-      // still missing) and an unreadable head (`unverifiedFiles`, we could not
-      // look at all).
-      const readable =
-        measured.completeness === 'complete' || measured.unverifiedFiles.length === 0;
-      if (measured.completeness !== 'partial' && readable && headIsNewer) {
+      if (headIsNewer) {
         patch.conflictFiles = [];
         patch.conflictHeadSha = null;
         // The conflict message described a state that no longer holds.
         if (row.state === 'conflict') patch.message = null;
       }
     } catch (error) {
-      // Could not measure: bind the head anyway and refuse merging until proven.
+      // Could not measure: bind the head and record that no evidence was read. The
+      // result is advisory, so this does not by itself block an administrator.
       patch.completeness = 'unknown';
       patch.completenessHeadSha = detail.headSha;
       patch.completenessCheckedAt = new Date();
       patch.missingFiles = [];
       patch.unverifiedFiles = [];
-      patch.message = `无法复核回滚完整性，合并保持禁用：${rollbackError(error)}`;
+      // The call itself failed, so nothing was read at all.
+      patch.evidence = 'missing';
+      patch.message = `无法完成自动核对（证据缺失，仅供参考）：${rollbackError(error)}`;
     }
   }
   if (detail.state === 'merged') {
