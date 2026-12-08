@@ -380,8 +380,11 @@ export async function bindOrganizationRepository(
         .set({ organizationId: null, pendingOrganizationId: null, updatedAt: new Date() })
         .where(eq(repositories.id, repositoryId));
       const detail = error instanceof Error ? error.message.slice(0, 300) : String(error);
+      // The preflight already passed, so the old instance may have been stopped
+      // and re-prepared with the broker boundary. Say that plainly instead of
+      // implying it is still running, and keep member access closed.
       throw ApiProblem.conflict(
-        `共享仓库切换失败，成员访问保持关闭，原个人实例不会自动恢复共享模式：${detail}`,
+        `共享仓库切换未完成：实例已按共享凭据重新准备，但机器人凭据未确认，成员访问保持关闭。修复后可重试绑定：${detail}`,
       );
     }
   }
