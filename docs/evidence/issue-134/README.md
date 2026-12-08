@@ -73,8 +73,9 @@ chmod -R a+rX /opt/moyu-m6c/artifacts/superagent-db558b72cc81/node_modules
 
 `integrations/superagent/build-patched.sh` 也补了发布时的
 `chmod -R a+rX "$OUT"`，避免下一次从 0700 的源 checkout 复制依赖时回归。修改后
-目标 runtime 重新启动，`/bridge/v1/mode` 返回
-`{"sharedRepository":true}` HTTP 200。
+目标 runtime 重新启动，日志不再出现新的插件导入错误，`/bridge/v1/mode` 返回
+`{"sharedRepository":true}` HTTP 200。该端点只确认 runtime 接受共享模式请求，
+不代表 GitHub App broker 凭据已就绪；共享切换仍会在 supervisor 处被拒绝。
 
 ### 3. 管理员重新绑定尝试
 
