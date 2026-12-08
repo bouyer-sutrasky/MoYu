@@ -1,7 +1,7 @@
 # Issue #135 真实运行时验证：待确认态、`⋯` 菜单、重新打开与审批
 
 本目录记录 #135 的验收证据。Before 为 `main` 的 `db558b7` 构建（平台旧版 + 运行时补丁
-0001–0033），After 为本分支 `27343fe`（运行时补丁 0001–0034）构建。两边都在同一台宿主机
+0001–0033），After 为本分支（PR head `e0ef211`，运行时补丁 0001–0034）构建。两边都在同一台宿主机
 的隔离 M5-B 矩阵栈里运行：真实 PostgreSQL、真实 dsh-superagent Runtime、真实平台 API、
 dispatcher 与 Playwright Chromium；模型使用回环测试 provider（`local-test`），只用于让
 worker 的回合确定性地请求一次审批并报告 ready，界面、状态、投递和审计都走真实运行时与
@@ -10,7 +10,7 @@ API，不是 mock 页面或静态状态。
 ## After 运行
 
 - 证据目录：`run-20261208T110900Z/`
-- 平台 revision：`27343fe`（本分支）
+- 平台 revision：PR head `e0ef211`（本分支；证据运行使用的是同一运行时代码，`e0ef211` 只调整了一条回归测试的调用计数）
 - 运行时：`/root/src/upstream/m5b-review-final3`，入口 `lib/index.js` SHA-256
   `a3441f42437a0a1ce1403caf9c9d682a5077a8f1d830e0af7f261dee47fa6c3b`
 - 数据库：隔离 PostgreSQL 55435 的 `m5b_matrix`
