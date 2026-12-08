@@ -349,6 +349,7 @@ describe('organisation workspace, binding and private-data isolation', () => {
       .returning();
     supervisorCalls = [];
     supervisorPreflightCalls = 0;
+    modeCalls = [];
     supervisorPreflightFailure = {
       status: 409,
       code: 'shared_binding_preflight_failed',
@@ -371,6 +372,9 @@ describe('organisation workspace, binding and private-data isolation', () => {
       expect(row?.pendingOrganizationId).toBeNull();
       expect(supervisorCalls.some((call) => call.endsWith('/github/switch'))).toBe(false);
       expect(supervisorPreflightCalls).toBe(1);
+      // The old Runtime keeps its personal mode: latching shared mode used to
+      // happen before this preflight and survived the database rollback.
+      expect(modeCalls).toEqual([]);
     } finally {
       supervisorPreflightFailure = null;
       await removeBoundTestRepository(repository!.id);
@@ -398,6 +402,7 @@ describe('organisation workspace, binding and private-data isolation', () => {
       releaseSwitch = resolve;
     });
     supervisorStatusPending = false;
+    modeCalls = [];
     try {
       const pending = bind('sutrasky', 'acme/held-binding');
 
@@ -419,6 +424,9 @@ describe('organisation workspace, binding and private-data isolation', () => {
       }
       expect(observed?.pendingOrganizationId).toBe(harness.organizationId);
       expect(observed?.organizationId).toBeNull();
+      // Member access is still closed because the column that grants it is not
+      // written, and the Runtime has not been latched shared either.
+      expect(modeCalls).toEqual([]);
 
       const concurrentMemberRepositories = (
         envelope((await listRepositories('IceLindesy666')).json()) as {
@@ -467,9 +475,13 @@ describe('organisation workspace, binding and private-data isolation', () => {
       .returning();
     // The runtime never reports the broker credentials as current.
     supervisorStatusPending = true;
+    modeCalls = [];
     try {
       const response = await bind('sutrasky', 'acme/unconfirmed');
       expect(response.statusCode).toBe(409);
+      // The Runtime is never asked to latch shared mode when the handshake
+      // fails, so the surviving runtime keeps its personal credentials.
+      expect(modeCalls).toEqual([]);
       const [row] = await harness.database
         .select()
         .from(repositories)
