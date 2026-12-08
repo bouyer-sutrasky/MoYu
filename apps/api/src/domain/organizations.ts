@@ -297,10 +297,12 @@ export async function bindOrganizationRepository(
           .update(repositories)
           .set({ organizationId: null, updatedAt: new Date() })
           .where(eq(repositories.id, boundRepositoryId));
+        const detail = error instanceof Error ? error.message.slice(0, 300) : String(error);
+        const identityHint = detail.includes('pinned low-privilege')
+          ? '（部署实例清单缺少该仓库固定的低权 runtimeUid/runtimeGid）'
+          : '';
         throw ApiProblem.conflict(
-          `共享仓库已停止旧实例，但无法确认机器人凭据，成员访问保持关闭：${
-            error instanceof Error ? error.message.slice(0, 300) : String(error)
-          }`,
+          `共享仓库已停止旧实例，但无法确认机器人凭据，成员访问保持关闭${identityHint}：${detail}`,
         );
       }
     }
