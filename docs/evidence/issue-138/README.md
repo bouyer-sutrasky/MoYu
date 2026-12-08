@@ -11,7 +11,10 @@
 | 阶段 | 修订 | 说明 |
 | --- | --- | --- |
 | Before | `b40bf03ffe21f5437b7c8cf05fc8b72ca516e928` | `main`，Issue #137 合并后的基线 |
-| After | `fe7e0b7bfcb5626f3c67027d1573b1d66365b008` | 本 Issue 的实现提交（证据随后以文档提交追加） |
+| After | `ebefefe41799625af3d692710bfbffd66a24a394` | PR #139 修订后的实现提交（随文档提交记录） |
+
+Before 采集目录为 `before-20261208T150623Z`，After 采集目录为
+`after-20261208T173324Z`。Before 修订 `b40bf03` 未变，仍可直接对照。
 
 ## 隔离验收栈
 
@@ -33,7 +36,7 @@ cd /root/src/work-menu-git-clone-b4f8496331c3
 pnpm build
 M5B_MATRIX_UPSTREAM_BUILD=/root/src/upstream/m5b-admission-build21 \
 M5B_MATRIX_PG_PORT=55435 bash scripts/m5b/matrix/stack.sh up
-M5B_PHASE=after M5B_REVISION=fe7e0b7bfcb5626f3c67027d1573b1d66365b008 \
+M5B_PHASE=after M5B_REVISION=ebefefe41799625af3d692710bfbffd66a24a394 \
   node scripts/e2e-issue-138.mjs
 bash scripts/m5b/matrix/stack.sh down
 ```
@@ -43,7 +46,7 @@ bash scripts/m5b/matrix/stack.sh down
 
 ## 结果
 
-| 检查 | Before（b40bf03） | After（fe7e0b7） |
+| 检查 | Before（b40bf03） | After（ebefefe） |
 | --- | --- | --- |
 | 会话行内的菜单触发按钮 | 0 | 1（每行对应一个任务） |
 | 会话标题区的菜单触发按钮 | 1 | 0 |
@@ -52,15 +55,26 @@ bash scripts/m5b/matrix/stack.sh down
 | 菜单完整落在视口内 | 是 | 是 |
 | 菜单项 | 查看任务详情 / 标记完成 / 重新打开 | 同左 |
 | 非当前会话行菜单打开详情 | 不适用 | 选中该行会话并打开其详情 |
+| 菜单中心点命中的元素 | 不适用 | 菜单项自身（4 个视口/主题组合全部命中） |
+| 手机端真实点击菜单项后操作对应会话 | 不适用 | 是：`otherMenuHitTest=true`、`detailsForOtherRow=true` |
+| 打开后焦点落点 | 不适用 | 首个可用 `menuitem` |
+| Escape 后焦点归还 `⋯` | 不适用 | `data-testid=task-actions-menu`，`aria-expanded=false` |
 | 视口/主题 | 1440×900、390×844；浅色、深色 | 同左 |
+
+手机端层级修订：菜单原本 `z-index: 30`，与手机侧栏遮罩同层且低于侧栏抽屉（40），
+菜单被抽屉覆盖、点击被拦截；现在行内菜单使用 `menuPortaled` 的 `z-index: 45`，
+高于抽屉（40）与遮罩（30），仍低于模态对话框（50）。`checks.json` 的
+`menuHitTest` 用 `elementFromPoint` 断言菜单中心点命中的是菜单项本身，而不是几何
+上没有重叠就判定通过。
 
 截图：
 
 - Before：`before-session-row-{desktop,mobile}-{light,dark}.png`（行内无 `⋯`）、
   `before-header-menu-open-{desktop,mobile}-{light,dark}.png`（基线菜单位置）。
 - After：`after-session-row-{desktop,mobile}-{light,dark}.png`（行右端 `⋯`）、
-  `after-row-menu-open-{desktop,mobile}-{light,dark}.png`（行锚定菜单）、
-  `after-row-menu-details-desktop-{light,dark}.png`（对非当前行打开详情）。
+  `after-row-menu-open-{desktop,mobile}-{light,dark}.png`（行锚定菜单，含手机端浮于
+  抽屉之上）、`after-row-menu-details-{desktop,mobile}-{light,dark}.png`（对非当前行
+  真实点击菜单项后打开详情）。
 
 ## 代码检查
 
@@ -73,17 +87,27 @@ pnpm --filter @moyu/api typecheck           通过
 pnpm test                                   通过（74 个 node:test 子测试 + 各包 vitest）
 pnpm --filter @moyu/supervisor exec vitest run test/git-cache.test.ts test/provision.test.ts test/server-wake.test.ts
                                             通过（26 个测试）
-TEST_DATABASE_ADMIN_URL=postgres://moyu@127.0.0.1:55434/postgres \
-  pnpm --filter @moyu/api exec vitest run test/integration/organizations.integration.test.ts
-                                            通过（11 个测试）
+pnpm --filter @moyu/supervisor exec vitest run test/shared-switch.test.ts
+                                            通过（真实 socket 连通性预检）
+pnpm test:integration                       通过（db 81、api 297、dispatcher 134、
+                                            supervisor 4；1 个既有 skip）
 ```
 
 `git-cache` 新增测试用伪 `setpriv` 脚本执行真实 `git`，断言身份切换分支的每个子进程
 命令都是 `setpriv … -- git <args>`，并实际覆盖首次 `clone` 与后续 `fetch`。
 `provision` 新增测试断言 broker 配置缺失时预检以
-`shared_binding_preflight_failed`/409 拒绝，且配置有效时通过。`server-wake` 断言
-Supervisor 原样返回该结构化错误码；API 集成测试断言该失败不会把仓库留在组织关联下，
-响应明确说明原实例未被停止。
+`shared_binding_preflight_failed`/409 拒绝，配置有效时通过，并覆盖“socket 文件仍在、
+broker 已退出”的残留场景：预检实际拨号连接，因此该场景在停止旧实例前就失败。
+`shared-switch.test.ts` 用真实进程与真实残留 socket 断言 `switchGithubCredentials`
+拒绝时不产生任何实例状态更新、旧进程仍存活。`server-wake` 断言 Supervisor 暴露
+只读 `/github/preflight` 并原样返回该结构化错误码。
+
+API 集成测试覆盖三条绑定路径：预检失败时数据库不写入 `organization_id` 或
+`pending_organization_id`、且 Supervisor 从未收到 `github/switch`；切换被挂起期间并发
+成员读取仍看不到该仓库（列表不返回、运行时接口 404），确认后才写入
+`organization_id`；握手始终不确认时绑定返回 409、两个列都为空、成员访问保持关闭。
+`0041` 迁移新增 `repositories.pending_organization_id`，成员访问只由
+`organization_id` 推导，因此切换全程（含失败回滚）都不会提前开放。
 
 ## 未验证项与限制
 
@@ -91,7 +115,8 @@ Supervisor 原样返回该结构化错误码；API 集成测试断言该失败�
   站点或生产数据。
 - 本机没有可用的 GitHub App broker（无独立 broker uid、socket、私钥与 App
   installation），因此没有执行真实的组织共享仓库绑定闭环；Issue 第 3 项的验收由
-  Supervisor 预检测试、结构错误码测试和 API 集成测试覆盖。生产绑定仍需在补齐
-  `GITHUB_APP_BROKER_*` 后由管理员按 `docs/M6-C-RUNBOOK.md` 重试。
+  Supervisor 预检（含真实 socket 连通性）、结构错误码测试和 API 集成测试覆盖。
+  生产绑定仍需在补齐 `GITHUB_APP_BROKER_*` 后由管理员按 `docs/M6-C-RUNBOOK.md`
+  重试，本轮仍未真实验证 broker 签发 token 的端到端路径。
 - 浏览器证据使用 headless Chromium；未使用真实设备，也没有把自动化结果表述为真机
   验收。

@@ -100,6 +100,16 @@ export function buildSupervisorServer(options: {
    * Repository-level retry of the reusable Git copy. It only names a repository;
    * the supervisor owns the path, remote, credential identity and timeout.
    */
+  /**
+   * Read-only validation of the target shared configuration for a repository
+   * that is still personal. The platform calls it before recording a binding.
+   */
+  app.post('/control/v1/instances/:repositoryId/github/preflight', async (request) => {
+    const repositoryId = repositoryIdOf(request);
+    await manager.sharedSwitchPreflight(repositoryId);
+    return { data: { ok: true } };
+  });
+
   app.post('/control/v1/instances/:repositoryId/github/switch', async (request) => {
     const repositoryId = repositoryIdOf(request);
     const instance = await manager.switchGithubCredentials(repositoryId);

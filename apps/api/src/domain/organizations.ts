@@ -1,4 +1,4 @@
-import { and, eq, inArray, sql } from 'drizzle-orm';
+import { and, eq, inArray, or, sql } from 'drizzle-orm';
 
 import type {
   OrganizationData,
@@ -26,7 +26,7 @@ import { readOrganizationRepositoryBinding } from '../github/repositories';
 import { decodeCursorValue, encodeCursorValue } from '../lib/cursor';
 import { ApiProblem } from '../lib/errors';
 import { resolveBridgeCredentials } from '../runtime/bridge';
-import { createSupervisorClient, SupervisorRequestError } from '../runtime/supervisor';
+import { createSupervisorClient } from '../runtime/supervisor';
 import { ensureConfiguredRepository } from './repositories';
 
 const ACTIVITY_PAGE_DEFAULT = 30;
@@ -169,8 +169,36 @@ export async function bindOrganizationRepository(
   }
 
   const binding = await readOrganizationRepositoryBinding(config, fullName);
+  const supervisor = createSupervisorClient(config);
   let boundRepositoryId: string | null = null;
-  let switchedFromPersonal = false;
+  let switchPending = false;
+
+  // Preflight the shared configuration before writing anything: the supervisor
+  // verifies the pinned identity and a live broker for this target while the
+  // repository is still personal. A refusal therefore leaves the row, member
+  // access and the running personal instance untouched.
+  const preflightTarget = await database
+    .select()
+    .from(repositories)
+    .where(eq(repositories.fullName, binding.fullName))
+    .limit(1);
+  const preflightRow = preflightTarget[0];
+  if (
+    supervisor &&
+    preflightRow &&
+    preflightRow.organizationId === null &&
+    preflightRow.ownerId === auth.owner.id &&
+    preflightRow.deletionState === 'none'
+  ) {
+    try {
+      await supervisor.sharedSwitchPreflight(preflightRow.id);
+    } catch (error) {
+      const detail = error instanceof Error ? error.message.slice(0, 300) : String(error);
+      throw ApiProblem.conflict(
+        `共享仓库绑定未开始：Supervisor 未通过 GitHub App broker 预检，原实例未被停止，成员访问保持关闭。请管理员补齐部署配置后重试：${detail}`,
+      );
+    }
+  }
 
   await database.transaction(async (transaction) => {
     const [locked] = await transaction
@@ -195,7 +223,10 @@ export async function bindOrganizationRepository(
       .from(repositories)
       .where(
         and(
-          eq(repositories.organizationId, organizationId),
+          or(
+            eq(repositories.organizationId, organizationId),
+            eq(repositories.pendingOrganizationId, organizationId),
+          ),
           sql`${repositories.fullName} <> ${binding.fullName}`,
           sql`${repositories.deletionState} <> 'removed'`,
         ),
@@ -220,6 +251,9 @@ export async function bindOrganizationRepository(
       if (existing.organizationId && existing.organizationId !== organizationId) {
         throw ApiProblem.conflict('该仓库已绑定到另一个组织');
       }
+      if (existing.pendingOrganizationId && existing.pendingOrganizationId !== organizationId) {
+        throw ApiProblem.conflict('该仓库正在绑定到另一个组织');
+      }
       if (existing.organizationId === null && existing.ownerId !== auth.owner.id) {
         throw ApiProblem.conflict('该仓库已属于另一个个人账号，不能直接改为组织仓库');
       }
@@ -229,18 +263,50 @@ export async function bindOrganizationRepository(
       ) {
         throw ApiProblem.conflict('仓库名对应的 GitHub 数字 ID 与本地记录不一致');
       }
-      await confirmRuntimeSharedMode(config, existing);
       boundRepositoryId = existing.id;
-      switchedFromPersonal = existing.organizationId === null;
-      await transaction
-        .update(repositories)
-        .set({
-          organizationId,
-          githubRepositoryId: binding.githubRepositoryId,
-          defaultBranch: binding.defaultBranch,
-          updatedAt: new Date(),
-        })
-        .where(eq(repositories.id, existing.id));
+      if (existing.organizationId === null) {
+        if (supervisor) {
+          // Keep `organizationId` null until the broker handshake is confirmed.
+          // Members derive access from that column, so the switch cannot open
+          // member access early even while the runtime is being replaced.
+          switchPending = true;
+          await transaction
+            .update(repositories)
+            .set({
+              pendingOrganizationId: organizationId,
+              githubRepositoryId: binding.githubRepositoryId,
+              defaultBranch: binding.defaultBranch,
+              updatedAt: new Date(),
+            })
+            .where(eq(repositories.id, existing.id));
+        } else {
+          // The bounded single-runtime path has no supervisor to switch; latch
+          // the runtime's shared mode, and only then open member access.
+          await confirmRuntimeSharedMode(config, existing);
+          await transaction
+            .update(repositories)
+            .set({
+              organizationId,
+              pendingOrganizationId: null,
+              githubRepositoryId: binding.githubRepositoryId,
+              defaultBranch: binding.defaultBranch,
+              updatedAt: new Date(),
+            })
+            .where(eq(repositories.id, existing.id));
+        }
+      } else {
+        // Already shared: keep member access, refresh the GitHub identity.
+        await confirmRuntimeSharedMode(config, existing);
+        await transaction
+          .update(repositories)
+          .set({
+            pendingOrganizationId: null,
+            githubRepositoryId: binding.githubRepositoryId,
+            defaultBranch: binding.defaultBranch,
+            updatedAt: new Date(),
+          })
+          .where(eq(repositories.id, existing.id));
+      }
     } else {
       // No Runtime row exists yet, so shared mode cannot be confirmed. Create a
       // provisioning row without the organisation binding; a later bind after
@@ -248,6 +314,7 @@ export async function bindOrganizationRepository(
       await transaction.insert(repositories).values({
         ownerId: auth.owner.id,
         organizationId: null,
+        pendingOrganizationId: null,
         fullName: binding.fullName,
         githubRepositoryId: binding.githubRepositoryId,
         defaultBranch: binding.defaultBranch,
@@ -273,50 +340,49 @@ export async function bindOrganizationRepository(
   }
 
   // A live personal instance must stop and re-provision before the first shared
-  // task is allowed to run; publishing stays closed until the broker handshake
-  // succeeds. Without a supervisor the bounded single-runtime path is unchanged.
-  if (switchedFromPersonal && boundRepositoryId) {
-    const supervisor = createSupervisorClient(config);
-    if (supervisor) {
-      try {
-        await supervisor.switchGithubCredentials(boundRepositoryId);
-        let ready = false;
-        for (let attempt = 0; attempt < 60; attempt += 1) {
-          const status = await supervisor.githubCredentialStatus(boundRepositoryId);
-          if (status.current) {
-            ready = true;
-            break;
-          }
-          await new Promise((resolve) => setTimeout(resolve, 500));
+  // task is allowed to run. Member access stays closed (`organizationId` null)
+  // until the broker handshake and the Runtime's own shared-mode acknowledgement
+  // both succeed; only then is the binding confirmed.
+  if (switchPending && boundRepositoryId && supervisor) {
+    const repositoryId = boundRepositoryId;
+    try {
+      await supervisor.switchGithubCredentials(repositoryId);
+      const deadline = Date.now() + config.sharedBindingConfirmTimeoutMs;
+      let ready = false;
+      while (Date.now() < deadline) {
+        const status = await supervisor.githubCredentialStatus(repositoryId);
+        if (status.current) {
+          ready = true;
+          break;
         }
-        if (!ready) {
-          throw new Error('Runtime 在等待时间内未确认机器人凭据');
-        }
-      } catch (error) {
-        // The binding is not usable unless the runtime actually runs shared, so
-        // roll the organisation association back. A preflight refusal happens
-        // before the supervisor stops anything, so the original instance is
-        // still running and the administrator can fix the deployment first.
-        const preflightRefusal =
-          error instanceof SupervisorRequestError &&
-          error.code === 'shared_binding_preflight_failed';
-        await database
-          .update(repositories)
-          .set({ organizationId: null, updatedAt: new Date() })
-          .where(eq(repositories.id, boundRepositoryId));
-        const detail = error instanceof Error ? error.message.slice(0, 300) : String(error);
-        if (preflightRefusal) {
-          throw ApiProblem.conflict(
-            `共享仓库绑定未开始：Supervisor 缺少有效的 GitHub App broker 配置，原实例未被停止。请管理员补齐 GITHUB_APP_BROKER_UID 等部署配置后重试：${detail}`,
-          );
-        }
-        const identityHint = detail.includes('pinned low-privilege')
-          ? '（部署实例清单缺少该仓库固定的低权 runtimeUid/runtimeGid）'
-          : '';
-        throw ApiProblem.conflict(
-          `共享仓库已停止旧实例，但无法确认机器人凭据，成员访问保持关闭${identityHint}：${detail}`,
-        );
+        await new Promise((resolve) => setTimeout(resolve, config.sharedBindingPollIntervalMs));
       }
+      if (!ready) {
+        throw new Error('Runtime 在等待时间内未确认机器人凭据');
+      }
+      const [current] = await database
+        .select()
+        .from(repositories)
+        .where(eq(repositories.id, repositoryId))
+        .limit(1);
+      if (!current) throw new Error('Repository row disappeared during binding');
+      await confirmRuntimeSharedMode(config, current);
+      await database
+        .update(repositories)
+        .set({ organizationId, pendingOrganizationId: null, updatedAt: new Date() })
+        .where(eq(repositories.id, repositoryId));
+    } catch (error) {
+      // The binding never opened member access; drop the pending marker so a
+      // retry starts from a clean state. Roll the organisation identity back
+      // only when this attempt is the one that wrote it.
+      await database
+        .update(repositories)
+        .set({ organizationId: null, pendingOrganizationId: null, updatedAt: new Date() })
+        .where(eq(repositories.id, repositoryId));
+      const detail = error instanceof Error ? error.message.slice(0, 300) : String(error);
+      throw ApiProblem.conflict(
+        `共享仓库切换失败，成员访问保持关闭，原个人实例不会自动恢复共享模式：${detail}`,
+      );
     }
   }
 

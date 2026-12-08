@@ -213,20 +213,83 @@ export async function main() {
             .split('\n')
             .map((line) => line.trim())
             .filter(Boolean);
+
+          // The menu is portaled to <body>; on mobile the sidebar drawer and
+          // its scrim must still sit below it. Ask the browser which element is
+          // actually at the menu's centre instead of trusting the rectangles.
+          const hit = await menu.evaluate((element) => {
+            const rect = element.getBoundingClientRect();
+            const target = document.elementFromPoint(
+              rect.x + rect.width / 2,
+              rect.y + rect.height / 2,
+            );
+            return {
+              insideMenu: Boolean(target && element.contains(target)),
+              targetTag: target?.tagName ?? null,
+              targetClass: typeof target?.className === 'string' ? target.className : null,
+            };
+          });
+          viewportChecks.menuHitTest = hit;
+          if (!hit.insideMenu) {
+            throw new Error(`after: the menu is covered by another layer (${JSON.stringify(hit)})`);
+          }
+
+          // Keyboard entry: opening must move focus into the menu, and Escape
+          // must return it to the trigger.
+          const focusedAfterOpen = await page.evaluate(() => ({
+            role: document.activeElement?.getAttribute('role'),
+            testId: document.activeElement?.getAttribute('data-testid'),
+          }));
+          viewportChecks.focusAfterOpen = focusedAfterOpen;
+          if (focusedAfterOpen.role !== 'menuitem') {
+            throw new Error(
+              `after: focus did not move into the menu: ${JSON.stringify(focusedAfterOpen)}`,
+            );
+          }
           await screenshot(page, `after-row-menu-open-${viewport.name}-${scheme}.png`);
           await page.keyboard.press('Escape');
+          await menu.waitFor({ state: 'detached', timeout: 5_000 });
+          const focusAfterEscape = await page.evaluate(() => ({
+            testId: document.activeElement?.getAttribute('data-testid'),
+            expanded: document.activeElement?.getAttribute('aria-expanded'),
+          }));
+          viewportChecks.focusAfterEscape = focusAfterEscape;
+          if (focusAfterEscape.testId !== 'task-actions-menu') {
+            throw new Error(
+              `after: Escape did not restore focus to the trigger: ${JSON.stringify(focusAfterEscape)}`,
+            );
+          }
 
-          if (!viewport.mobile) {
-            // The menu must act on its own row: open the second session's menu,
-            // choose details, and prove the second conversation became current.
-            await row(page, other.id).locator('[data-testid="task-actions-menu"]').click();
-            await page.getByRole('menuitem', { name: '查看任务详情' }).click();
-            await page.locator('aside[aria-label="会话详情"][aria-hidden="false"]').waitFor();
-            await page
-              .locator(`li[data-conversation-id="${other.id}"][data-active="true"]`)
-              .waitFor();
-            viewportChecks.detailsForOtherRow = true;
-            await screenshot(page, `after-row-menu-details-desktop-${scheme}.png`);
+          // Act on the row's own conversation through a real click (also on
+          // mobile, where a covering drawer used to swallow it).
+          await row(page, other.id).locator('[data-testid="task-actions-menu"]').click();
+          const otherMenu = page.getByRole('menu', { name: '任务操作' });
+          await otherMenu.waitFor({ timeout: 10_000 });
+          const otherHit = await otherMenu.evaluate((element) => {
+            const rect = element.getBoundingClientRect();
+            const target = document.elementFromPoint(
+              rect.x + rect.width / 2,
+              rect.y + rect.height / 2,
+            );
+            return Boolean(target && element.contains(target));
+          });
+          viewportChecks.otherMenuHitTest = otherHit;
+          if (!otherHit) throw new Error('after: the other row menu is covered');
+          await page.getByRole('menuitem', { name: '查看任务详情' }).click();
+          await page.locator('aside[aria-label="会话详情"][aria-hidden="false"]').waitFor();
+          await page
+            .locator(`li[data-conversation-id="${other.id}"][data-active="true"]`)
+            .waitFor();
+          viewportChecks.detailsForOtherRow = true;
+          await screenshot(page, `after-row-menu-details-${viewport.name}-${scheme}.png`);
+          if (viewport.mobile) {
+            // Selecting a session closes the drawer, so only close it when the
+            // drawer is actually still open.
+            const closeDrawer = page.getByRole('button', { name: '关闭导航' });
+            if (await closeDrawer.isVisible().catch(() => false)) {
+              await closeDrawer.click();
+              await page.waitForTimeout(600);
+            }
           }
         } else {
           if (rowMenuCount !== 0) {

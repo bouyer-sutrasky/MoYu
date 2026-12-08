@@ -108,6 +108,21 @@ export function TaskActionsMenu({
     };
   }, [open]);
 
+  // A portaled row menu leaves focus on the trigger, so Tab would walk into the
+  // page behind it. Move focus to the first enabled item and give it back on
+  // close; Escape closes first so the restore sees a still-mounted trigger.
+  useEffect(() => {
+    if (!open) return;
+    const trigger = triggerRef.current;
+    const first = menuRef.current?.querySelector<HTMLButtonElement>(
+      '[role="menuitem"]:not(:disabled)',
+    );
+    first?.focus();
+    return () => {
+      if (trigger?.isConnected) trigger.focus();
+    };
+  }, [open]);
+
   // A row menu lives in a scrollable list; close it when the anchor moves so a
   // portaled menu never floats over unrelated rows.
   useEffect(() => {
@@ -207,17 +222,19 @@ export function TaskActionsMenu({
   const menu = (
     <div
       ref={menuRef}
-      className={styles.menu}
+      className={clsx(styles.menu, variant === 'row' && styles.menuPortaled)}
       role="menu"
       aria-label="任务操作"
       style={
         variant === 'row'
           ? {
               position: 'fixed',
+              // The layout effect measures and repositions before the browser
+              // paints, so no hidden gate is needed; a hidden element would also
+              // be unfocusable for the keyboard entry below.
               top: rowMenuPosition?.top ?? 0,
               left: rowMenuPosition?.left ?? 0,
               right: 'auto',
-              visibility: rowMenuPosition ? 'visible' : 'hidden',
             }
           : undefined
       }

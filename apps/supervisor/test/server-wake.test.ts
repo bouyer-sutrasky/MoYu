@@ -60,4 +60,35 @@ describe('supervisor wake execution binding', () => {
     });
     await app.close();
   });
+
+  it('exposes a read-only preflight that refuses without touching the instance', async () => {
+    const sharedSwitchPreflight = vi.fn(async () => {
+      throw Object.assign(new Error('The GitHub App broker is not accepting connections'), {
+        statusCode: 409,
+        code: 'shared_binding_preflight_failed',
+      });
+    });
+    const switchGithubCredentials = vi.fn();
+    const app = buildSupervisorServer({
+      config: { token: 'secret' } as never,
+      manager: { sharedSwitchPreflight, switchGithubCredentials } as never,
+      store: {} as never,
+      logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() } as never,
+    });
+    const response = await app.inject({
+      method: 'POST',
+      url: '/control/v1/instances/00000000-0000-4000-8000-000000000001/github/preflight',
+      headers: { authorization: 'Bearer secret' },
+    });
+    expect(response.statusCode).toBe(409);
+    expect(response.json()).toEqual({
+      error: {
+        code: 'shared_binding_preflight_failed',
+        message: 'The GitHub App broker is not accepting connections',
+      },
+    });
+    expect(sharedSwitchPreflight).toHaveBeenCalledTimes(1);
+    expect(switchGithubCredentials).not.toHaveBeenCalled();
+    await app.close();
+  });
 });

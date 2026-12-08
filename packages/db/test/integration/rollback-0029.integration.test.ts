@@ -69,6 +69,11 @@ const ROLLBACK_0040 = path.join(
   'packages/db/migrations/rollback/0040_giant_omega_sentinel.down.sql',
 );
 const FORWARD_0040 = path.join(ROOT, 'packages/db/migrations/0040_giant_omega_sentinel.sql');
+const ROLLBACK_0041 = path.join(
+  ROOT,
+  'packages/db/migrations/rollback/0041_pending_organization.down.sql',
+);
+const FORWARD_0041 = path.join(ROOT, 'packages/db/migrations/0041_lazy_kingpin.sql');
 const FORWARD_0035 = path.join(ROOT, 'packages/db/migrations/0035_rollback_completeness_head.sql');
 const FORWARD_0036 = path.join(ROOT, 'packages/db/migrations/0036_rollback_conflict_head.sql');
 const FORWARD_0037 = path.join(
@@ -95,6 +100,7 @@ let hash0037 = '';
 let hash0038 = '';
 let hash0039 = '';
 let hash0040 = '';
+let hash0041 = '';
 const databases: TestDatabase[] = [];
 
 function runScript(database: TestDatabase, file = ROLLBACK_0029, hash = hash0029) {
@@ -202,6 +208,9 @@ describe('0029 rollback guards the publication log', () => {
     hash0039 = createHash('sha256')
       .update(await readFile(FORWARD_0039))
       .digest('hex');
+    hash0041 = createHash('sha256')
+      .update(await readFile(FORWARD_0041))
+      .digest('hex');
     hash0040 = createHash('sha256')
       .update(await readFile(FORWARD_0040))
       .digest('hex');
@@ -281,6 +290,12 @@ describe('0029 rollback guards the publication log', () => {
 
     // 0035 adds the head-bound completeness columns and must be reversed first.
 
+    // 0041 (pending organisation binding) is newest and goes first, because
+    // 0026 later drops the organisations table it references.
+    const pendingDown = runScript(database, ROLLBACK_0041, hash0041);
+    if (pendingDown.status !== 0) {
+      return pendingDown;
+    }
     // 0039 (restore target) is newest and goes first.
     const restoreCurrent = runScript(database, ROLLBACK_0040, hash0040);
     if (restoreCurrent.status !== 0) {

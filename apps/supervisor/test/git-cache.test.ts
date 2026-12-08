@@ -119,6 +119,7 @@ function harness(
     id: repositoryId,
     ownerId: '22222222-2222-4222-8222-222222222222',
     organizationId: null,
+    pendingOrganizationId: null,
     fullName: 'acme/widgets',
     defaultBranch: 'main',
     bridgeUrl: null,

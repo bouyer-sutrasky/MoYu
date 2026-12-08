@@ -91,12 +91,29 @@ from the supervisor uid and from the pinned runtime uid. The socket must exist
 as a Unix socket and the helper must be executable. Restart the supervisor after
 changing these values.
 
-Binding a shared repository performs a read-only preflight of the pinned
-identity and the broker boundary **before** stopping the existing personal
-instance. If a value is missing or the socket/helper is unavailable, the bind
-request returns 409, the organisation association is rolled back, and the old
-instance is never stopped. Fix the deployment and retry the binding; only a valid
-preflight proceeds to stop, re-prepare and verify the broker handshake.
+Binding a shared repository runs a read-only preflight of the pinned identity,
+the broker paths **and a real connection to the broker socket** before the
+platform writes anything. A stale socket file left by a crashed broker fails
+here because the preflight dials it. If the preflight fails, the bind request
+returns 409, `repositories.organization_id` is never set, member access stays
+closed, and the running personal instance is not stopped.
+
+A successful preflight records `repositories.pending_organization_id` and then
+stops and re-provisions the instance. Members derive access from
+`organization_id`, which stays null for the whole switch, so a pending or failed
+binding never exposes the repository. Only after the supervisor reports the
+broker handshake as current and the runtime acknowledges shared mode with
+`POST /bridge/v1/mode` does the platform move the pending marker into
+`organization_id` and open member access. On any failure the pending marker is
+cleared and members stay closed; retry the binding after fixing the deployment.
+
+`SHARED_BINDING_CONFIRM_TIMEOUT_MS` (default 30000) and
+`SHARED_BINDING_POLL_INTERVAL_MS` (default 500) bound how long the administrator
+waits for that confirmation.
+
+Reverse migration `0041` drops `pending_organization_id`; a database still
+holding a pending marker has an unfinished binding, so check it before rolling
+back.
 
 ## Start and stop
 

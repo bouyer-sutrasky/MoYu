@@ -21,10 +21,11 @@ import {
   writeSync,
 } from 'node:fs';
 import { request as httpRequest } from 'node:http';
+import { connect } from 'node:net';
 import { dirname, join, resolve, sep } from 'node:path';
 
 import type { SupervisorConfig } from './config';
-import type { RepositoryRow, SupervisorStore } from './store';
+import { needsSharedRuntime, type RepositoryRow, type SupervisorStore } from './store';
 import { portFree } from './process';
 
 export interface PreparedInstance {
@@ -521,7 +522,9 @@ export async function prepareInstance(
   const { profile, dshPort, bridgePort } = await allocate(config, store, repository);
   const { profileDir, created: profileCreated } = installProfile(config, profile, dshPort);
   const pinned = config.pinned?.get(repository.fullName);
-  const shared = repository.organizationId !== null;
+  // An in-progress binding must already prepare the shared boundary; only the
+  // platform's confirmation decides when members may actually use the row.
+  const shared = needsSharedRuntime(repository);
   assertSharedRuntimeIdentity(config, repository, pinned);
   const identity = prepareRuntimeIdentity(config, profile, profileDir, pinned, shared);
   const sharedGithub = shared
@@ -657,12 +660,10 @@ export function requestBrokerToken(
   });
 }
 
-export function assertSharedRuntimeIdentity(
+function assertSharedIdentity(
   config: SupervisorConfig,
-  repository: RepositoryRow,
   pinned: { runtimeUid?: number; runtimeGid?: number } | undefined,
 ): void {
-  if (repository.organizationId === null) return;
   if (pinned?.runtimeUid === undefined || pinned.runtimeGid === undefined) {
     throw Object.assign(
       new Error(
@@ -701,6 +702,15 @@ export function assertSharedRuntimeIdentity(
   }
 }
 
+export function assertSharedRuntimeIdentity(
+  config: SupervisorConfig,
+  repository: RepositoryRow,
+  pinned: { runtimeUid?: number; runtimeGid?: number } | undefined,
+): void {
+  if (!needsSharedRuntime(repository)) return;
+  assertSharedIdentity(config, pinned);
+}
+
 interface SharedGithubAccess {
   githubCli: string;
   env: Record<string, string>;
@@ -723,8 +733,8 @@ function sharedBrokerBoundary(config: SupervisorConfig): {
   return { socket, tokensFile, helper };
 }
 
-/** Read-only reachability checks for the configured broker boundary. */
-function assertSharedBrokerReachable(boundary: { socket: string; helper: string }): void {
+/** Path and mode checks for the configured broker boundary. */
+function assertSharedBrokerPaths(boundary: { socket: string; helper: string }): void {
   if (!existsSync(boundary.socket) || !statSync(boundary.socket).isSocket()) {
     throw new Error(
       `The GitHub App broker socket is missing or not a socket at ${boundary.socket}; shared repository publishing is blocked until the broker is running.`,
@@ -738,20 +748,55 @@ function assertSharedBrokerReachable(boundary: { socket: string; helper: string 
 }
 
 /**
+ * A socket path that still exists after the broker exited is indistinguishable
+ * from a live one without connecting. Dial the socket so a stale file fails the
+ * preflight instead of failing the later broker handshake.
+ */
+function probeBrokerSocket(socketPath: string, timeoutMs = 5_000): Promise<void> {
+  return new Promise((resolvePromise, reject) => {
+    const socket = connect({ path: socketPath });
+    let settled = false;
+    const settle = (error?: Error): void => {
+      if (settled) return;
+      settled = true;
+      socket.destroy();
+      if (error) reject(error);
+      else resolvePromise();
+    };
+    socket.setTimeout(timeoutMs, () =>
+      settle(new Error(`broker socket did not accept a connection at ${socketPath}`)),
+    );
+    socket.once('error', (error: NodeJS.ErrnoException) =>
+      settle(
+        new Error(
+          `The GitHub App broker is not accepting connections on ${socketPath}: ${error.code ?? error.message}`,
+        ),
+      ),
+    );
+    socket.once('connect', () => settle());
+  });
+}
+
+/**
  * Read-only preflight for turning a running personal instance into a shared
  * one. The supervisor must run this before stopping that instance: a deployment
- * missing the broker identity, socket or helper would otherwise take a working
- * instance offline and only then report the configuration error.
+ * missing the broker identity, socket, a reachable broker or the helper would
+ * otherwise take a working instance offline and only then report the error.
  */
-export function assertSharedSwitchPreflight(
+export async function assertSharedSwitchPreflight(
   config: SupervisorConfig,
   repository: RepositoryRow,
   pinned: { runtimeUid?: number; runtimeGid?: number } | undefined,
-): void {
-  if (repository.organizationId === null) return;
+  options: { assumeShared?: boolean } = {},
+): Promise<void> {
+  // The platform preflights before it records the binding, so the row is still
+  // personal at that moment; `assumeShared` validates the target configuration.
+  if (!options.assumeShared && !needsSharedRuntime(repository)) return;
   try {
-    assertSharedRuntimeIdentity(config, repository, pinned);
-    assertSharedBrokerReachable(sharedBrokerBoundary(config));
+    assertSharedIdentity(config, pinned);
+    const boundary = sharedBrokerBoundary(config);
+    assertSharedBrokerPaths(boundary);
+    await probeBrokerSocket(boundary.socket);
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     throw Object.assign(new Error(message), {
@@ -777,7 +822,10 @@ async function prepareSharedGithubAccess(
   gid?: number,
 ): Promise<SharedGithubAccess> {
   const { socket, tokensFile, helper } = sharedBrokerBoundary(config);
-  assertSharedBrokerReachable({ socket, helper });
+  assertSharedBrokerPaths({ socket, helper });
+  // The same stale-socket case must not pass preparation either; the token
+  // handshake below would otherwise be the first failure after a stop.
+  await probeBrokerSocket(socket);
 
   const binDir = join(home, 'bin');
   mkdirSync(binDir, { recursive: true, mode: 0o700 });

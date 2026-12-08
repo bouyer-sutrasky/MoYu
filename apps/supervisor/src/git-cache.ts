@@ -24,7 +24,12 @@ import { dirname, join } from 'node:path';
 import type { SupervisorConfig } from './config';
 import type { SupervisorLogger } from './logger';
 import { chownTree, parseEnvFile, pathExists } from './provision';
-import type { InstanceRow, RepositoryRow, SupervisorStore } from './store';
+import {
+  needsSharedRuntime,
+  type InstanceRow,
+  type RepositoryRow,
+  type SupervisorStore,
+} from './store';
 
 /** Machine-readable preparation phases; the platform maps them to Chinese. */
 export type GitPhase =
@@ -547,7 +552,7 @@ export class RepositoryGitCache {
           }
         : undefined;
     const brokerEnv: Record<string, string> = {};
-    if (repository.organizationId !== null && this.config.githubAppRuntimeHelper) {
+    if (needsSharedRuntime(repository) && this.config.githubAppRuntimeHelper) {
       const envFile = join(this.config.instanceEnvDir, `${repository.id}.env`);
       if (pathExists(envFile)) {
         const prepared = parseEnvFile(envFile);

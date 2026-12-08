@@ -53,6 +53,16 @@
   box-shadow: 0 14px 36px rgba(0, 0, 0, 0.22);
 }
 
+/*
+ * A portaled row menu must sit above the mobile sidebar drawer (40) and its
+ * scrim (30); at 30 the drawer covered the menu and intercepted every click.
+ * It stays below modal dialogs (50) so a dialog always wins. Declared after
+ * `.menu` because both selectors have the same specificity.
+ */
+.menuPortaled {
+  z-index: 45;
+}
+
 .item {
   display: flex;
   align-items: center;

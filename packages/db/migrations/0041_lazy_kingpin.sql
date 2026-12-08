@@ -1,0 +1,2 @@
+ALTER TABLE "repositories" ADD COLUMN "pending_organization_id" uuid;--> statement-breakpoint
+ALTER TABLE "repositories" ADD CONSTRAINT "repositories_pending_organization_id_organizations_id_fk" FOREIGN KEY ("pending_organization_id") REFERENCES "public"."organizations"("id") ON DELETE set null ON UPDATE no action;

@@ -288,6 +288,13 @@
       "when": 1796718816525,
       "tag": "0040_giant_omega_sentinel",
       "breakpoints": true
+    },
+    {
+      "idx": 41,
+      "version": "7",
+      "when": 1796748855051,
+      "tag": "0041_lazy_kingpin",
+      "breakpoints": true
     }
   ]
 }

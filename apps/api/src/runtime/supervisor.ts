@@ -70,6 +70,12 @@ export interface SupervisorRepositoryRemoval {
 
 export interface SupervisorClient {
   prepare(repositoryId: string): Promise<SupervisorInstance>;
+  /**
+   * Read-only validation of the target shared configuration. It runs while the
+   * repository is still personal, so the platform can refuse a binding before
+   * it writes anything or lets the supervisor stop the old instance.
+   */
+  sharedSwitchPreflight(repositoryId: string): Promise<void>;
   switchGithubCredentials(repositoryId: string): Promise<SupervisorInstance>;
   githubCredentialStatus(repositoryId: string): Promise<SupervisorGithubCredentialStatus>;
   /** Repository-level retry/refresh of the reusable Git copy. */
@@ -353,6 +359,9 @@ export function createSupervisorClient(config: ApiConfig): SupervisorClient | nu
       }
     },
     prepare: (repositoryId) => request(`/control/v1/instances/${repositoryId}/prepare`, 'POST', {}),
+    sharedSwitchPreflight: async (repositoryId) => {
+      await request(`/control/v1/instances/${repositoryId}/github/preflight`, 'POST', {}, 30_000);
+    },
     switchGithubCredentials: (repositoryId) =>
       request(`/control/v1/instances/${repositoryId}/github/switch`, 'POST', {}, 120_000),
     githubCredentialStatus: (repositoryId) =>

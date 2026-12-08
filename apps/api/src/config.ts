@@ -48,6 +48,18 @@ const environmentSchema = z
       .optional(),
     BRIDGE_DEFAULT_BRANCH: z.string().trim().min(1).max(255).default('main'),
     BRIDGE_TIMEOUT_MS: z.coerce.number().int().min(1000).max(60_000).default(15_000),
+    /**
+     * How long a shared-repository binding waits for the supervisor to report
+     * the broker handshake as current. Member access stays closed the whole
+     * time, so this only bounds how long the administrator waits for a 409.
+     */
+    SHARED_BINDING_CONFIRM_TIMEOUT_MS: z.coerce
+      .number()
+      .int()
+      .min(500)
+      .max(600_000)
+      .default(30_000),
+    SHARED_BINDING_POLL_INTERVAL_MS: z.coerce.number().int().min(50).max(5_000).default(500),
 
     // M5 host supervisor and per-repository credentials. The API never accepts
     // a path or command from the browser; it asks the supervisor about a
@@ -142,6 +154,8 @@ export type ApiConfig = {
   bridgeCredentialRef?: string;
   bridgeDefaultBranch: string;
   bridgeTimeoutMs: number;
+  sharedBindingConfirmTimeoutMs: number;
+  sharedBindingPollIntervalMs: number;
   supervisorUrl?: string;
   supervisorToken?: string;
   runtimeCredentialsDir?: string;
@@ -196,6 +210,8 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
     bridgeCredentialRef: data.BRIDGE_CREDENTIAL_REF,
     bridgeDefaultBranch: data.BRIDGE_DEFAULT_BRANCH,
     bridgeTimeoutMs: data.BRIDGE_TIMEOUT_MS,
+    sharedBindingConfirmTimeoutMs: data.SHARED_BINDING_CONFIRM_TIMEOUT_MS,
+    sharedBindingPollIntervalMs: data.SHARED_BINDING_POLL_INTERVAL_MS,
     supervisorUrl: data.SUPERVISOR_URL,
     supervisorToken: data.SUPERVISOR_TOKEN,
     runtimeCredentialsDir: data.RUNTIME_CREDENTIALS_DIR,

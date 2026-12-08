@@ -1,4 +1,4 @@
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import {
   existsSync,
   lstatSync,
@@ -302,22 +302,20 @@ describe('runtime home provisioning', () => {
     ).not.toThrow();
   });
 
-  it('refuses a shared switch preflight before the old instance is stopped', () => {
+  it('refuses a shared switch preflight before the old instance is stopped', async () => {
     const repository = {
       organizationId: 'org',
+      pendingOrganizationId: null,
       fullName: 'bouyer-sutrasky/shared-one',
     } as never;
     const pinned = { runtimeUid: 65_533, runtimeGid: 65_533 };
     const missingUid = { ...config } as SupervisorConfig;
-    expect(() => assertSharedSwitchPreflight(missingUid, repository, pinned)).toThrow(
+    await expect(assertSharedSwitchPreflight(missingUid, repository, pinned)).rejects.toThrow(
       /GITHUB_APP_BROKER_UID/,
     );
-    try {
-      assertSharedSwitchPreflight(missingUid, repository, pinned);
-    } catch (error) {
-      expect((error as { code?: string }).code).toBe('shared_binding_preflight_failed');
-      expect((error as { statusCode?: number }).statusCode).toBe(409);
-    }
+    await expect(assertSharedSwitchPreflight(missingUid, repository, pinned)).rejects.toMatchObject(
+      { code: 'shared_binding_preflight_failed', statusCode: 409 },
+    );
 
     const boundary = {
       ...config,
@@ -326,14 +324,91 @@ describe('runtime home provisioning', () => {
       githubAppBrokerTokensFile: configBroker.tokens,
       githubAppRuntimeHelper: configBroker.helper,
     } as SupervisorConfig;
-    expect(() => assertSharedSwitchPreflight(boundary, repository, pinned)).not.toThrow();
-    expect(() =>
+    await expect(
+      assertSharedSwitchPreflight(boundary, repository, pinned),
+    ).resolves.toBeUndefined();
+    await expect(
       assertSharedSwitchPreflight(
         { ...boundary, githubAppBrokerSocket: join(root, 'missing-broker.sock') },
         repository,
         pinned,
       ),
-    ).toThrow(/broker socket is missing/);
+    ).rejects.toThrow(/broker socket is missing/);
+  });
+
+  it('refuses a stale broker socket even though the file still exists', async () => {
+    // A broker that exited leaves its socket file behind. The path checks pass,
+    // so only a real connection can tell the difference.
+    const stale = join(root, 'stale-broker.sock');
+    // SIGKILL a broker that already bound the socket: the kernel leaves the
+    // socket file behind, which is exactly the crashed-broker field case.
+    const broker = spawn(
+      process.execPath,
+      [
+        '-e',
+        `require('node:net').createServer(() => {}).listen(${JSON.stringify(stale)}, () => console.log('ready'))`,
+      ],
+      { stdio: ['ignore', 'pipe', 'ignore'] },
+    );
+    await new Promise<void>((resolve, reject) => {
+      broker.stdout?.once('data', () => resolve());
+      broker.once('error', reject);
+    });
+    broker.kill('SIGKILL');
+    await new Promise<void>((resolve) => broker.once('exit', () => resolve()));
+    expect(existsSync(stale)).toBe(true);
+    expect(lstatSync(stale).isSocket()).toBe(true);
+
+    const repository = {
+      organizationId: 'org',
+      pendingOrganizationId: null,
+      fullName: 'bouyer-sutrasky/shared-one',
+    } as never;
+    const boundary = {
+      ...config,
+      githubAppBrokerUid: 65_534,
+      githubAppBrokerSocket: stale,
+      githubAppBrokerTokensFile: configBroker.tokens,
+      githubAppRuntimeHelper: configBroker.helper,
+    } as SupervisorConfig;
+    await expect(
+      assertSharedSwitchPreflight(
+        boundary,
+        repository,
+        { runtimeUid: 65_533, runtimeGid: 65_533 },
+        { assumeShared: true },
+      ),
+    ).rejects.toMatchObject({
+      code: 'shared_binding_preflight_failed',
+      statusCode: 409,
+    });
+    await expect(
+      assertSharedSwitchPreflight(
+        boundary,
+        repository,
+        { runtimeUid: 65_533, runtimeGid: 65_533 },
+        { assumeShared: true },
+      ),
+    ).rejects.toThrow(/not accepting connections/);
+  });
+
+  it('assumes shared for a repository the platform has not recorded yet', async () => {
+    const personal = {
+      organizationId: null,
+      pendingOrganizationId: null,
+      fullName: 'bouyer-sutrasky/shared-one',
+    } as never;
+    const pinned = { runtimeUid: 65_533, runtimeGid: 65_533 };
+    // Without a shared marker the real preflight is a no-op; the platform uses
+    // `assumeShared` because it validates the target before writing the binding.
+    await expect(
+      assertSharedSwitchPreflight({ ...config } as SupervisorConfig, personal, pinned),
+    ).resolves.toBeUndefined();
+    await expect(
+      assertSharedSwitchPreflight({ ...config } as SupervisorConfig, personal, pinned, {
+        assumeShared: true,
+      }),
+    ).rejects.toThrow(/GITHUB_APP_BROKER_UID/);
   });
 
   it.skipIf(process.getuid?.() !== 0)(

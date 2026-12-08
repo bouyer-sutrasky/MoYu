@@ -3,8 +3,18 @@ import type pg from 'pg';
 export interface RepositoryRow {
   id: string;
   ownerId: string;
-  /** Set for organization-shared repositories; those require the App broker. */
+  /**
+   * Set only for a confirmed organization-shared repository. Member access in
+   * the platform derives from this column, so it is written after the broker
+   * handshake, never while a binding is still being prepared.
+   */
   organizationId: string | null;
+  /**
+   * Organisation whose binding is being prepared. A row with this set and
+   * `organizationId` null is mid-switch: the supervisor must prepare the shared
+   * credential boundary, but no member may use the repository yet.
+   */
+  pendingOrganizationId: string | null;
   fullName: string;
   defaultBranch: string;
   bridgeUrl: string | null;
@@ -17,6 +27,18 @@ export interface RepositoryRow {
   status: 'provisioning' | 'active' | 'sleeping' | 'error';
   /** Repository removal state; a preparation must not start while not `none`. */
   deletionState: string;
+}
+
+/**
+ * True when this repository must be prepared with the shared-account boundary
+ * (broker credentials, no personal gh/SSH material). A confirmed binding and an
+ * in-progress binding both need it; only a confirmed one also opens member
+ * access on the platform side.
+ */
+export function needsSharedRuntime(repository: RepositoryRow): boolean {
+  // A partially built row (or a legacy fixture) may omit the pending column;
+  // only an actual id makes the repository shared.
+  return Boolean(repository.organizationId ?? repository.pendingOrganizationId);
 }
 
 export interface InstanceRow {
@@ -113,6 +135,7 @@ export class SupervisorStore {
       id: string;
       owner_id: string;
       organization_id: string | null;
+      pending_organization_id: string | null;
       full_name: string;
       default_branch: string;
       bridge_url: string | null;
@@ -121,8 +144,8 @@ export class SupervisorStore {
       status: RepositoryRow['status'];
       deletion_state: string;
     }>(
-      `select id, owner_id, organization_id, full_name, default_branch, bridge_url,
-              bridge_credential_ref, check_commands, status, deletion_state
+      `select id, owner_id, organization_id, pending_organization_id, full_name, default_branch,
+              bridge_url, bridge_credential_ref, check_commands, status, deletion_state
          from repositories where id = $1 limit 1`,
       [repositoryId],
     );
@@ -132,6 +155,7 @@ export class SupervisorStore {
           id: row.id,
           ownerId: row.owner_id,
           organizationId: row.organization_id,
+          pendingOrganizationId: row.pending_organization_id,
           fullName: row.full_name,
           defaultBranch: row.default_branch,
           bridgeUrl: row.bridge_url,

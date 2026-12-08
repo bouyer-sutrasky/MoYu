@@ -64,6 +64,8 @@ export default tseslint.config(
         setTimeout: 'readonly',
         URL: 'readonly',
         Buffer: 'readonly',
+        // Inside page.evaluate() callbacks the browser globals are in scope.
+        document: 'readonly',
       },
     },
   },
