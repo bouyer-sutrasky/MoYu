@@ -2711,7 +2711,54 @@
 }
 
 .homeActions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
   margin-top: 16px;
+}
+
+.homeRepositoryList {
+  display: grid;
+  gap: 8px;
+  margin: 0;
+  padding: 0;
+  max-height: min(56vh, 420px);
+  overflow-y: auto;
+  list-style: none;
+}
+
+.homeRepositoryOption {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  width: 100%;
+  padding: 10px 12px;
+  border: 1px solid var(--dsw-alias-border-l2);
+  border-radius: 10px;
+  background: transparent;
+  color: var(--dsw-alias-label-primary);
+  font: var(--dsw-font-xs-13);
+  text-align: left;
+  cursor: pointer;
+}
+
+.homeRepositoryOption:hover,
+.homeRepositoryOption[aria-current='true'] {
+  border-color: var(--dsw-alias-state-business-primary);
+  background: color-mix(in srgb, var(--dsw-alias-state-business-primary) 8%, transparent);
+}
+
+.homeRepositoryName {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.homeRepositoryMeta {
+  flex: none;
+  color: var(--dsw-alias-label-tertiary);
+  font: var(--dsw-font-xxxs-11);
 }
 
 .homeActions .primaryButton {
@@ -3220,6 +3267,26 @@
   font-size: 10px;
 }
 
+.teamBindingStatus {
+  justify-self: start;
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.teamBindingStatus[data-state='bound'] {
+  background: color-mix(in srgb, var(--dsw-alias-state-success-primary) 14%, transparent);
+  color: var(--dsw-alias-state-success-primary);
+}
+
+.teamBindingStatus[data-state='unbound'] {
+  background: color-mix(in srgb, var(--dsw-alias-state-warning-primary) 16%, transparent);
+  color: var(--dsw-alias-state-warning-primary);
+}
+
 .teamBindForm {
   display: grid;
   gap: 8px;
@@ -3461,7 +3528,10 @@
 .repositoryTabs {
   -ms-overflow-style: none;
   scrollbar-width: none;
-  touch-action: pan-y;
+  /* Horizontal touch panning is the native way to reach the entries on both
+     sides; pan-y alone made a swipe scroll nowhere. The long-press drag stays
+     available for a mouse, and vertical gestures still scroll the page. */
+  touch-action: pan-x pan-y;
   cursor: grab;
   user-select: none;
   -webkit-user-select: none;

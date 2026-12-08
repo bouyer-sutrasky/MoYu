@@ -175,7 +175,6 @@ export function Sidebar({
             >
               <Icon name="chat" />
               <span className={styles.sidebarLabel}>Chat</span>
-              {adminUnlocked ? null : <Icon name="key" size={12} className={styles.modeLock} />}
             </button>
           ) : null}
           <button
@@ -242,7 +241,6 @@ export function Sidebar({
               >
                 <Icon name="sparkles" />
                 <span className={styles.sidebarLabel}>SuperAgent</span>
-                {adminUnlocked ? null : <Icon name="key" size={12} className={styles.modeLock} />}
               </button>
             ) : null}
           </nav>
