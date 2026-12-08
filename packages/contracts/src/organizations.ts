@@ -132,6 +132,18 @@ export const teamActivityItemSchema = z.object({
     .nullable(),
   /** `awaiting_review` is an open PR; the UI sorts it before other rows. */
   status: z.enum(['awaiting_review', 'merged', 'closed', 'published']),
+  /**
+   * The newest rollback attempt for this PR, if any. `state = 'merged'` is the
+   * only signal that the PR was actually rolled back; an open rollback PR or a
+   * conflict marker is not.
+   */
+  rollback: z
+    .object({
+      state: z.enum(['pending', 'creating', 'conflict', 'open', 'closed', 'merged', 'failed']),
+      prNumber: z.number().int().positive().nullable(),
+      canInitiate: z.boolean(),
+    })
+    .nullable(),
   createdAt: isoTimestampSchema,
   updatedAt: isoTimestampSchema,
 });

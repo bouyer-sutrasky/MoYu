@@ -1,6 +1,16 @@
 import { createSign } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 
+/** One entry of a git tree: path, mode, object type and object id. */
+export interface TreeEntry {
+  path: string;
+  mode: string;
+  type: string;
+  sha: string;
+}
+
+export type { TreeEntry as GitHubTreeEntry };
+
 import type { ApiConfig } from '../config';
 
 /** The hidden marker that makes a lost create response recoverable: the next
@@ -31,6 +41,8 @@ export interface GitHubPullRequest {
   headSha: string;
   authorLogin: string | null;
   authorId: number | null;
+  /** Head branch name; set when the caller created the PR (revert/rollback). */
+  headRefName?: string | null;
 }
 
 /**
@@ -166,6 +178,119 @@ export interface GitHubEnqueueResult {
   message: string;
 }
 
+/** A single commit as GitHub's git API returns it (tree + parents). */
+export interface GitHubCommitRef {
+  sha: string;
+  treeSha: string;
+  parents: string[];
+  message: string;
+}
+
+/** One branch tip, by name. */
+export interface GitHubBranchTip {
+  name: string;
+  sha: string;
+}
+
+/** The real diff GitHub computes between two commits. */
+export interface GitHubCommitComparison {
+  status: 'ahead' | 'behind' | 'identical' | 'diverged';
+  aheadBy: number;
+  behindBy: number;
+  files: GitHubPullRequestFile[];
+  /** True when GitHub did not enumerate every changed file. */
+  truncated: boolean;
+}
+
+/**
+ * The rollback operations the worker needs. They are optional on the publishing
+ * interface so stage-3/4 fakes stay minimal; the rollback worker refuses to run
+ * without them.
+ */
+export interface GitHubRollbackPublisher extends GitHubMergePublisher {
+  /** The real squash commit a merged PR landed on the target branch. */
+  getMergeCommit(fullName: string, number: number): Promise<string | null>;
+  getBranchTip(fullName: string, branch: string): Promise<GitHubBranchTip | null>;
+  getCommit(fullName: string, sha: string): Promise<GitHubCommitRef>;
+  compareCommits(fullName: string, base: string, head: string): Promise<GitHubCommitComparison>;
+  /** GitHub's own revert PR (`revertPullRequest`). Throws on conflict. */
+  revertPullRequest(
+    fullName: string,
+    number: number,
+    input: { title: string; body: string },
+  ): Promise<GitHubPullRequest>;
+  /** Creates a branch at `sha`; returns false when the branch exists already. */
+  createBranch(fullName: string, branch: string, sha: string): Promise<boolean>;
+  /** Deletes a rollback branch; a missing branch is not an error. */
+  deleteBranch(fullName: string, branch: string): Promise<void>;
+  /** The recursive tree of a commit, keyed by path. */
+  getTree(fullName: string, sha: string): Promise<{ entries: TreeEntry[]; truncated: boolean }>;
+  /** Writes a blob and returns its SHA. */
+  createBlob(fullName: string, content: Buffer, encoding: 'base64' | 'utf-8'): Promise<string>;
+  /** Creates a tree on top of `baseTree`; null entries delete a path. */
+  createTree(
+    fullName: string,
+    baseTree: string,
+    entries: Array<{ path: string; mode: string; type: string; sha: string | null }>,
+  ): Promise<string>;
+  /** Creates one commit with an explicit author and committer. */
+  createCommit(
+    fullName: string,
+    input: {
+      message: string;
+      tree: string;
+      parents: string[];
+      author: { name: string; email: string; date: string };
+    },
+  ): Promise<string>;
+  /** Points an existing branch at a new commit; `force` allows a fast rollback retry. */
+  updateBranch(
+    fullName: string,
+    branch: string,
+    sha: string,
+    options: { force: boolean },
+  ): Promise<void>;
+  /** Opens a PR for an existing branch. */
+  createPullRequest(
+    fullName: string,
+    input: { title: string; body: string; head: string; base: string; draft?: boolean },
+  ): Promise<GitHubPullRequest>;
+  /** Finds an existing PR by its head branch, in any state. */
+  findPullRequestByHead(fullName: string, head: string): Promise<GitHubPullRequest | null>;
+  /** Reads a single file's content at a ref (decoded). */
+  getFileContent(
+    fullName: string,
+    path: string,
+    ref: string,
+  ): Promise<{ content: string; sha: string; encoding: string } | null>;
+  listPullRequestCommits(
+    fullName: string,
+    number: number,
+  ): Promise<Array<{ sha: string; parents: string[]; message: string }>>;
+}
+
+/** Narrows a publisher to the rollback-capable variant without casting. */
+export function asRollbackPublisher(publisher: GitHubPublisher): GitHubRollbackPublisher | null {
+  return typeof publisher.getMergeCommit === 'function' &&
+    typeof publisher.getBranchTip === 'function' &&
+    typeof publisher.getCommit === 'function' &&
+    typeof publisher.compareCommits === 'function' &&
+    typeof publisher.revertPullRequest === 'function' &&
+    typeof publisher.createBranch === 'function' &&
+    typeof publisher.deleteBranch === 'function' &&
+    typeof publisher.getTree === 'function' &&
+    typeof publisher.createBlob === 'function' &&
+    typeof publisher.createTree === 'function' &&
+    typeof publisher.createCommit === 'function' &&
+    typeof publisher.updateBranch === 'function' &&
+    typeof publisher.createPullRequest === 'function' &&
+    typeof publisher.findPullRequestByHead === 'function' &&
+    typeof publisher.getFileContent === 'function' &&
+    typeof publisher.listPullRequestCommits === 'function'
+    ? (publisher as GitHubRollbackPublisher)
+    : null;
+}
+
 export interface CreateIssueInput {
   fullName: string;
   title: string;
@@ -219,6 +344,54 @@ export interface GitHubPublisher {
     number: number,
     expectedHeadSha: string,
   ): Promise<GitHubEnqueueResult>;
+  /** Optional rollback reads/writes; see `GitHubRollbackPublisher`. */
+  getMergeCommit?(fullName: string, number: number): Promise<string | null>;
+  getBranchTip?(fullName: string, branch: string): Promise<GitHubBranchTip | null>;
+  getCommit?(fullName: string, sha: string): Promise<GitHubCommitRef>;
+  compareCommits?(fullName: string, base: string, head: string): Promise<GitHubCommitComparison>;
+  revertPullRequest?(
+    fullName: string,
+    number: number,
+    input: { title: string; body: string },
+  ): Promise<GitHubPullRequest>;
+  createBranch?(fullName: string, branch: string, sha: string): Promise<boolean>;
+  deleteBranch?(fullName: string, branch: string): Promise<void>;
+  getTree?(fullName: string, sha: string): Promise<{ entries: TreeEntry[]; truncated: boolean }>;
+  createBlob?(fullName: string, content: Buffer, encoding: 'base64' | 'utf-8'): Promise<string>;
+  createTree?(
+    fullName: string,
+    baseTree: string,
+    entries: Array<{ path: string; mode: string; type: string; sha: string | null }>,
+  ): Promise<string>;
+  createCommit?(
+    fullName: string,
+    input: {
+      message: string;
+      tree: string;
+      parents: string[];
+      author: { name: string; email: string; date: string };
+    },
+  ): Promise<string>;
+  updateBranch?(
+    fullName: string,
+    branch: string,
+    sha: string,
+    options: { force: boolean },
+  ): Promise<void>;
+  createPullRequest?(
+    fullName: string,
+    input: { title: string; body: string; head: string; base: string; draft?: boolean },
+  ): Promise<GitHubPullRequest>;
+  findPullRequestByHead?(fullName: string, head: string): Promise<GitHubPullRequest | null>;
+  getFileContent?(
+    fullName: string,
+    path: string,
+    ref: string,
+  ): Promise<{ content: string; sha: string; encoding: string } | null>;
+  listPullRequestCommits?(
+    fullName: string,
+    number: number,
+  ): Promise<Array<{ sha: string; parents: string[]; message: string }>>;
 }
 
 /** The merge gate requires every read below; production App mode provides them. */
@@ -1245,6 +1418,497 @@ class AppGitHubPublisher implements GitHubMergePublisher {
       message: entry ? '已加入合并队列。' : 'GitHub 已接受入队请求，等待队列条目。',
     };
   }
+
+  // ---------------------------------------------------------------------------
+  // Stage 5 rollback operations
+  // ---------------------------------------------------------------------------
+
+  /** The squash commit a merged PR actually landed, from the PR detail. */
+  async getMergeCommit(fullName: string, number: number): Promise<string | null> {
+    return (await this.getPullRequestDetail(fullName, number)).mergeCommitSha;
+  }
+
+  async getBranchTip(fullName: string, branch: string): Promise<GitHubBranchTip | null> {
+    const token = await this.installationToken(fullName);
+    try {
+      const result = await this.request<Record<string, unknown>>(
+        `/repos/${fullName}/branches/${encodeURIComponent(branch)}`,
+        { token },
+      );
+      const commit = result.data.commit as { sha?: unknown } | undefined;
+      const sha = nullableString(commit?.sha);
+      if (!sha) {
+        throw new GitHubPublishError('GitHub returned a branch without a commit', {
+          status: null,
+          retryable: false,
+        });
+      }
+      return { name: branch, sha };
+    } catch (error) {
+      if (error instanceof GitHubPublishError && error.options.status === 404) return null;
+      throw error;
+    }
+  }
+
+  async getCommit(fullName: string, sha: string): Promise<GitHubCommitRef> {
+    const token = await this.installationToken(fullName);
+    const result = await this.request<Record<string, unknown>>(
+      `/repos/${fullName}/git/commits/${sha}`,
+      { token },
+    );
+    return parseCommitRef(result.data);
+  }
+
+  /**
+   * The real diff between two commits, paged. Truncation is reported rather than
+   * silently assumed complete, because a member must see every file the reverse
+   * application changes.
+   */
+  async compareCommits(
+    fullName: string,
+    base: string,
+    head: string,
+  ): Promise<GitHubCommitComparison> {
+    const token = await this.installationToken(fullName);
+    const files: GitHubPullRequestFile[] = [];
+    let next: string | null = `/repos/${fullName}/compare/${base}...${head}?per_page=100&page=1`;
+    let pages = 0;
+    let truncated = false;
+    let summary: { status: GitHubCommitComparison['status']; aheadBy: number; behindBy: number } = {
+      status: 'ahead',
+      aheadBy: 0,
+      behindBy: 0,
+    };
+    const allowed = new Set(['ahead', 'behind', 'identical', 'diverged']);
+    while (next && pages < 10) {
+      const result: { data: unknown; headers: Headers } = await this.request<unknown>(next, {
+        token,
+      });
+      const data = result.data as {
+        status?: unknown;
+        ahead_by?: unknown;
+        behind_by?: unknown;
+        files?: unknown;
+      } | null;
+      if (!data || typeof data !== 'object') {
+        throw new GitHubPublishError('GitHub returned an incomplete comparison', {
+          status: null,
+          retryable: true,
+        });
+      }
+      if (pages === 0) {
+        const status = typeof data.status === 'string' ? data.status : '';
+        summary = {
+          status: allowed.has(status) ? (status as GitHubCommitComparison['status']) : 'ahead',
+          aheadBy: nullableNumber(data.ahead_by) ?? 0,
+          behindBy: nullableNumber(data.behind_by) ?? 0,
+        };
+      }
+      files.push(...parseFiles(data.files ?? []));
+      pages += 1;
+      const link = result.headers.get('link') ?? '';
+      const match = /<([^>]+)>;\s*rel="next"/.exec(link);
+      next = match?.[1]?.replace(this.config.githubApiBaseUrl, '') ?? null;
+      if (next && pages === 10) truncated = true;
+    }
+    return { ...summary, files, truncated };
+  }
+
+  /**
+   * GitHub's own revert. GitHub reads the PR's merge commit, creates
+   * `revert-<n>-<branch>` at the current target tip and opens a PR. A conflict is
+   * reported as an HTTP 422/409 with GitHub's message; the caller turns that into
+   * the member-visible 「需要处理冲突」 state.
+   */
+  async revertPullRequest(
+    fullName: string,
+    number: number,
+    input: { title: string; body: string },
+  ): Promise<GitHubPullRequest> {
+    const token = await this.installationToken(fullName);
+    const detail = await this.getPullRequestDetail(fullName, number);
+    if (detail.state !== 'merged') {
+      throw new GitHubPublishError('只能回滚已合并的 PR', { status: 422, retryable: false });
+    }
+    const data = await this.graphqlRequest<{
+      revertPullRequest?: {
+        revertPullRequest?: {
+          id?: unknown;
+          databaseId?: unknown;
+          number?: unknown;
+          url?: unknown;
+          headRefName?: unknown;
+          headRefOid?: unknown;
+          merged?: unknown;
+          state?: unknown;
+        } | null;
+      } | null;
+    }>(
+      REVERT_PULL_REQUEST_MUTATION,
+      {
+        input: {
+          pullRequestId: await this.pullRequestNodeId(fullName, number, token),
+          title: input.title,
+          body: input.body,
+        },
+      },
+      token,
+    );
+    const created = data.revertPullRequest?.revertPullRequest;
+    if (!created || typeof created.url !== 'string' || typeof created.number !== 'number') {
+      throw new GitHubPublishError('GitHub 未返回产物', { status: null, retryable: false });
+    }
+    // `id` is a GraphQL node id string; the numeric database id is `databaseId`
+    // and is what the audit stores (a NaN id would fail the bigint insert).
+    const databaseId = nullableNumber(created.databaseId);
+    if (databaseId === null) {
+      throw new GitHubPublishError('GitHub 未返回 PR 的数字 ID', {
+        status: null,
+        retryable: false,
+      });
+    }
+    return {
+      id: databaseId,
+      number: Number(created.number),
+      url: created.url,
+      state: created.merged === true ? 'merged' : created.state === 'OPEN' ? 'open' : 'closed',
+      headSha: typeof created.headRefOid === 'string' ? created.headRefOid : '',
+      headRefName: typeof created.headRefName === 'string' ? created.headRefName : null,
+      authorLogin: null,
+      authorId: null,
+    };
+  }
+
+  private async pullRequestNodeId(
+    fullName: string,
+    number: number,
+    token: string,
+  ): Promise<string> {
+    const data = await this.graphqlRequest<{
+      repository?: { pullRequest?: { id?: unknown } | null } | null;
+    }>(
+      `query($owner: String!, $name: String!, $number: Int!) {
+        repository(owner: $owner, name: $name) { pullRequest(number: $number) { id } }
+      }`,
+      { owner: fullName.split('/')[0], name: fullName.split('/')[1], number },
+      token,
+    );
+    const id = data.repository?.pullRequest?.id;
+    if (typeof id !== 'string' || id.length === 0) {
+      throw new GitHubPublishError('GitHub 未返回 PR 的节点标识', {
+        status: null,
+        retryable: false,
+      });
+    }
+    return id;
+  }
+
+  async listPullRequestCommits(
+    fullName: string,
+    number: number,
+  ): Promise<Array<{ sha: string; parents: string[]; message: string }>> {
+    const token = await this.installationToken(fullName);
+    const rows = await this.requestPages<Record<string, unknown>>(
+      `/repos/${fullName}/pulls/${number}/commits?per_page=100`,
+      token,
+    );
+    return rows
+      .map((row) => {
+        const parents = Array.isArray(row.parents)
+          ? (row.parents as Array<{ sha?: unknown }>)
+              .map((parent) => (typeof parent.sha === 'string' ? parent.sha : ''))
+              .filter((sha) => sha.length > 0)
+          : [];
+        const commit = row.commit as { message?: unknown } | undefined;
+        return {
+          sha: typeof row.sha === 'string' ? row.sha : '',
+          parents,
+          message: typeof commit?.message === 'string' ? commit.message : '',
+        };
+      })
+      .filter((commit) => commit.sha.length > 0);
+  }
+
+  /**
+   * Creates a branch at an exact commit. GitHub answers 422 when the ref exists;
+   * that is reported as `false` so a retried creation is idempotent instead of
+   * overwriting someone else's branch.
+   */
+  async createBranch(fullName: string, branch: string, sha: string): Promise<boolean> {
+    const token = await this.installationToken(fullName);
+    try {
+      await this.request(`/repos/${fullName}/git/refs`, {
+        method: 'POST',
+        token,
+        body: { ref: `refs/heads/${branch}`, sha },
+      });
+      return true;
+    } catch (error) {
+      if (error instanceof GitHubPublishError && error.options.status === 422) return false;
+      throw error;
+    }
+  }
+
+  async deleteBranch(fullName: string, branch: string): Promise<void> {
+    const token = await this.installationToken(fullName);
+    try {
+      await this.request(`/repos/${fullName}/git/refs/heads/${encodeURIComponent(branch)}`, {
+        method: 'DELETE',
+        token,
+      });
+    } catch (error) {
+      if (error instanceof GitHubPublishError && error.options.status === 404) return;
+      throw error;
+    }
+  }
+
+  /** Every entry of a commit's tree, recursively. Truncation is reported, never hidden. */
+  async getTree(
+    fullName: string,
+    sha: string,
+  ): Promise<{ entries: TreeEntry[]; truncated: boolean }> {
+    const token = await this.installationToken(fullName);
+    const result = await this.request<{ tree?: unknown; truncated?: unknown }>(
+      `/repos/${fullName}/git/trees/${sha}?recursive=1`,
+      { token },
+    );
+    const rows = Array.isArray(result.data.tree) ? result.data.tree : [];
+    const entries: TreeEntry[] = [];
+    for (const row of rows) {
+      if (typeof row !== 'object' || row === null) continue;
+      const record = row as { path?: unknown; mode?: unknown; type?: unknown; sha?: unknown };
+      if (
+        typeof record.path !== 'string' ||
+        typeof record.mode !== 'string' ||
+        typeof record.type !== 'string' ||
+        typeof record.sha !== 'string'
+      ) {
+        continue;
+      }
+      entries.push({ path: record.path, mode: record.mode, type: record.type, sha: record.sha });
+    }
+    return { entries, truncated: result.data.truncated === true };
+  }
+
+  async createBlob(
+    fullName: string,
+    content: Buffer,
+    encoding: 'base64' | 'utf-8',
+  ): Promise<string> {
+    const token = await this.installationToken(fullName);
+    const result = await this.request<{ sha?: unknown }>(`/repos/${fullName}/git/blobs`, {
+      method: 'POST',
+      token,
+      body:
+        encoding === 'base64'
+          ? { content: content.toString('base64'), encoding: 'base64' }
+          : { content: content.toString('utf8'), encoding: 'utf-8' },
+    });
+    const sha = nullableString(result.data.sha);
+    if (!sha) {
+      throw new GitHubPublishError('GitHub returned a blob without a SHA', {
+        status: null,
+        retryable: false,
+      });
+    }
+    return sha;
+  }
+
+  async createTree(
+    fullName: string,
+    baseTree: string,
+    entries: Array<{ path: string; mode: string; type: string; sha: string | null }>,
+  ): Promise<string> {
+    const token = await this.installationToken(fullName);
+    const result = await this.request<{ sha?: unknown }>(`/repos/${fullName}/git/trees`, {
+      method: 'POST',
+      token,
+      // Nested paths are accepted by this endpoint (verified against the real
+      // API): a path such as `a/b/c.txt` creates the intermediate trees.
+      body: {
+        base_tree: baseTree,
+        tree: entries.map((entry) =>
+          entry.sha === null
+            ? { path: entry.path, mode: entry.mode, type: entry.type, sha: null }
+            : { path: entry.path, mode: entry.mode, type: entry.type, sha: entry.sha },
+        ),
+      },
+    });
+    const sha = nullableString(result.data.sha);
+    if (!sha) {
+      throw new GitHubPublishError('GitHub returned a tree without a SHA', {
+        status: null,
+        retryable: false,
+      });
+    }
+    return sha;
+  }
+
+  async createCommit(
+    fullName: string,
+    input: {
+      message: string;
+      tree: string;
+      parents: string[];
+      author: { name: string; email: string; date: string };
+    },
+  ): Promise<string> {
+    const token = await this.installationToken(fullName);
+    const result = await this.request<{ sha?: unknown }>(`/repos/${fullName}/git/commits`, {
+      method: 'POST',
+      token,
+      body: {
+        message: input.message,
+        tree: input.tree,
+        parents: input.parents,
+        author: input.author,
+        committer: input.author,
+      },
+    });
+    const sha = nullableString(result.data.sha);
+    if (!sha) {
+      throw new GitHubPublishError('GitHub returned a commit without a SHA', {
+        status: null,
+        retryable: false,
+      });
+    }
+    return sha;
+  }
+
+  async updateBranch(
+    fullName: string,
+    branch: string,
+    sha: string,
+    options: { force: boolean },
+  ): Promise<void> {
+    const token = await this.installationToken(fullName);
+    await this.request(`/repos/${fullName}/git/refs/heads/${encodeURIComponent(branch)}`, {
+      method: 'PATCH',
+      token,
+      body: { sha, force: options.force },
+    });
+  }
+
+  async createPullRequest(
+    fullName: string,
+    input: { title: string; body: string; head: string; base: string; draft?: boolean },
+  ): Promise<GitHubPullRequest> {
+    const token = await this.installationToken(fullName);
+    const result = await this.request<Record<string, unknown>>(`/repos/${fullName}/pulls`, {
+      method: 'POST',
+      token,
+      body: {
+        title: input.title,
+        body: input.body,
+        head: input.head,
+        base: input.base,
+        draft: input.draft ?? false,
+      },
+    });
+    return parsePullRequest(result.data);
+  }
+
+  /**
+   * Finds a PR by head branch. A lost revert response leaves a real PR behind;
+   * adopting it on retry is what prevents a second rollback PR for one request.
+   */
+  async findPullRequestByHead(fullName: string, head: string): Promise<GitHubPullRequest | null> {
+    const token = await this.installationToken(fullName);
+    const [owner] = fullName.split('/');
+    const result = await this.request<Record<string, unknown>[]>(
+      `/repos/${fullName}/pulls?state=all&head=${encodeURIComponent(`${owner}:${head}`)}&per_page=10`,
+      { token },
+    );
+    const rows = Array.isArray(result.data) ? result.data : [];
+    const match = rows.find((row) => {
+      const rowHead = row.head as { ref?: unknown } | undefined;
+      return rowHead?.ref === head;
+    });
+    return match ? parsePullRequest(match) : null;
+  }
+
+  async getFileContent(
+    fullName: string,
+    path: string,
+    ref: string,
+  ): Promise<{ content: string; sha: string; encoding: string } | null> {
+    const token = await this.installationToken(fullName);
+    try {
+      const result = await this.request<{
+        content?: unknown;
+        sha?: unknown;
+        encoding?: unknown;
+      }>(
+        `/repos/${fullName}/contents/${path.split('/').map(encodeURIComponent).join('/')}?ref=${encodeURIComponent(ref)}`,
+        { token },
+      );
+      if (typeof result.data.content !== 'string' || typeof result.data.sha !== 'string') {
+        return null;
+      }
+      return {
+        content: result.data.content,
+        sha: result.data.sha,
+        encoding: typeof result.data.encoding === 'string' ? result.data.encoding : 'base64',
+      };
+    } catch (error) {
+      if (error instanceof GitHubPublishError && error.options.status === 404) return null;
+      throw error;
+    }
+  }
+}
+
+export const REVERT_PULL_REQUEST_MUTATION = `mutation($input: RevertPullRequestInput!) {
+  revertPullRequest(input: $input) {
+    revertPullRequest {
+      id
+      databaseId
+      number
+      url
+      headRefName
+      baseRefName
+      headRefOid
+      isDraft
+      state
+      title
+    }
+  }
+}`;
+
+function parseCommitRef(row: Record<string, unknown>): GitHubCommitRef {
+  const commit = row.commit as
+    | { message?: unknown; tree?: { sha?: unknown }; parent?: unknown }
+    | undefined;
+  const parents = Array.isArray(row.parents)
+    ? (row.parents as Array<{ sha?: unknown }>)
+        .map((parent) => (typeof parent.sha === 'string' ? parent.sha : ''))
+        .filter((sha) => sha.length > 0)
+    : Array.isArray(commit?.parent)
+      ? (commit.parent as Array<{ sha?: unknown }>)
+          .map((parent) => (typeof parent.sha === 'string' ? parent.sha : ''))
+          .filter((sha) => sha.length > 0)
+      : [];
+  const sha = typeof row.sha === 'string' ? row.sha : '';
+  const treeSha =
+    typeof row.tree === 'object' && row.tree !== null
+      ? nullableString((row.tree as { sha?: unknown }).sha)
+      : (nullableString(commit?.tree?.sha) ?? null);
+  if (!sha || !treeSha) {
+    throw new GitHubPublishError('GitHub returned a commit without identity or tree', {
+      status: null,
+      retryable: false,
+    });
+  }
+  return {
+    sha,
+    treeSha,
+    parents,
+    message:
+      typeof row.message === 'string'
+        ? row.message
+        : typeof commit?.message === 'string'
+          ? commit.message
+          : '',
+  };
 }
 
 /**

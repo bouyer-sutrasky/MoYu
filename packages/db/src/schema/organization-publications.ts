@@ -78,6 +78,23 @@ export const organizationPublications = pgTable(
     requestedMergeBy: uuid('requested_merge_by').references(() => owners.id, {
       onDelete: 'set null',
     }),
+    /**
+     * Projection of the newest rollback attempt for this PR (stage 5). The
+     * detailed, immutable history lives in `rollback_requests`; these columns
+     * keep the collapsed team-activity row a single-table read.
+     *
+     * `rollback_state = 'merged'` is the only signal that the PR was actually
+     * rolled back; an open or conflicted rollback PR is not.
+     */
+    rollbackPrNumber: integer('rollback_pr_number'),
+    rollbackPrUrl: text('rollback_pr_url'),
+    rollbackState: text('rollback_state'),
+    rollbackRequestedBy: uuid('rollback_requested_by').references(() => owners.id, {
+      onDelete: 'set null',
+    }),
+    rollbackCompleteness: text('rollback_completeness'),
+    rollbackMergedSha: text('rollback_merged_sha'),
+    rollbackMergedAt: timestamp('rollback_merged_at', { withTimezone: true }),
     createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
     updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
   },
@@ -102,6 +119,14 @@ export const organizationPublications = pgTable(
     check(
       'organization_publications_checks_state_check',
       sql`${table.checksState} in ('pending', 'passed', 'failed', 'unknown')`,
+    ),
+    check(
+      'organization_publications_rollback_state_check',
+      sql`${table.rollbackState} is null or ${table.rollbackState} in ('pending', 'creating', 'conflict', 'open', 'closed', 'merged', 'failed')`,
+    ),
+    check(
+      'organization_publications_rollback_completeness_check',
+      sql`${table.rollbackCompleteness} is null or ${table.rollbackCompleteness} in ('unknown', 'partial', 'complete')`,
     ),
   ],
 );

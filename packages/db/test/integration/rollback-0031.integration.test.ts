@@ -23,8 +23,59 @@ const ROLLBACK_0031 = path.join(
   'packages/db/migrations/rollback/0031_worried_morph.down.sql',
 );
 const FORWARD_0031 = path.join(ROOT, 'packages/db/migrations/0031_worried_morph.sql');
+const ROLLBACK_0032 = path.join(
+  ROOT,
+  'packages/db/migrations/rollback/0032_rollback_requests.down.sql',
+);
+const FORWARD_0032 = path.join(ROOT, 'packages/db/migrations/0032_rollback_requests.sql');
+const ROLLBACK_0033 = path.join(
+  ROOT,
+  'packages/db/migrations/rollback/0033_rollback_projection.down.sql',
+);
+const FORWARD_0033 = path.join(ROOT, 'packages/db/migrations/0033_rollback_projection.sql');
+const ROLLBACK_0035 = path.join(
+  ROOT,
+  'packages/db/migrations/rollback/0035_rollback_completeness_head.down.sql',
+);
+const ROLLBACK_0036 = path.join(
+  ROOT,
+  'packages/db/migrations/rollback/0036_rollback_conflict_head.down.sql',
+);
+const ROLLBACK_0037 = path.join(
+  ROOT,
+  'packages/db/migrations/rollback/0037_rollback_merge_authorization.down.sql',
+);
+const ROLLBACK_0038 = path.join(
+  ROOT,
+  'packages/db/migrations/rollback/0038_rollback_evidence.down.sql',
+);
+const ROLLBACK_0039 = path.join(
+  ROOT,
+  'packages/db/migrations/rollback/0039_rollback_restore_target.down.sql',
+);
+const FORWARD_0035 = path.join(ROOT, 'packages/db/migrations/0035_rollback_completeness_head.sql');
+const FORWARD_0036 = path.join(ROOT, 'packages/db/migrations/0036_rollback_conflict_head.sql');
+const FORWARD_0037 = path.join(
+  ROOT,
+  'packages/db/migrations/0037_rollback_merge_authorization.sql',
+);
+const FORWARD_0038 = path.join(ROOT, 'packages/db/migrations/0038_rollback_evidence.sql');
+const FORWARD_0039 = path.join(ROOT, 'packages/db/migrations/0039_rollback_restore_target.sql');
+const ROLLBACK_0034 = path.join(
+  ROOT,
+  'packages/db/migrations/rollback/0034_rollback_merge_link.down.sql',
+);
+const FORWARD_0034 = path.join(ROOT, 'packages/db/migrations/0034_rollback_merge_link.sql');
 
 let hash0031 = '';
+let hash0032 = '';
+let hash0033 = '';
+let hash0034 = '';
+let hash0035 = '';
+let hash0036 = '';
+let hash0037 = '';
+let hash0038 = '';
+let hash0039 = '';
 const databases: TestDatabase[] = [];
 
 function runScript(database: TestDatabase) {
@@ -104,6 +155,30 @@ describe('0031 rollback guards the merge audit', () => {
     hash0031 = createHash('sha256')
       .update(await readFile(FORWARD_0031))
       .digest('hex');
+    hash0032 = createHash('sha256')
+      .update(await readFile(FORWARD_0032))
+      .digest('hex');
+    hash0033 = createHash('sha256')
+      .update(await readFile(FORWARD_0033))
+      .digest('hex');
+    hash0034 = createHash('sha256')
+      .update(await readFile(FORWARD_0034))
+      .digest('hex');
+    hash0035 = createHash('sha256')
+      .update(await readFile(FORWARD_0035))
+      .digest('hex');
+    hash0036 = createHash('sha256')
+      .update(await readFile(FORWARD_0036))
+      .digest('hex');
+    hash0037 = createHash('sha256')
+      .update(await readFile(FORWARD_0037))
+      .digest('hex');
+    hash0038 = createHash('sha256')
+      .update(await readFile(FORWARD_0038))
+      .digest('hex');
+    hash0039 = createHash('sha256')
+      .update(await readFile(FORWARD_0039))
+      .digest('hex');
   });
 
   it('refuses while any merge operation exists', async () => {
@@ -152,6 +227,59 @@ describe('0031 rollback guards the merge audit', () => {
     const database = await createTestDatabase();
     databases.push(database);
 
+    // 0039 (restore target) is newest and goes first.
+    const restoreDown = spawnSync(
+      'psql',
+      [database.url, '-v', 'ON_ERROR_STOP=1', '-v', `hash=${hash0039}`, '-f', ROLLBACK_0039],
+      { encoding: 'utf8' },
+    );
+    expect(restoreDown.stderr).toBe('');
+    // 0038 (measurement coverage) comes next.
+    const evidenceDown = spawnSync(
+      'psql',
+      [database.url, '-v', 'ON_ERROR_STOP=1', '-v', `hash=${hash0038}`, '-f', ROLLBACK_0038],
+      { encoding: 'utf8' },
+    );
+    expect(evidenceDown.stderr).toBe('');
+    // 0037 (merge authorisation) comes next.
+    const authorizationDown = spawnSync(
+      'psql',
+      [database.url, '-v', 'ON_ERROR_STOP=1', '-v', `hash=${hash0037}`, '-f', ROLLBACK_0037],
+      { encoding: 'utf8' },
+    );
+    expect(authorizationDown.stderr).toBe('');
+    // 0036 (conflict head) is newer than 0035 and is reversed before it.
+    const conflictHeadDown = spawnSync(
+      'psql',
+      [database.url, '-v', 'ON_ERROR_STOP=1', '-v', `hash=${hash0036}`, '-f', ROLLBACK_0036],
+      { encoding: 'utf8' },
+    );
+    expect(conflictHeadDown.stderr).toBe('');
+    // 0035 (head-bound completeness) is later than 0034 and reversed first.
+    const completenessDown = spawnSync(
+      'psql',
+      [database.url, '-v', 'ON_ERROR_STOP=1', '-v', `hash=${hash0035}`, '-f', ROLLBACK_0035],
+      { encoding: 'utf8' },
+    );
+    expect(completenessDown.stderr).toBe('');
+    const laterDown = spawnSync(
+      'psql',
+      [database.url, '-v', 'ON_ERROR_STOP=1', '-v', `hash=${hash0034}`, '-f', ROLLBACK_0034],
+      { encoding: 'utf8' },
+    );
+    expect(laterDown.stderr).toBe('');
+    const projectionDown = spawnSync(
+      'psql',
+      [database.url, '-v', 'ON_ERROR_STOP=1', '-v', `hash=${hash0033}`, '-f', ROLLBACK_0033],
+      { encoding: 'utf8' },
+    );
+    expect(projectionDown.stderr).toBe('');
+    const requestsDown = spawnSync(
+      'psql',
+      [database.url, '-v', 'ON_ERROR_STOP=1', '-v', `hash=${hash0032}`, '-f', ROLLBACK_0032],
+      { encoding: 'utf8' },
+    );
+    expect(requestsDown.stderr).toBe('');
     const down = runScript(database);
     expect(down.stderr).toBe('');
     expect(down.status).toBe(0);

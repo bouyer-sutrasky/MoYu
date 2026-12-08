@@ -15,6 +15,7 @@ export * from './organizations';
 export * from './publications';
 export * from './repositories';
 export * from './review';
+export * from './rollbacks';
 export * from './runtime';
 export * from './tasks';
 export * from './task-followups';

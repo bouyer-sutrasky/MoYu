@@ -42,6 +42,49 @@ const ROLLBACK_0031 = path.join(
   'packages/db/migrations/rollback/0031_worried_morph.down.sql',
 );
 const FORWARD_0031 = path.join(ROOT, 'packages/db/migrations/0031_worried_morph.sql');
+const ROLLBACK_0032 = path.join(
+  ROOT,
+  'packages/db/migrations/rollback/0032_rollback_requests.down.sql',
+);
+const FORWARD_0032 = path.join(ROOT, 'packages/db/migrations/0032_rollback_requests.sql');
+const ROLLBACK_0033 = path.join(
+  ROOT,
+  'packages/db/migrations/rollback/0033_rollback_projection.down.sql',
+);
+const ROLLBACK_0035 = path.join(
+  ROOT,
+  'packages/db/migrations/rollback/0035_rollback_completeness_head.down.sql',
+);
+const ROLLBACK_0036 = path.join(
+  ROOT,
+  'packages/db/migrations/rollback/0036_rollback_conflict_head.down.sql',
+);
+const ROLLBACK_0037 = path.join(
+  ROOT,
+  'packages/db/migrations/rollback/0037_rollback_merge_authorization.down.sql',
+);
+const ROLLBACK_0038 = path.join(
+  ROOT,
+  'packages/db/migrations/rollback/0038_rollback_evidence.down.sql',
+);
+const ROLLBACK_0039 = path.join(
+  ROOT,
+  'packages/db/migrations/rollback/0039_rollback_restore_target.down.sql',
+);
+const FORWARD_0035 = path.join(ROOT, 'packages/db/migrations/0035_rollback_completeness_head.sql');
+const FORWARD_0036 = path.join(ROOT, 'packages/db/migrations/0036_rollback_conflict_head.sql');
+const FORWARD_0037 = path.join(
+  ROOT,
+  'packages/db/migrations/0037_rollback_merge_authorization.sql',
+);
+const FORWARD_0038 = path.join(ROOT, 'packages/db/migrations/0038_rollback_evidence.sql');
+const FORWARD_0039 = path.join(ROOT, 'packages/db/migrations/0039_rollback_restore_target.sql');
+const ROLLBACK_0034 = path.join(
+  ROOT,
+  'packages/db/migrations/rollback/0034_rollback_merge_link.down.sql',
+);
+const FORWARD_0033 = path.join(ROOT, 'packages/db/migrations/0033_rollback_projection.sql');
+const FORWARD_0034 = path.join(ROOT, 'packages/db/migrations/0034_rollback_merge_link.sql');
 
 let hash0026 = '';
 let hash0027 = '';
@@ -49,6 +92,14 @@ let hash0028 = '';
 let hash0029 = '';
 let hash0030 = '';
 let hash0031 = '';
+let hash0032 = '';
+let hash0033 = '';
+let hash0034 = '';
+let hash0035 = '';
+let hash0036 = '';
+let hash0037 = '';
+let hash0038 = '';
+let hash0039 = '';
 const databases: TestDatabase[] = [];
 
 function runScript(database: TestDatabase, file: string, scriptHash: string) {
@@ -105,6 +156,30 @@ describe('0026 rollback guard and authorised purge path', () => {
       .digest('hex');
     hash0031 = createHash('sha256')
       .update(await readFile(FORWARD_0031))
+      .digest('hex');
+    hash0032 = createHash('sha256')
+      .update(await readFile(FORWARD_0032))
+      .digest('hex');
+    hash0033 = createHash('sha256')
+      .update(await readFile(FORWARD_0033))
+      .digest('hex');
+    hash0034 = createHash('sha256')
+      .update(await readFile(FORWARD_0034))
+      .digest('hex');
+    hash0035 = createHash('sha256')
+      .update(await readFile(FORWARD_0035))
+      .digest('hex');
+    hash0036 = createHash('sha256')
+      .update(await readFile(FORWARD_0036))
+      .digest('hex');
+    hash0037 = createHash('sha256')
+      .update(await readFile(FORWARD_0037))
+      .digest('hex');
+    hash0038 = createHash('sha256')
+      .update(await readFile(FORWARD_0038))
+      .digest('hex');
+    hash0039 = createHash('sha256')
+      .update(await readFile(FORWARD_0039))
       .digest('hex');
   });
 
@@ -235,6 +310,44 @@ describe('0026 rollback guard and authorised purge path', () => {
 
     // Documented reverse order: 0029, 0028, then 0027, then 0026. Stage 1 still
     // needs 0025, so the stage-1 stop point is here; do not reverse 0025.
+    // 0035 adds the head-bound completeness columns and must be reversed first.
+
+    // 0039 (restore target) is newest and goes first.
+    const restoreDown = runScript(database, ROLLBACK_0039, hash0039);
+    if (restoreDown.status !== 0) {
+      return restoreDown;
+    }
+    // 0038 (measurement coverage) comes next.
+    const evidenceDown = runScript(database, ROLLBACK_0038, hash0038);
+    if (evidenceDown.status !== 0) {
+      return evidenceDown;
+    }
+    // 0037 (merge authorisation) comes next.
+    const authorizationDown = runScript(database, ROLLBACK_0037, hash0037);
+    if (authorizationDown.status !== 0) {
+      return authorizationDown;
+    }
+    // 0036 (conflict head) is newer than 0035 and must be reversed before it.
+    const conflictHead = runScript(database, ROLLBACK_0036, hash0036);
+    if (conflictHead.status !== 0) {
+      return conflictHead;
+    }
+
+    const completenessHead = runScript(database, ROLLBACK_0035, hash0035);
+
+    if (completenessHead.status !== 0) {
+      return completenessHead;
+    }
+
+    const rollbackLinkDown = runScript(database, ROLLBACK_0034, hash0034);
+    expect(rollbackLinkDown.stderr).toBe('');
+    expect(rollbackLinkDown.status).toBe(0);
+    const rollbackProjectionDown = runScript(database, ROLLBACK_0033, hash0033);
+    expect(rollbackProjectionDown.stderr).toBe('');
+    expect(rollbackProjectionDown.status).toBe(0);
+    const rollbackRequestsDown = runScript(database, ROLLBACK_0032, hash0032);
+    expect(rollbackRequestsDown.stderr).toBe('');
+    expect(rollbackRequestsDown.status).toBe(0);
     const mergeAuditDown = runScript(database, ROLLBACK_0031, hash0031);
     expect(mergeAuditDown.stderr).toBe('');
     expect(mergeAuditDown.status).toBe(0);

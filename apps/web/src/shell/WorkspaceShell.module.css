@@ -3351,6 +3351,25 @@
   color: var(--dsw-alias-state-success-primary);
 }
 
+.teamRollback {
+  padding: 1px 8px;
+  border: 1px solid color-mix(in srgb, var(--dsw-alias-state-warn-label) 40%, transparent);
+  border-radius: 999px;
+  color: var(--dsw-alias-state-warn-label);
+  font: var(--dsw-font-xxxs-11);
+}
+
+.teamRollback[data-rollback='merged'] {
+  border-color: color-mix(in srgb, var(--dsw-alias-state-success-primary) 45%, transparent);
+  color: var(--dsw-alias-state-success-primary);
+}
+
+.teamRollback[data-rollback='closed'],
+.teamRollback[data-rollback='failed'] {
+  border-color: var(--dsw-alias-border-l3);
+  color: var(--dsw-alias-label-tertiary);
+}
+
 .teamMeta {
   display: flex;
   flex-wrap: wrap;

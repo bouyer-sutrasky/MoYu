@@ -29,6 +29,16 @@ export const mergeReasonCodeSchema = z.enum([
   'merge_queue_method_unknown',
   'merge_queue_method_unsupported',
   'permission_missing',
+  /**
+   * A rollback whose reverse application has not restored every file the source
+   * PR touched. It is a real safety gate: merging it would silently keep part of
+   * the change while the team activity claims the PR was rolled back.
+   */
+  'rollback_incomplete',
+  /** The rollback head no longer has the restore target's Git tree. */
+  'rollback_tree_changed',
+  /** The target branch moved after this rollback was built. */
+  'rollback_base_moved',
 ]);
 
 export type MergeReasonCode = z.infer<typeof mergeReasonCodeSchema>;

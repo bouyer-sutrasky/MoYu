@@ -1,0 +1,91 @@
+{
+  "repository": "bouyer-sutrasky/m4-github-probe",
+  "startedAt": "2026-12-07T05:13:48.308Z",
+  "identity": "deployment admin token (Bouyer12), not a GitHub App installation",
+  "mergeQueue": "the rehearsal repository has no merge queue enabled",
+  "a": {
+    "number": 272,
+    "url": "https://github.com/bouyer-sutrasky/m4-github-probe/pull/272",
+    "headSha": "b35c23bd60cc57592e6624f2e0a19535b709cf28",
+    "squashSha": "79bafc7cfc61da0b55187a7f8c61c507d190a3b5"
+  },
+  "b": {
+    "number": 273,
+    "url": "https://github.com/bouyer-sutrasky/m4-github-probe/pull/273",
+    "headSha": "c0d95479316cbab646d834ab2cfc06d856e3efc4",
+    "squashSha": "3ea6cd57549737010e3f06e874e8e87b168ef38a"
+  },
+  "rollback": {
+    "state": "open",
+    "prNumber": 274,
+    "prUrl": "https://github.com/bouyer-sutrasky/m4-github-probe/pull/274",
+    "branch": "revert-272-main-conflict-2cb52f5c",
+    "message": null
+  },
+  "duplicateReused": true,
+  "memberMergeRefused": true,
+  "rollbackCiFailure": {
+    "blocked": true,
+    "directRefused": true,
+    "reasons": [
+      "checks_failed"
+    ]
+  },
+  "rollbackCiRecovered": {
+    "storedHead": "ddb15daa5d0467c7f0aa708d6a9be6b7932b7810",
+    "liveHead": "ddb15daa5d0467c7f0aa708d6a9be6b7932b7810",
+    "headConverged": true
+  },
+  "rollbackMerge": {
+    "requestedBy": "IceLindesy666",
+    "approvedHead": "ddb15daa5d0467c7f0aa708d6a9be6b7932b7810"
+  },
+  "rollbackMerged": {
+    "state": "merged",
+    "mergedSha": "7f07f056617b20e7e0c5f59a860f21b94232beb7",
+    "rollbackHeadSha": "ddb15daa5d0467c7f0aa708d6a9be6b7932b7810",
+    "sourceMarkedRolledBack": "merged",
+    "sourceSquashShaUnchanged": true
+  },
+  "behaviour": {
+    "aFile": "stage5-a-1796620428308.mjs",
+    "bFile": "stage5-b-1796620428308.mjs",
+    "aFilePresent": false,
+    "aFileContent": null,
+    "bFilePresent": false,
+    "mainHead": "7f07f056617b20e7e0c5f59a860f21b94232beb7",
+    "recentCommits": [
+      "7f07f05 Revert \"PR #272\"（MoYu 回滚） (#274)",
+      "3ea6cd5 stage5 rehearsal: add unrelated change B (#273)",
+      "79bafc7 stage5 rehearsal: add behaviour A (#272)",
+      "3dccc6d Revert \"PR #268\"（MoYu 回滚，需要处理冲突） (#270)",
+      "e721c48 stage5 rehearsal: rewrite the same overlap line (F) (#269)",
+      "dd8f063 stage5 rehearsal: rewrite the overlap line (E) (#268)",
+      "6ad36e4 stage5 rehearsal: add the overlap file (#267)",
+      "eb3fbec stage5 rehearsal: edit the bottom of the same file (#265)"
+    ],
+    "bFileUndoneWithA": true
+  },
+  "restoreTarget": {
+    "sourcePr": 272,
+    "sourceSquash": "79bafc7cfc61da0b55187a7f8c61c507d190a3b5",
+    "restoreTargetSha": "3dccc6d35b52442e5851c530c1bfb5447997600f",
+    "rollbackPr": 274,
+    "rollbackMergedSha": "7f07f056617b20e7e0c5f59a860f21b94232beb7"
+  },
+  "treeComparison": {
+    "expectedEntries": 83,
+    "actualEntries": 83,
+    "mismatchCount": 0,
+    "mismatches": [],
+    "identical": true
+  },
+  "checkout": {
+    "head": "7f07f056617b20e7e0c5f59a860f21b94232beb7",
+    "tree": "683e0da34d0505b038be5ce28a234db96e6ec666",
+    "restoreTargetTree": "683e0da34d0505b038be5ce28a234db96e6ec666",
+    "identical": true
+  },
+  "finishedAt": "2026-12-07T05:16:53.033Z",
+  "note": "Real GitHub REST/GraphQL calls and a real PostgreSQL database. The GitHub identity is the deployment admin token because this host has no GitHub App installation; App-installation authorship and App-only permissions remain unverified."
+}

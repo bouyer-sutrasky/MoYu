@@ -438,6 +438,17 @@ export async function listTeamActivity(
         ? { loginName: requester.loginName, displayName: requester.displayName }
         : null,
       status: toActivityStatus(publication.prState),
+      // The rollback badge comes from the same single-table projection; an open
+      // rollback PR is never reported as a completed rollback.
+      rollback: publication.rollbackState
+        ? {
+            state: publication.rollbackState as NonNullable<
+              TeamActivityData['items'][number]['rollback']
+            >['state'],
+            prNumber: publication.rollbackPrNumber,
+            canInitiate: false,
+          }
+        : null,
       createdAt: publication.createdAt.toISOString(),
       updatedAt: publication.updatedAt.toISOString(),
     };

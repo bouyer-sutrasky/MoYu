@@ -158,6 +158,53 @@ PR 返回 409，且不会改变第一条 PR 的已有（含失败）操作。重
 （GitHub 合并/入队应答）。团队动态投影同时保存 `merged_sha` 与 `merged_at`，供阶段 5 回滚
 定位真实源 PR 与落地 SHA。
 
+## 阶段 5 回滚、跨阶段验收与发布交接
+
+阶段 5 增加三张/组结构：`0032_rollback_requests` 新建 `rollback_requests`（一次成员发起的回滚
+及其完整历史），`0033_rollback_projection` 给 `organization_publications` 增加只读投影列，
+`0034_rollback_merge_link` 给 `publication_merge_operations` 增加 `rollback_request_id`。
+回滚 PR 的合并仍走阶段 4 的同一套资格判断、SHA 绑定、审批与机器人 squash 执行路径。
+
+| 接口 | 请求 | 响应/约束 |
+| --- | --- | --- |
+| GET /api/v1/organizations/:id/activity/:activityId/rollbacks | 无 | 仅组织成员。返回该 PR 的回滚历史（新的在前，包含已关闭未合入的记录）、`canInitiate` 与全部拒绝原因。每项含回滚状态、发起账号、原 PR 编号/URL、原合并 SHA、目标分支、**恢复目标 SHA（`restoreTargetSha`）**、回滚 PR、`diffHeadSha`、回滚 PR 差异、阶段 4 `eligibility`、最近一次回滚合并操作。 |
+| POST /api/v1/organizations/:id/activity/:activityId/rollbacks | `{clientRequestId}` | 仅组织成员。服务端从已发布行读取原 PR 与目标分支，并用 GitHub 重新确认原 PR 已合并、读取实际 squash 提交（`merge_commit_sha`）；浏览器不能传 PR、仓库或 SHA。已有进行中回滚（`pending/creating/conflict/open`）时复用同一记录并返回 `reused:true`；同一 `clientRequestId` 幂等；已关闭/失败的历史保留但不阻止新回滚；原 PR 已实际回滚后返回 409。返回 202。 |
+| POST /api/v1/organizations/:id/activity/:activityId/rollbacks/:rollbackId/merge | `{clientRequestId, headSha}` | **仅已通过管理员 Passkey 解锁的管理员**（普通成员 403）。回滚 PR 走阶段 4 相同的资格判断（必需 CI、SHA 绑定、审批、分支规则、merge queue、GitHub 可合并状态），不满足时 409 且不创建操作；满足时创建 `kind='rollback'` 并记录 `authorized_by/authorized_at`，由同一 worker 以完整 head 请求 squash 合并。 |
+| GET /api/v1/organizations/:id/activity/:activityId/recovery-guide | 无 | 仅组织成员。分别给出代码、数据库迁移、部署三类恢复说明；代码部分给出恢复目标 SHA、回滚 PR 与分支；数据库部分读取原 squash 提交是否新增 `packages/db/migrations/*.sql`，读不到时明确写「无法确认」。 |
+
+回滚的语义是**整棵 Git tree 重置**，不是文本反向应用：
+
+- 恢复目标是原 PR 实际 squash 合入提交（`sourceMergedSha`）的**第一父提交**（`base_parent_sha`）。
+- 回滚分支从目标分支**当前 tip** 创建，只有一个提交，其 tree 就是恢复目标的 tree；因此合入后
+  目标分支的 Git tree 与恢复目标完全一致，目标版本之后的改动也随之撤销。
+- 不做三路行合并、不判断冲突解法、不做自动完整性或行为等价判定；验收只看**实际合入提交的 Git
+  tree** 是否与恢复目标一致。
+- **合入必须得到指定 tree**：GitHub 会把 PR squash 到**当前**目标分支，所以（a）候选 head 的
+  tree 必须仍等于恢复目标 tree，（b）目标分支 tip 必须仍是创建回滚时的基线。任一变化都会让
+  合并得不到指定 tree，因此 `canRequestMerge`、直接 API 与 worker 都拒绝，要求重新发起回滚并
+  重新授权（`rollback_tree_changed` / `rollback_base_moved`）。
+- **合入后按实际 SHA 核对**：只有实际合入提交的 tree 等于恢复目标才标记「已回滚」；外部或队列
+  合入得到别的 tree 时记为失败并保存实际 SHA 与说明，团队动态不会声称已回滚。
+- **重试按本请求识别远端对象**：分支名带本回滚请求 id；重试按该 ref＋恢复目标 tree＋创建基线
+  识别已创建的 ref/PR 并复用，不会认领同名旧 PR，也不会重建一个不同 SHA 的提交。
+- 差异与授权针对同一个 head：`pullRequest.headSha`、`diffHeadSha` 与 `files` 来自同一份读取；
+  读取期间 head 变化或读取失败时不渲染差异并提示刷新，避免授权没看过的版本。
+
+## 回滚语义与权限边界
+
+- 回滚把目标分支恢复为**原 PR 合入前的版本**：恢复目标是该 PR 实际 squash 合入提交
+  （`sourceMergedSha`）的**第一父提交**。回滚 PR 基于目标分支**当前 tip** 创建，合入后目标分支
+  的完整 Git tree 与该恢复目标一致；目标版本之后落在该分支上的改动也会随恢复一起撤销。
+- 不判断「只撤销原 PR」、不做文本三路合并、不做冲突解法、不做行为等价或自动完整性判定；
+  验收只看实际合入提交的 Git tree 是否与恢复目标一致。
+- 五名成员都可以**发起回滚、跟踪状态、查看差异**。**合并由管理员复核并授权**：只有 `role =
+  admin` 且该会话已通过管理员 Passkey 解锁的账号，才能对**当前完整 head** 请求合并；按钮
+  （`canRequestMerge`）、直接 API（普通成员 403）与后台 worker 执行同一规则。
+- 沿用阶段四的必需 CI、仓库审批、GitHub 可合并状态与完整 head SHA 绑定；只有实际合入才标记
+  「已回滚」，并保留发起人、授权管理员、确认 head、执行身份与实际合并 SHA 的审计。
+- **差异与授权针对同一个 head**：概览返回的 `pullRequest.headSha`、`diffHeadSha` 与差异都来自
+  同一份读取；读取期间 head 变化或读取失败时不渲染差异并给出提示，避免授权没看过的版本。
+
 ## 仓库、任务与消息
 
 | 接口 | 主要字段与语义 |
