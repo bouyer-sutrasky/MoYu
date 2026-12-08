@@ -55,6 +55,30 @@ isolated deployment keeps that credential store elsewhere. A missing source
 fails `prepare` with the source path rather than starting a runtime that cannot
 verify its GitHub account.
 
+### Pinned shared-repository identity
+
+An organisation-shared repository must have a fixed low-privilege runtime
+identity; the supervisor refuses to start it as the supervisor uid, root, or
+the GitHub App broker uid. Pin it in `/etc/moyu-m6c/instances.json` together
+with a dedicated `runtimeHome`:
+
+1. create a nologin group/user with a fixed uid/gid and a home under
+   `/var/lib/moyu-m6c/homes/<profile>`;
+2. add `runtimeUid`, `runtimeGid` and `runtimeHome` to the repository's
+   `instances.json` entry (all three are required together);
+3. restart the supervisor, which reads the manifest at start;
+4. wake the instance and verify `/proc/<pid>/status` shows that uid/gid and
+   that `HOME`/`DSH_HOME` point at the pinned home.
+
+The published artifact and its `node_modules` must be readable and traversable
+by that uid. `build-patched.sh` normalizes the artifact to `a+rX`; a mode-0700
+`node_modules` makes the runtime fail to import `dsh-superagent` with `EACCES`.
+
+A shared repository also requires the GitHub App broker
+(`GITHUB_APP_BROKER_UID/GID`, `GITHUB_APP_BROKER_SOCKET`,
+`GITHUB_APP_BROKER_TOKENS_FILE`, `GITHUB_APP_RUNTIME_HELPER`). Without it the
+supervisor rejects the shared switch even when the runtime identity is pinned.
+
 ## Start and stop
 
 Migrations run **before** the supervisor starts because it reads
