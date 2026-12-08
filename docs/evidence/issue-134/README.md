@@ -77,7 +77,37 @@ chmod -R a+rX /opt/moyu-m6c/artifacts/superagent-db558b72cc81/node_modules
 `{"sharedRepository":true}` HTTP 200。该端点只确认 runtime 接受共享模式请求，
 不代表 GitHub App broker 凭据已就绪；共享切换仍会在 supervisor 处被拒绝。
 
-### 3. 管理员重新绑定尝试
+### 3. 修改后 build-patched.sh 生成的制品验证
+
+复审要求验证由修改后的脚本生成的制品，而不是只验证手工调整权限的现有制品。
+2026-12-08 从 pristine `6337fc8` 源构建到新目录：
+
+```text
+./integrations/superagent/build-patched.sh \
+  /root/src/upstream/superagent-tar/dsh-superagent-prototype-6337fc823ce2 \
+  /opt/moyu-m6c/artifacts/superagent-issue134-20261208T105027Z
+```
+
+源 `node_modules` 为 `0700`；构建 exit 0，33 个补丁全部应用，发布后
+`$OUT` 与 `$OUT/node_modules` 均为 `0755`。关键哈希：
+
+```text
+lib/index.js 44f460b48035aaccc370c15f3139bbc7e47ba035628e9058916cd5dc36ecea10
+package.json d428e669805ea1dfb6a4900bddbffe3cafb8f06a0b1eb139266c2b2f6b94b021
+```
+
+以 uid/gid 6205 验证：
+
+- `require('zod')`、`require('proper-lockfile')` 从新制品加载成功；
+- 用 `setpriv --reuid=6205 --regid=6205 --init-groups --no-new-privs` 启动
+  `dsh --profile issue134-check --no-open`（临时 home
+  `/tmp/issue134-artifact-runtime`，端口 3599），6 秒内输出 `dsh web`；
+  `/proc/<pid>/status` 的 Uid/Gid 均为 6205；
+- 日志中 `failed to import` 与 `EACCES` 均为 0 次。
+
+验证进程组已终止，临时 home 已清理；该制品只用于验证，没有切换生产 profile。
+
+### 4. 管理员重新绑定尝试
 
 使用自动化浏览器登录 `sutrasky`（账号名会话；该账号当前未强制 Passkey 登录），
 管理员页面显示「等待管理员绑定仓库」和「需要管理员 Passkey 解锁」。点击解锁时：
