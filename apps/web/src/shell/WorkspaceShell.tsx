@@ -288,6 +288,12 @@ export function WorkspaceShell({
   const pendingOpenRef = useRef<{ conversationId: string; repositoryId: string } | null>(null);
   const routeRef = useRef(route);
   const routeApplySeqRef = useRef(0);
+  /**
+   * A route the shell generated as a fallback for an unavailable target. It is
+   * not a user-opened destination and must not be persisted as the last-opened
+   * repository; the exact route object is consumed on the next apply.
+   */
+  const fallbackRouteRef = useRef<WorkspaceRoute | null>(null);
   const seenEventIdsRef = useRef<Set<string>>(new Set());
   const pageOpenedAtRef = useRef(Date.now());
   routeRef.current = route;
@@ -1510,14 +1516,13 @@ export function WorkspaceShell({
 
     if (desired.repositoryId && !repositories.some((item) => item.id === desired.repositoryId)) {
       setRouteNotice({ text: '要恢复的仓库不存在或没有访问权限，已回到可访问的仓库。' });
-      commitRoute(
-        {
-          ...desired,
-          repositoryId: fallbackRepositoryId,
-          conversationId: null,
-        },
-        { replace: true },
-      );
+      const repaired = {
+        ...desired,
+        repositoryId: fallbackRepositoryId,
+        conversationId: null,
+      };
+      fallbackRouteRef.current = repaired;
+      commitRoute(repaired, { replace: true });
       return;
     }
 
@@ -1529,12 +1534,14 @@ export function WorkspaceShell({
     const managementAddress = Boolean(
       desired.repositories || desired.settings || desired.organization,
     );
-    if (
-      !managementAddress &&
-      desired.repositoryId &&
-      lastOpenedRepositoryId !== desired.repositoryId
-    ) {
-      rememberOpenedRepository(desired.repositoryId);
+    if (!managementAddress && desired.repositoryId) {
+      if (fallbackRouteRef.current === desired) {
+        // The address was invalid and the shell substituted this route; the
+        // owner did not choose it, so the previous last-opened value stands.
+        fallbackRouteRef.current = null;
+      } else if (lastOpenedRepositoryId !== desired.repositoryId) {
+        rememberOpenedRepository(desired.repositoryId);
+      }
     }
 
     // 我的任务 and the organisation page are owner-wide surfaces. Resolve a
@@ -1650,7 +1657,9 @@ export function WorkspaceShell({
     const target = route.repositories ?? superagent;
     if (!target) return;
     if (target.repositoryId && repositories.some((item) => item.id === target.repositoryId)) {
-      if (lastOpenedRepositoryId !== target.repositoryId) {
+      if (fallbackRouteRef.current === route) {
+        fallbackRouteRef.current = null;
+      } else if (lastOpenedRepositoryId !== target.repositoryId) {
         rememberOpenedRepository(target.repositoryId);
       }
       return;
@@ -1671,7 +1680,10 @@ export function WorkspaceShell({
             ? { section: 'superagent' as const, repositoryId, group: superagent.group }
             : { ...superagent, repositoryId },
         };
-    if (next) commitRoute(next, { replace: true });
+    if (next) {
+      fallbackRouteRef.current = next;
+      commitRoute(next, { replace: true });
+    }
   }, [
     route,
     repositories,
