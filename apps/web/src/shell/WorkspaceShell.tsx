@@ -289,13 +289,15 @@ export function WorkspaceShell({
   const routeRef = useRef(route);
   const routeApplySeqRef = useRef(0);
   /**
-   * A route the shell generated as a fallback for an unavailable target. It is
-   * not a user-opened destination, so it must never be persisted as the
-   * last-opened repository. The marker stays while the address keeps resolving
-   * to that same fallback (a background repository refresh re-applies it) and is
-   * dropped only when the owner navigates to a different target.
+   * Fallbacks are tracked per surface: an unavailable Work repository and an
+   * unavailable management target are independent. A repaired Work context
+   * must not stop a valid `manageRepo` in the same address from being recorded,
+   * and vice versa. Each marker stays while its surface keeps resolving to the
+   * substituted repository (a background repository refresh re-applies the same
+   * route) and is dropped only when the owner navigates that surface elsewhere.
    */
-  const fallbackRouteRef = useRef<WorkspaceRoute | null>(null);
+  const fallbackWorkRepositoryIdRef = useRef<string | null>(null);
+  const fallbackManagementRepositoryIdRef = useRef<string | null>(null);
   const seenEventIdsRef = useRef<Set<string>>(new Set());
   const pageOpenedAtRef = useRef(Date.now());
   routeRef.current = route;
@@ -1523,7 +1525,9 @@ export function WorkspaceShell({
         repositoryId: fallbackRepositoryId,
         conversationId: null,
       };
-      fallbackRouteRef.current = repaired;
+      // Only the Work context was substituted; a management target in the same
+      // address is resolved separately by its own effect.
+      fallbackWorkRepositoryIdRef.current = fallbackRepositoryId;
       commitRoute(repaired, { replace: true });
       return;
     }
@@ -1537,13 +1541,13 @@ export function WorkspaceShell({
       desired.repositories || desired.settings || desired.organization,
     );
     if (!managementAddress && desired.repositoryId) {
-      const fallback = fallbackRouteRef.current;
-      if (fallback && sameWorkspaceRoute(fallback, desired)) {
-        // The address was invalid and the shell substituted this route; the
-        // owner did not choose it, so the previous last-opened value stands.
-        // Keep the marker: a repository refresh re-applies the same fallback.
+      const fallback = fallbackWorkRepositoryIdRef.current;
+      if (fallback === desired.repositoryId) {
+        // The Work context was invalid and the shell substituted this target;
+        // the owner did not choose it, so the previous last-opened value
+        // stands. Keep the marker: a repository refresh re-applies it.
       } else {
-        if (fallback) fallbackRouteRef.current = null;
+        if (fallback) fallbackWorkRepositoryIdRef.current = null;
         if (lastOpenedRepositoryId !== desired.repositoryId) {
           rememberOpenedRepository(desired.repositoryId);
         }
@@ -1663,11 +1667,11 @@ export function WorkspaceShell({
     const target = route.repositories ?? superagent;
     if (!target) return;
     if (target.repositoryId && repositories.some((item) => item.id === target.repositoryId)) {
-      const fallback = fallbackRouteRef.current;
-      if (fallback && sameWorkspaceRoute(fallback, route)) {
-        // Same rule as Work: a substituted target is not an owner choice.
+      const fallback = fallbackManagementRepositoryIdRef.current;
+      if (fallback === target.repositoryId) {
+        // The management target was substituted, so it is not an owner choice.
       } else {
-        if (fallback) fallbackRouteRef.current = null;
+        if (fallback) fallbackManagementRepositoryIdRef.current = null;
         if (lastOpenedRepositoryId !== target.repositoryId) {
           rememberOpenedRepository(target.repositoryId);
         }
@@ -1691,7 +1695,7 @@ export function WorkspaceShell({
             : { ...superagent, repositoryId },
         };
     if (next) {
-      fallbackRouteRef.current = next;
+      fallbackManagementRepositoryIdRef.current = repositoryId;
       commitRoute(next, { replace: true });
     }
   }, [

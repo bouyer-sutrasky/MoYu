@@ -612,6 +612,23 @@ async function directLinkMemory(state, version, browser, checks) {
   checks[`${prefix}.invalidLinkKeepsRememberedRepository`] =
     (await managementHeading(page)) === WORK_REPOSITORY;
 
+  // The Work context can be invalid while the management target in the same
+  // address is valid. Repairing the Work context must not mark that management
+  // target as a fallback: B itself is an owner-opened destination.
+  await page.goto(`${base}/?repo=${A}`, { waitUntil: 'domcontentloaded' });
+  await page.getByRole('heading', { name: 'moyu-ui-lab-01-long-repository' }).waitFor();
+  await seedRemembered(A);
+  await page.goto(`${base}/?repo=${invalidRepository}&view=repositories&manageRepo=${B}`, {
+    waitUntil: 'domcontentloaded',
+  });
+  checks[`${prefix}.invalidWorkContextKeepsManagementTarget`] =
+    (await managementHeading(page)) === SELECTED_REPOSITORY;
+  await page.goto(base, { waitUntil: 'domcontentloaded' });
+  await page.getByRole('heading', { name: '我的任务' }).waitFor();
+  await page.getByRole('button', { name: '仓库', exact: true }).click();
+  checks[`${prefix}.invalidWorkContextManagementSurvivedLeave`] =
+    (await managementHeading(page)) === SELECTED_REPOSITORY;
+
   await context.close();
 }
 
@@ -779,6 +796,8 @@ async function main() {
       checks['after.historyDirectLinkRemembered'] === true,
       checks['after.invalidLinkKeepsRememberedRepository'] === true,
       checks['after.fallbackRouteReapplied'] === true,
+      checks['after.invalidWorkContextKeepsManagementTarget'] === true,
+      checks['after.invalidWorkContextManagementSurvivedLeave'] === true,
       checks['after.refreshRaceKeptCurrentOrganization'] === true,
       checks['after.darkDesktop'] === true,
       checks['after.darkMobile'] === true,
