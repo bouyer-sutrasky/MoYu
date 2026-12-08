@@ -32,6 +32,13 @@ export interface TaskRow {
   decision: Record<string, unknown>;
   routingTargetTicketId: string | null;
   runtimeLeaseId: string | null;
+  runtimeEnded?: Record<string, unknown>;
+  completedConfirmedAt?: Date | null;
+  completedConfirmedBy?: string | null;
+  reopenedAt?: Date | null;
+  reopenedBy?: string | null;
+  reopenCount?: number;
+  pendingApprovals?: number;
   version: number;
   createdAt: Date;
   updatedAt: Date;
@@ -47,6 +54,9 @@ export const TASK_COLUMNS = `
   t.plan_revision as "planRevision", t.stop_requested_at as "stopRequestedAt", t.stopped_at as "stoppedAt",
   t.stop_evidence as "stopEvidence", t.decision as "decision",
   t.routing_target_ticket_id as "routingTargetTicketId", t.runtime_lease_id as "runtimeLeaseId",
+  t.runtime_ended as "runtimeEnded", t.completed_confirmed_at as "completedConfirmedAt",
+  t.completed_confirmed_by as "completedConfirmedBy", t.reopened_at as "reopenedAt",
+  t.reopened_by as "reopenedBy", t.reopen_count as "reopenCount", t.pending_approvals as "pendingApprovals",
   t.version, t.created_at as "createdAt", t.updated_at as "updatedAt"
 `;
 
@@ -69,7 +79,24 @@ export function taskModel(row: TaskRow): ModelSelection | null {
   };
 }
 
+/** The stored runtime terminal fact, or null when it is empty or unreadable. */
+export function runtimeEndedOf(value: Record<string, unknown>): TaskSummary['runtimeEnded'] {
+  if (!value || typeof value !== 'object') return null;
+  const { at, by, outcome, reason } = value;
+  if (typeof at !== 'string' || typeof by !== 'string' || typeof outcome !== 'string') return null;
+  if (by !== 'executor' && by !== 'human') return null;
+  if (!['completed', 'merged', 'closed', 'dropped', 'stopped'].includes(outcome)) return null;
+  return {
+    at,
+    by,
+    outcome: outcome as NonNullable<TaskSummary['runtimeEnded']>['outcome'],
+    ...(typeof reason === 'string' && reason ? { reason } : {}),
+  };
+}
+
 export function taskSummary(row: TaskRow): TaskSummary {
+  const runtimeEnded = runtimeEndedOf(row.runtimeEnded ?? {});
+  const pendingApprovals = row.pendingApprovals ?? 0;
   return {
     id: row.id,
     conversationId: row.conversationId,
@@ -91,6 +118,20 @@ export function taskSummary(row: TaskRow): TaskSummary {
     stopEvidence: row.stopEvidence,
     decision: taskDecision(row),
     lastOperation: null,
+    runtimeEnded,
+    completedConfirmedAt: row.completedConfirmedAt?.toISOString() ?? null,
+    completedConfirmedBy: row.completedConfirmedBy ?? null,
+    reopenedAt: row.reopenedAt?.toISOString() ?? null,
+    reopenedBy: row.reopenedBy ?? null,
+    reopenCount: row.reopenCount ?? 0,
+    pendingApprovals,
+    availableActions: {
+      complete: row.state === 'awaiting_review' && pendingApprovals === 0,
+      reopen:
+        row.state === 'completed' &&
+        (runtimeEnded === null || runtimeEnded?.outcome === 'completed'),
+      approvals: pendingApprovals > 0,
+    },
     version: row.version,
     createdAt: row.createdAt.toISOString(),
     updatedAt: row.updatedAt.toISOString(),
@@ -107,11 +148,17 @@ export function stateFromSnapshot(value: unknown): string | null {
   return parsed.success ? parsed.data : null;
 }
 
-/** Maps an upstream ticket outcome to the platform's projection state. */
-export function endedState(outcome: unknown): string {
+/**
+ * Maps an upstream ticket end to the platform's projection state. A round end
+ * by the executor is the owner's confirmation state, not a terminal one; a
+ * person's completion and a PR merge/close are terminal.
+ */
+export function endedState(outcome: unknown, by?: unknown, reviewRequired?: unknown): string {
   switch (outcome) {
     case 'merged':
+      return 'completed';
     case 'completed':
+      return by === 'executor' && reviewRequired === true ? 'awaiting_review' : 'completed';
     case 'dropped':
       return 'completed';
     case 'closed':

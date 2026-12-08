@@ -1,0 +1,1012 @@
+diff --git a/docs/007-architecture.md b/docs/007-architecture.md
+index 8f1e1fd..b875170 100644
+--- a/docs/007-architecture.md
++++ b/docs/007-architecture.md
+@@ -420,14 +420,14 @@ Some generic modules still refer directly to GitHub or Feishu:
+ | `tests/bridge.spec.ts` | The machine Bridge: bearer auth and readiness, capabilities and models, Trigger delivery and its 409/422/503 answers, the duplicate ticket lookup, event paging and the fsynced append-only log across a restart, the ticket snapshot, `projectTicketState` row by row, and `task.progress` from worker Session events |
+ | `tests/ticket-freeze.spec.ts` | The frozen execution spec: parsing it from a workspace Trigger, copying model/base/mode onto the accepted Ticket, leaving other Sources without one, and the launch-time model validation that never falls back |
+ | `tests/discussion.spec.ts` | Discussion mode: the read-only tool allow-list and permission preset, the read-only worktree boundary and refusal of local tools such as subagent, the work tools and `danger-full-access` for execute, replacing the restriction when the mode changes, the discussion assignment text, and `discussing` state projection |
+-| `tests/pause.spec.ts` | A human pause and resume: Inputs and attention kept, the Executor pause, `stoppedAt` evidence and failures, resume admission and ticket identity, starting a discuss plan, non-retryability, and `DshExecutor.pause` stopping jobs with its evidence |
++| `tests/pause.spec.ts` | A human pause and resume: Inputs and attention kept, the Executor pause, `stoppedAt` evidence and failures, resume admission and ticket identity, starting a discuss plan, non-retryability, the owner's completion and reopen of a reviewed platform ticket, real approval requests and decisions, and `DshExecutor.pause` stopping jobs with its evidence |
+ | `tests/admission.spec.ts` | Execution admission in the core: retry/start/admit without a usable token, an invalid or stale generation, the repository-wide fence for delayed Triggers, and pause-before-admit creating no Assignment |
+ | `tests/pause-start.spec.ts` | A stop before or during the start lands in bounded time: a Web ticket whose launch is still preparing settles `stoppedAt` and ends that start, a GitHub ticket paused in `pending_admission` with no Assignment settles too, another process of the shared harness cannot fail a clean stop, the resume of a start that never reached a worker is accepted, and a launch-abort timeout keeps the placeholder until a stop check of the original pause operation proves the stop and then allows exactly one resume |
+ | `tests/prepare-progress.spec.ts` | The Executor's checkout phase reported to the machine Bridge: a successful prepare says the workspace is ready and the worker is starting, a failed checkout names the phase and says no worker started, and a workspace that fails verification reports the same |
+ 
+ | `tests/stop-proof-red.spec.ts` | Recovery red evidence: a real recorded process has exited, but without an authoritative stop completion the proof stays unproven and replacement stays blocked |
+ | `tests/stop-proof.spec.ts` | Durable stop proof: an unproven record blocks replacement while a recorded job/pid lives, missing admitted proof blocks, and only gone identities settle the proof |
+-| `tests/bridge-control.spec.ts` | M4 execution control: the operation log across a reopen, pause/resume/start/retry endpoints and their 202/404/409/422 answers, a stop check bound to the original pause operation and its lease admission, idempotency, settlement from Ticket state, operation persistence across a Bridge restart, the M4 ticket snapshot, `targetTicketId` attach/conflict/ended cases, `ticket.paused` events, and one-time GitHub `ticket.imported` events |
++| `tests/bridge-control.spec.ts` | M4 execution control: the operation log across a reopen, pause/resume/start/retry/complete/reopen/approval endpoints and their 202/404/409/422 answers, a stop check bound to the original pause operation and its lease admission, idempotency, settlement from Ticket state, operation persistence across a Bridge restart, the M4 ticket snapshot, `targetTicketId` attach/conflict/ended cases, `ticket.paused` and approval events, and one-time GitHub `ticket.imported` events |
+ | `tests/bridge-branches.spec.ts` | The read-only branch list: the sorted 200 shape and `branches` capability, one page versus pagination, the ten-page `hasMore` cap, repository-scoped `commands.api` paths, a CLI failure as 503, malformed data as 502, and bearer auth |
+ | `tests/process-tree.spec.ts` | The harness process tree used as stop evidence: a live child PID and its command, and its disappearance after exit |
+ | `tests/commands.spec.ts` | CLI calls as the deployment's accounts, the Channels' answers, and repository-scoped GitHub calls |
+@@ -446,6 +446,7 @@ Some generic modules still refer directly to GitHub or Feishu:
+ | `tests/delivery.spec.ts` | `AgentDelivery` |
+ | `tests/retry-health.spec.ts`, `tests/role-models.spec.ts` | Model budget retries, and the models of the two roles |
+ | `tests/runtime.spec.ts` | The whole application on a simulated DeepSeek Harness host, through tools and HTTP |
++| `tests/runtime-accounts.spec.ts` | Runtime account boundaries: two deployment accounts' sessions and logged-in identities, and their ticket isolation |
+ | `tests/tools.spec.ts` | The Sessions' tools: what `orchestrator_read` reads for each role, and the shapes and checks of the other main Session tools |
+ | `tests/runtime-concurrency.spec.ts` | Work that overlaps: Triggers during a pass, Tickets that change during deliveries and launches |
+ | `tests/http.spec.ts` | The same-origin and loopback checks, the status of each kind of failure, the body limit, path parameters and queries |
+diff --git a/src/app/bridge.ts b/src/app/bridge.ts
+index 0671876..06ff78f 100644
+--- a/src/app/bridge.ts
++++ b/src/app/bridge.ts
+@@ -66,6 +66,9 @@ export type BridgeTicketState = 'waiting_input' | 'running' | 'queued' | 'blocke
+  */
+ export function projectTicketState(ticket: Ticket): BridgeTicketState {
+   if (ticket.ended) {
++    // A round that the executor ended after a ready report is the owner's confirmation state, not a terminal one: the
++    // platform shows it as awaiting review until the owner marks it completed. Tickets completed by a person stay completed.
++    if (ticket.reviewRequired === true && ticket.ended.by === 'executor' && ticket.ended.outcome === 'completed') return 'awaiting_review'
+     switch (ticket.ended.outcome) {
+       case 'merged': case 'completed': case 'dropped': return 'completed'
+       case 'closed': return 'closed_unmerged'
+@@ -184,7 +187,8 @@ export interface BridgeHost {
+   readonly store: Pick<Store, 'tickets' | 'triggers' | 'decisions'>
+   readonly commands: Pick<Commands, 'api'>
+   /** The Engine commands pause, resume, start, and retry run through; the Bridge decides nothing about a Ticket itself. */
+-  readonly engine: Pick<EngineForPeople, 'pauseTicket' | 'recheckPause' | 'resumeTicket' | 'startTicket' | 'retryTicket' | 'admitTicket'>
++  readonly engine: Pick<EngineForPeople, 'pauseTicket' | 'recheckPause' | 'resumeTicket' | 'startTicket' | 'retryTicket' | 'admitTicket'
++    | 'completeTicket' | 'reopenTicket' | 'decideApproval'>
+   /** Whether deployment setup finished; a Trigger posted before that is answered 503. */
+   configured(): boolean
+   /** The resolved deployment; throws while setup is pending. */
+@@ -250,6 +254,13 @@ const ResumeSchema = z.object({ operationId: OperationIdSchema, admission: Admis
+ // `planRevision` is checked by the Engine (`>= 1`, an integer) so the domain's own refusal carries the answer.
+ const StartSchema = z.object({ operationId: OperationIdSchema, planRevision: z.number().int(), admission: AdmissionSchema.optional() }).strict()
+ const RetrySchema = z.object({ operationId: OperationIdSchema, admission: AdmissionSchema.optional() }).strict()
++// The owner confirms a reviewed ticket is done. The runtime ends it as a person's completion and keeps the audit.
++const CompleteSchema = z.object({ operationId: OperationIdSchema, reason: z.string().trim().max(2000).optional() }).strict()
++// The owner reopens a completed ticket. The new Assignment runs under an execution lease, as a resume does.
++const ReopenSchema = z.object({ operationId: OperationIdSchema, admission: AdmissionSchema.optional() }).strict()
++/** One real decision on a worker's approval request. */
++const ApprovalDecisionSchema = z.object({ operationId: OperationIdSchema, decision: z.enum(['approved', 'rejected']),
++  note: z.string().trim().max(2000).optional(), admission: AdmissionSchema.optional() }).strict()
+ const AdmitSchema = z.object({ admission: AdmissionSchema, assignmentId: z.string().trim().min(1).max(200).optional() }).strict()
+ const TriggerRequestSchema = z.object({
+   triggerId: z.string().trim().min(1).max(200),
+@@ -559,6 +570,12 @@ export class Bridge {
+               ...paused.error ? { error: paused.error } : {} })
+         }
+       }
++      for (const approval of ticket.approvals ?? []) {
++        this.log.append(`ticket-approval:${ticket.id}:${approval.id}:requested`, 'ticket.approval_requested', approval.requestedAt,
++          { ticketId: ticket.id, approval })
++        if (approval.decidedAt) this.log.append(`ticket-approval:${ticket.id}:${approval.id}:decided`, 'ticket.approval_decided',
++          approval.decidedAt, { ticketId: ticket.id, approval })
++      }
+       if (workspace && ticket.attention) this.log.append(`ticket-question:${ticket.attention.id}`, 'ticket.question', ticket.updatedAt,
+         { ticketId: ticket.id, question: ticket.attention.question, attentionId: ticket.attention.id })
+       if (workspace && repository) for (const follow of ticket.follows ?? []) {
+@@ -579,7 +596,8 @@ export class Bridge {
+           { ticketId: ticket.id, previousState: previous, state, ...this.identity(ticket), ...ticket.attention ? { question: ticket.attention.question } : {}, at: ticket.updatedAt })
+       }
+       if (ticket.ended) this.log.append(`ticket-ended:${ticket.id}`, 'ticket.ended', ticket.ended.at,
+-        { ticketId: ticket.id, by: ticket.ended.by, outcome: ticket.ended.outcome, ...ticket.ended.reason ? { reason: ticket.ended.reason } : {} })
++        { ticketId: ticket.id, by: ticket.ended.by, outcome: ticket.ended.outcome, reviewRequired: ticket.reviewRequired === true,
++          ...ticket.ended.reason ? { reason: ticket.ended.reason } : {} })
+     }
+   }
+ 
+@@ -679,6 +697,11 @@ export class Bridge {
+         if (action === 'start') return await this.startOperation(req, res, ticketId)
+         if (action === 'retry') return await this.retryOperation(req, res, ticketId)
+         if (action === 'admit') return await this.admitOperation(req, res, ticketId)
++        if (action === 'complete') return await this.completeOperation(req, res, ticketId)
++        if (action === 'reopen') return await this.reopenOperation(req, res, ticketId)
++      }
++      if (name === 'tickets' && rest.length === 3 && req.method === 'POST' && rest[1] === 'approvals') {
++        return await this.approvalOperation(req, res, decodeURIComponent(rest[0]!), decodeURIComponent(rest[2]!))
+       }
+       return json(res, 404, { error: 'Unknown operation' })
+     } catch (error) {
+@@ -704,7 +727,7 @@ export class Bridge {
+       upstream: { ...UPSTREAM },
+       capabilities: { trigger: true, events: true, tickets: true, models: true, branches: true, pause: true, resume: true, retry: true,
+         readOnlyDiscussion: true, start: true, admission: this.requireAdmission, attachments: true, pauseRecheck: true,
+-        sharedMode: true },
++        sharedMode: true, complete: true, reopen: true, approvals: true },
+       source: { kind: 'workspace', enabled: this.host.workspaceEnabled() },
+     })
+   }
+@@ -939,6 +962,79 @@ export class Bridge {
+     }
+   }
+ 
++  /** `POST /bridge/v1/tickets/:id/complete`: the owner confirms the reviewed Ticket is done and it ends as completed. */
++  private async completeOperation(req: IncomingMessage, res: ServerResponse, ticketId: string): Promise<void> {
++    const body = CompleteSchema.parse(await readJson(req))
++    const ticket = this.host.store.tickets.get(ticketId)
++    if (!ticket) return json(res, 404, { error: 'Ticket not found' })
++    if (this.replay(res, body.operationId, ticketId, 'complete')) return
++    // A legacy round end already ended the Ticket as executor/completed; completion is idempotent and records the operation.
++    if (ticket.ended) {
++      if (ticket.ended.outcome !== 'completed') return json(res, 409, { error: { code: 'notCompletable', message: 'Only a completed ticket can be marked completed' } })
++      const ended = this.operations.append({ operationId: body.operationId, ticketId, kind: 'complete', state: 'succeeded',
++        updatedAt: new Date().toISOString(), baseline: this.baseline(ticket), evidence: { ended: ticket.ended } })
++      return this.accepted(res, ended)
++    }
++    this.operations.append({ operationId: body.operationId, ticketId, kind: 'complete', state: 'queued', updatedAt: new Date().toISOString(),
++      baseline: this.baseline(ticket) })
++    try {
++      this.host.engine.completeTicket(ticketId, body.reason)
++      return this.accepted(res, this.operations.get(body.operationId)!)
++    } catch (error) {
++      this.operations.update(body.operationId, { state: 'failed', error: errorText(error) }, new Date().toISOString())
++      return this.refuse(res, error)
++    }
++  }
++
++  /** `POST /bridge/v1/tickets/:id/reopen`: the owner reopens a completed Ticket, keeping its worktree and history. */
++  private async reopenOperation(req: IncomingMessage, res: ServerResponse, ticketId: string): Promise<void> {
++    const body = ReopenSchema.parse(await readJson(req))
++    if (this.requireAdmission && !body.admission) return json(res, 422, { error: { code: 'admissionRequired', message: 'Reopening requires an execution lease admission' } })
++    const ticket = this.host.store.tickets.get(ticketId)
++    if (!ticket) return json(res, 404, { error: 'Ticket not found' })
++    if (this.replay(res, body.operationId, ticketId, 'reopen')) return
++    if (!ticket.ended) return json(res, 409, { error: { code: 'alreadyOpen', message: 'This ticket is already open' } })
++    if (ticket.ended.outcome !== 'completed') {
++      return json(res, 409, { error: { code: 'notReopenable', message: 'Only a completed ticket can be reopened; a merged, closed, dropped, or stopped ticket cannot' } })
++    }
++    this.operations.append({ operationId: body.operationId, ticketId, kind: 'reopen', state: 'queued', updatedAt: new Date().toISOString(),
++      baseline: this.baseline(ticket) })
++    try {
++      if (body.admission) this.host.engine.reopenTicket(ticketId, body.admission)
++      else this.host.engine.reopenTicket(ticketId)
++      return this.accepted(res, this.operations.get(body.operationId)!)
++    } catch (error) {
++      this.operations.update(body.operationId, { state: 'failed', error: errorText(error) }, new Date().toISOString())
++      return this.refuse(res, error)
++    }
++  }
++
++  /** `POST /bridge/v1/tickets/:id/approvals/:approvalId`: record the owner's decision on a real worker approval request. */
++  private async approvalOperation(req: IncomingMessage, res: ServerResponse, ticketId: string, approvalId: string): Promise<void> {
++    const body = ApprovalDecisionSchema.parse(await readJson(req))
++    const ticket = this.host.store.tickets.get(ticketId)
++    if (!ticket) return json(res, 404, { error: 'Ticket not found' })
++    if (this.replay(res, body.operationId, ticketId, 'approval')) return
++    const approval = (ticket.approvals ?? []).find(item => item.id === approvalId)
++    if (!approval) return json(res, 404, { error: { code: 'unknownApproval', message: 'Unknown approval request' } })
++    if (approval.state !== 'pending') {
++      if (approval.state !== body.decision) return json(res, 409, { error: { code: 'approvalDecided', message: 'This approval request was already decided differently' } })
++      const decided = this.operations.append({ operationId: body.operationId, ticketId, kind: 'approval', state: 'succeeded',
++        updatedAt: new Date().toISOString(), baseline: { ...this.baseline(ticket), approvalId, approvalDecision: body.decision },
++        evidence: { approval } })
++      return this.accepted(res, decided)
++    }
++    this.operations.append({ operationId: body.operationId, ticketId, kind: 'approval', state: 'queued', updatedAt: new Date().toISOString(),
++      baseline: { ...this.baseline(ticket), approvalId, approvalDecision: body.decision } })
++    try {
++      this.host.engine.decideApproval(ticketId, approvalId, body.decision, body.note, body.operationId, body.admission)
++      return this.accepted(res, this.operations.get(body.operationId)!)
++    } catch (error) {
++      this.operations.update(body.operationId, { state: 'failed', error: errorText(error) }, new Date().toISOString())
++      return this.refuse(res, error)
++    }
++  }
++
+   /**
+    * Settle queued and running operations from the Ticket's authoritative state; the ticker calls it once a second. A pause
+    * succeeds only once `paused.stoppedAt` landed; start, resume, and retry succeed only once a newer Assignment exists (and,
+@@ -984,6 +1080,24 @@ export class Bridge {
+           if (newer) succeeded()
+           else if (ticket.ended) failed('Ticket ended before it retried')
+           break
++        case 'complete':
++          if (ticket.ended?.outcome === 'completed') succeeded({ ended: ticket.ended })
++          else if (ticket.ended) failed('Ticket ended with another outcome before it could be completed')
++          else if (operation.state === 'queued') this.operations.update(operation.operationId, { state: 'running' }, at)
++          break
++        case 'reopen':
++          if (!ticket.ended && newer) succeeded()
++          else if (ticket.ended) failed('Ticket ended before it reopened')
++          else if (operation.state === 'queued') this.operations.update(operation.operationId, { state: 'running' }, at)
++          break
++        case 'approval': {
++          const approval = (ticket.approvals ?? []).find(item => item.id === operation.baseline?.approvalId)
++          if (approval?.state === operation.baseline?.approvalDecision) succeeded({ approval })
++          else if (approval && approval.state !== 'pending') failed('The approval request has another decision')
++          else if (!approval) failed('The approval request is no longer on the ticket')
++          else if (operation.state === 'queued') this.operations.update(operation.operationId, { state: 'running' }, at)
++          break
++        }
+       }
+     }
+   }
+@@ -997,7 +1111,10 @@ export class Bridge {
+   private async targetTrigger(res: ServerResponse, request: TriggerRequest): Promise<void> {
+     const ticket = this.host.store.tickets.get(request.targetTicketId!)
+     if (!ticket) return json(res, 404, { error: 'Ticket not found' })
+-    if (ticket.ended) return json(res, 409, { error: 'ticket_ended', code: 'ticketEnded' })
++    // A round that an older runtime ended as executor/completed still projects awaiting review on the platform; a person's
++    // continuation resumes that same Ticket through intake. A ticket a person stopped or completed is not continued here.
++    const legacyReview = ticket.ended?.by === 'executor' && ticket.ended.outcome === 'completed'
++    if (ticket.ended && !legacyReview) return json(res, 409, { error: 'ticket_ended', code: 'ticketEnded' })
+     const origin = this.host.store.triggers.get(ticket.origin.triggerId)
+     if (!origin || !origin.threads.length) return json(res, 409, { error: 'ticket_origin_missing' })
+     // Reusing the target's origin thread fans the Trigger straight into intake,
+@@ -1177,6 +1294,7 @@ export class Bridge {
+       mode: ticket.mode ?? 'execute',
+       planRevision: ticket.planRevision ?? null,
+       paused: ticket.paused ?? null,
++      approvals: ticket.approvals ?? [],
+       admissionRequired: ticket.admissionRequired === true,
+       execution: ticket.execution ?? null,
+       ...pr ? { pr } : {},
+diff --git a/src/app/operations.ts b/src/app/operations.ts
+index 67be894..fb2aced 100644
+--- a/src/app/operations.ts
++++ b/src/app/operations.ts
+@@ -1,5 +1,6 @@
+ /**
+- * Append-only log of machine operations (pause, resume, start, retry) under `<stateDir>/bridge/operations.jsonl`, the same
++ * Append-only log of machine operations (pause, resume, start, retry, complete, reopen, approval) under
++ * `<stateDir>/bridge/operations.jsonl`, the same
+  * durability style as the Bridge event log: every transition is a full record written and fsynced before it is readable, the
+  * latest record per operation id wins on reopen, and a truncated final line from a crash is dropped. An operation stays
+  * queryable across a Bridge restart, and its state is only moved forward by `Bridge` from the Ticket's authoritative state.
+@@ -8,7 +9,7 @@ import { closeSync, fsyncSync, mkdirSync, openSync, readFileSync, writeFileSync,
+ import { dirname } from 'node:path'
+ 
+ /** What a machine operation asks for; each maps to one operation of the Engine's `EngineForPeople` surface. */
+-export type OperationKind = 'pause' | 'resume' | 'start' | 'retry'
++export type OperationKind = 'pause' | 'resume' | 'start' | 'retry' | 'complete' | 'reopen' | 'approval'
+ /** A queued operation waits for the Bridge tick; a running one waits for the Ticket to show its result. */
+ export type OperationState = 'queued' | 'running' | 'succeeded' | 'failed'
+ /** What the Ticket looked like when the operation was queued, which is how settlement tells a new Assignment from the old one. */
+@@ -19,6 +20,9 @@ export interface OperationBaseline {
+   paused?: { at: string; stoppedAt?: string }
+   /** A stop check: the operation that paused the Ticket, whose identity the settled evidence must repeat. */
+   pauseOperationId?: string
++  /** The approval request an `approval` operation decides, and the decision it carries. */
++  approvalId?: string
++  approvalDecision?: 'approved' | 'rejected'
+ }
+ /** One operation record as stored; every transition appends the whole record again. */
+ export interface BridgeOperation {
+diff --git a/src/app/tools/executor.ts b/src/app/tools/executor.ts
+index b1a6099..2139f7e 100644
+--- a/src/app/tools/executor.ts
++++ b/src/app/tools/executor.ts
+@@ -11,7 +11,7 @@ import type { Sessions } from '../sessions.ts'
+ import { AcknowledgementSchema, readTool, tool, type Tool } from './tool.ts'
+ 
+ export interface ExecutorToolsHost {
+-  readonly engine: Pick<EngineForExecutor, 'report' | 'reply' | 'markUnrelated' | 'handback' | 'followForContext'>
++  readonly engine: Pick<EngineForExecutor, 'report' | 'reply' | 'markUnrelated' | 'handback' | 'followForContext' | 'requestApproval'>
+   readonly store: Pick<Store, 'tickets' | 'replyStatus' | 'atomic'>
+   readonly sessions: Pick<Sessions, 'relay' | 'notify'>
+   readonly resources: ResourceHost
+@@ -71,6 +71,21 @@ export function executorTools(host: ExecutorToolsHost, ticket: Ticket): Tool[] {
+       }).strict(),
+       execute: async args => ({ trigger_id: args.trigger_id, queued: host.engine.handback(ticketId, args.trigger_id, args.reason) }),
+     }),
++    ...ticket.mode === 'discuss' ? [] : [tool({
++      name: 'orchestrator_request_approval',
++      description: 'Ask the owner to approve an action before you perform it. Record the request here, then stop and report the ticket state; the owner decision arrives as a new message. Do not perform the action while the request is pending.',
++      schema: z.object({
++        action: z.string().trim().min(1).max(500).describe('The exact action that needs the owner\'s approval, such as a command, a merge, or a deletion.'),
++        details: z.string().trim().max(2000).optional().describe('Why it is needed, what it affects, and how to undo it.'),
++        request_id: z.string().trim().min(1).max(200).optional().describe('A stable id for this request; a retried call with the same id reuses the recorded request.'),
++      }).strict(),
++      execute: async args => {
++        const updated = host.engine.requestApproval(ticketId, args.action, args.details, args.request_id)
++        const approval = [...updated.approvals ?? []].reverse().find(item => item.state === 'pending')
++        return { approval_id: approval?.id ?? null, state: approval?.state ?? 'pending',
++          instruction: 'Do not perform the action until the owner decides. Report the current state with orchestrator_report; the decision arrives as a new message.' }
++      },
++    }) as Tool],
+     tool({
+       name: 'orchestrator_report',
+       description: 'Report progress, ready, blocked, failed or dropped, as the work and handoff sections say.',
+diff --git a/src/client/locales.ts b/src/client/locales.ts
+index 4ed77b7..76e6495 100644
+--- a/src/client/locales.ts
++++ b/src/client/locales.ts
+@@ -705,6 +705,13 @@ const TEXT = {
+   'userError.admissionStale': ['执行租约代次已过期：请使用当前代次重试。', USER_ERRORS.admissionStale[1]],
+   'userError.resumeStateLost': ['这个工单冻结的模型、仓库或起点已不存在，无法恢复原来的执行现场。', USER_ERRORS.resumeStateLost[1]],
+   'userError.notDiscussing': ['只有讨论态的工单可以开始执行；这个工单已经是执行态。', USER_ERRORS.notDiscussing[1]],
++  'userError.notCompletable': ['只有进行中的工单，或已经标记完成的工单，可以标记完成。', USER_ERRORS.notCompletable[1]],
++  'userError.approvalsPending': ['这个工单还有未处理的审批事项；先处理审批，再标记完成。', USER_ERRORS.approvalsPending[1]],
++  'userError.notReopenable': ['只有已标记完成的工单可以重新打开；已合并、关闭、丢弃或停止的工单不能重开。', USER_ERRORS.notReopenable[1]],
++  'userError.alreadyOpen': ['这个工单已经打开。', USER_ERRORS.alreadyOpen[1]],
++  'userError.unknownApproval': ['找不到这个审批事项。', USER_ERRORS.unknownApproval[1]],
++  'userError.approvalDecided': ['这个审批事项已经按另一个决定处理过。', USER_ERRORS.approvalDecided[1]],
++  'userError.invalidApproval': ['审批事项需要明确要批准的动作。', USER_ERRORS.invalidApproval[1]],
+   'userError.ticketPaused': ['工单已暂停，请先继续再开始执行计划。', USER_ERRORS.ticketPaused[1]],
+   'userError.invalidPlanRevision': ['开始执行需要至少为 1 的计划版本号。', USER_ERRORS.invalidPlanRevision[1]],
+   'userError.sourceThread': ['这是工单开始时所在的线程，会保持订阅。', USER_ERRORS.sourceThread[1]],
+diff --git a/src/core/assignments.ts b/src/core/assignments.ts
+index bfb76d8..6946fc9 100644
+--- a/src/core/assignments.ts
++++ b/src/core/assignments.ts
+@@ -92,7 +92,7 @@ export class Assignments extends EnginePart {
+   }
+   /**
+    * Records a worker status report on an open ticket's current assignment, updating `attention`, `answers`, held automated
+-   * inputs, and ending the ticket when `dropped` or when `ready` and not waiting on followed threads (`followsDone`).
++   * inputs, and ending the ticket only when `dropped`. A `ready` report leaves the ticket open for the owner's confirmation.
+    * @throws UserError for an unknown or ended ticket, an ended assignment, a question combined with a ready result or answer,
+    * or a question/answer referencing a non-human or unreached trigger.
+    */
+@@ -125,15 +125,18 @@ export class Assignments extends EnginePart {
+     if (report.answers) this.takeUp(ticketId, report.answers)
+     if (report.state === 'blocked' || report.state === 'failed') ticket.undelivered = ticket.undelivered.filter(id => !automatic(ticket.inputs.find(input => input.id === id)))
+     this.repo.tickets.save(ticket)
+-    // A ticket that follows Threads ends with them: a ready report ends it only once followsDone holds, with that outcome.
+-    const ready = !ticket.follows?.length ? 'completed' : this.tickets.followsDone(ticket)?.outcome
+-    // A discussion's ready report is a plan for the owner, not a result: the Ticket stays open so the owner can start it
+-    // into execution. Ending it here would make the plan unstartable.
+-    const willStart = ticket.mode === 'discuss'
+-    // A dropped report after a close the ticket deferred ends it as the close did, which its final notice tells.
+-    const outcome = report.state === 'dropped' ? this.tickets.followsDone(ticket)?.outcome ?? 'dropped'
+-      : report.state === 'ready' && !willStart ? ready : undefined
+-    if (outcome) this.tickets.end(ticketId, 'executor', outcome, at)
++    // A ready report is a result for the owner to confirm, not a terminal fact: the Ticket stays open and projects
++    // `awaiting_review` so the owner can still send instructions, mark it completed, or reopen it later. A dropped
++    // report after a close the ticket deferred ends it as the close did, which its final notice tells. A followed
++    // pull request that merges or closes still ends the Ticket through `threadClosed`, with that outcome.
++    if (report.state === 'dropped') {
++      this.tickets.end(ticketId, 'executor', this.tickets.followsDone(ticket)?.outcome ?? 'dropped', at)
++    } else if (report.state === 'ready' && ticket.reviewRequired !== true && ticket.mode !== 'discuss') {
++      // A legacy ticket (no platform review step) keeps the upstream rule: a ready report ends it once it is done with
++      // the Threads it follows. A platform ticket stays open for its owner's confirmation, which `complete` records.
++      const ready = !ticket.follows?.length ? 'completed' : this.tickets.followsDone(ticket)?.outcome
++      if (ready) this.tickets.end(ticketId, 'executor', ready, at)
++    }
+     return this.require(ticketId)
+   }
+   /** The ticket, while it is open and `assignmentId` runs it. */
+diff --git a/src/core/engine.ts b/src/core/engine.ts
+index fd5f184..941f573 100644
+--- a/src/core/engine.ts
++++ b/src/core/engine.ts
+@@ -211,6 +211,37 @@ export class Engine {
+   admitTicket(ticketId: string, admission: { leaseId: string; fencingToken: string }, assignmentId?: string): Ticket {
+     return this.repo.atomic(() => this.tickets.admit(ticketId, admission, assignmentId))
+   }
++  /**
++   * An owner confirms completion: the ticket ends as completed by a person, keeping its worktree, pull request, history,
++   * and approval audit. Completing an already completed ticket is idempotent.
++   * @throws UserError when the ticket is unknown, ended with another outcome, or still has pending approval requests.
++   */
++  completeTicket(ticketId: string, reason?: string): Ticket { return this.repo.atomic(() => this.tickets.complete(ticketId, reason)) }
++  /**
++   * An owner reopens a completed ticket under an execution lease admission: the ticket stays the same and gets a new
++   * Assignment that waits for the owner's next instruction in the preserved worktree.
++   * @throws UserError when the ticket is unknown, open, not completed, or the admission is missing/stale.
++   */
++  reopenTicket(ticketId: string, admission?: { leaseId: string; fencingToken: string }): Ticket {
++    return this.repo.atomic(() => this.tickets.reopen(ticketId, admission))
++  }
++  /**
++   * A worker asks its owner to approve an action before it performs it. The request is stored on the ticket and shown by the
++   * platform; it does not execute anything by itself.
++   * @throws UserError when the ticket is unknown or ended, or the action is empty.
++   */
++  requestApproval(ticketId: string, action: string, details?: string, requestId?: string): Ticket {
++    return this.repo.atomic(() => this.tickets.requestApproval(ticketId, action, details, requestId))
++  }
++  /**
++   * The owner's decision on a pending approval request: it is recorded on the ticket and delivered to the worker as an
++   * Input, which continues or stops the action. A repeated identical decision is idempotent.
++   * @throws UserError when the ticket or approval is unknown, the ticket ended, or the approval was already decided differently.
++   */
++  decideApproval(ticketId: string, approvalId: string, decision: 'approved' | 'rejected', note?: string, operationId?: string,
++    admission?: { leaseId: string; fencingToken: string }): Ticket {
++    return this.repo.atomic(() => this.tickets.decideApproval(ticketId, approvalId, decision, note, operationId, admission))
++  }
+ 
+   // The Executor
+ 
+@@ -321,10 +352,11 @@ export type EngineForSources = Pick<Engine, 'receive' | 'bindThread' | 'threadCl
+ /** What the main Session asks of the Engine. */
+ export type EngineForMainSession = Pick<Engine, 'candidate' | 'candidateDelivered' | 'decide' | 'attach' | 'reply' | 'requestStatus' | 'note'>
+ /** What people ask of the Engine, through the panel or the main Session. */
+-export type EngineForPeople = Pick<Engine, 'stopTicket' | 'retryTicket' | 'pauseTicket' | 'recheckPause' | 'resumeTicket' | 'startTicket' | 'admitTicket' | 'reevaluate'
+-  | 'unsubscribe' | 'dismiss'>
++export type EngineForPeople = Pick<Engine, 'stopTicket' | 'retryTicket' | 'pauseTicket' | 'recheckPause' | 'resumeTicket' | 'startTicket' | 'admitTicket'
++  | 'completeTicket' | 'reopenTicket' | 'requestApproval' | 'decideApproval' | 'reevaluate' | 'unsubscribe' | 'dismiss'>
+ /** What Settings tells the Engine. */
+ export type EngineForSettings = Pick<Engine, 'policyChanged'>
+ /** What the Executor tells the Engine, and what its workers ask of it. */
+ export type EngineForExecutor = Pick<Engine, 'assignmentStarted' | 'inputsDelivered' | 'inputsRead' | 'turnEnded' | 'deliveryFailed'
+-  | 'assignmentInterrupted' | 'report' | 'pauseSettled' | 'pauseFailed' | 'markUnrelated' | 'handback' | 'followForContext' | 'reply'>
++  | 'assignmentInterrupted' | 'report' | 'pauseSettled' | 'pauseFailed' | 'markUnrelated' | 'handback' | 'followForContext' | 'reply'
++  | 'requestApproval'>
+diff --git a/src/core/errors.ts b/src/core/errors.ts
+index da7ae24..b3eeeff 100644
+--- a/src/core/errors.ts
++++ b/src/core/errors.ts
+@@ -22,6 +22,13 @@ export const USER_ERRORS = {
+   admissionStale: ['refused', 'The execution lease admission is older than the generation this ticket already accepted'],
+   resumeStateLost: ['refused', 'The frozen model, repository, or base of this ticket is no longer present; its execution state cannot be resumed'],
+   notDiscussing: ['refused', 'Only a discuss ticket can be started; this one is already an execute ticket'],
++  notCompletable: ['refused', 'Only an open ticket, or one already completed, can be marked completed'],
++  approvalsPending: ['refused', 'The ticket still waits for a decision on its approval requests; handle them before marking it completed'],
++  notReopenable: ['refused', 'Only a completed ticket can be reopened; a merged, closed, dropped, or stopped ticket cannot'],
++  alreadyOpen: ['refused', 'This ticket is already open'],
++  unknownApproval: ['missing', 'Unknown approval request'],
++  approvalDecided: ['refused', 'This approval request was already decided differently'],
++  invalidApproval: ['refused', 'The approval request needs a non-empty action and a valid decision'],
+   ticketPaused: ['refused', 'This ticket is paused; resume it before starting the plan'],
+   invalidPlanRevision: ['refused', 'Starting a discuss ticket requires a plan revision of at least 1'],
+   sourceThread: ['refused', 'This is the thread the ticket started on; it stays subscribed'],
+diff --git a/src/core/intake.ts b/src/core/intake.ts
+index d9d66e3..3dece6e 100644
+--- a/src/core/intake.ts
++++ b/src/core/intake.ts
+@@ -1,4 +1,5 @@
+ /** Trigger ingestion, thread correlation, subscription fan-out, and evaluation queuing. */
++import { UserError } from './errors.ts'
+ import { key } from './ids.ts'
+ import { isoTime, liveTicket, threadKey } from './model.ts'
+ import type { Ticket, Trigger } from './model.ts'
+@@ -52,6 +53,15 @@ export class Intake extends EnginePart {
+       this.repo.threads.save(thread)
+     }
+     for (const [ticketId, { ticket, context: followed }] of reached) {
++      // A workspace Trigger carries the execution lease the platform acquired for this delivery. Binding it before the
++      // Input is added is what admits a follow-up to a live, waiting, or ended ticket under the current generation.
++      try {
++        this.tickets.acceptMessageAdmission(ticket, trigger)
++      } catch (error) {
++        // A stale generation is recorded with the Input and waits for the platform's next admission; it must not make
++        // the whole Trigger delivery fail and retry forever.
++        if (!(error instanceof UserError) || !['admissionStale', 'admissionRequired'].includes(error.code ?? '')) throw error
++      }
+       this.tickets.addInput(ticket, { id: key('input', ticketId, 'trigger', trigger.id), kind: 'trigger', triggerId: trigger.id, at,
+         ...trigger.human ? { human: true } : {}, ...followed ? { context: true } : {} })
+     }
+diff --git a/src/core/model.ts b/src/core/model.ts
+index a1aa102..f86453e 100644
+--- a/src/core/model.ts
++++ b/src/core/model.ts
+@@ -328,6 +328,26 @@ export interface TicketPause {
+ }
+ /** The execution lease a resumed ticket was admitted under; the platform acquired it before calling resume. */
+ export interface TicketAdmission { leaseId: string; fencingToken: string }
++/** A decision the platform's owner made on a worker's approval request. */
++export type TicketApprovalState = 'pending' | 'approved' | 'rejected'
++/**
++ * A real approval request raised by an executing worker before it performs an
++ * action it cannot judge on its own. The owner's decision is recorded here, and
++ * its text is delivered to the worker as an Input.
++ */
++export interface TicketApproval {
++  id: string
++  action: string
++  details?: string
++  requestedAt: string
++  state: TicketApprovalState
++  /** The Assignment that asked while it was the running one. */
++  assignmentId?: string
++  decidedAt?: string
++  note?: string
++  /** The machine operation that carried the decision, kept as the audit link. */
++  operationId?: string
++}
+ /** Ticket aggregate: an authorized work item with its assignments, channels, thread bindings, and inputs. */
+ export interface Ticket {
+   id: string
+@@ -383,6 +403,17 @@ export interface Ticket {
+   admission?: TicketAdmission
+   /** A Source-created ticket whose worker must not start until the platform admits it under an execution lease. */
+   admissionRequired?: boolean
++  /**
++   * Approval requests its worker raised. Pending ones are what the platform's
++   * 「处理审批」 shows; decisions stay on the ticket as the runtime's audit record.
++   */
++  approvals?: TicketApproval[]
++  /**
++   * This Ticket is owned by the MoYu platform, so a ready report is a result for
++   * the owner to confirm rather than a terminal fact. Tickets from other Sources,
++   * and those accepted before this field existed, keep the upstream rule.
++   */
++  reviewRequired?: true
+ }
+ /**
+  * A Thread a ticket follows, by its key: `own` when the ticket opened it, such as its own pull request, and when and how it
+diff --git a/src/core/ports.ts b/src/core/ports.ts
+index 3b1e438..993876f 100644
+--- a/src/core/ports.ts
++++ b/src/core/ports.ts
+@@ -1,6 +1,6 @@
+ /** Ports the core depends on. Sources, policies, assessors, executors, and channels are project-specific. */
+-import type { Assignment, ChannelRef, Decision, DecisionKind, Mandate, MandateBasis, Strength, Thread, Ticket, TicketEndBy, TicketOutcome, Trigger }
+-  from './model.ts'
++import type { Assignment, ChannelRef, Decision, DecisionKind, Mandate, MandateBasis, Strength, Thread, Ticket, TicketApproval, TicketEndBy,
++  TicketOutcome, Trigger } from './model.ts'
+ import type { Reason } from './reasons.ts'
+ 
+ /** Gate admission result: either inadmissible with a reason code, or admissible with strength and MandateBasis. */
+@@ -110,6 +110,12 @@ export interface DomainEvents {
+   'ticket.paused': { ticketId: string; operationId?: string; at: string; stoppedAt?: string; evidence?: Record<string, unknown>; error?: string; recheckOperationId?: string }
+   /** An owner started a discuss ticket's plan on the same Ticket (`mode` is now execute and a new Assignment exists). */
+   'ticket.started': { ticketId: string; planRevision: number }
++  /** An owner reopened a completed Ticket; it is live again with a new Assignment. */
++  'ticket.reopened': { ticketId: string }
++  /** A worker asked its owner to approve an action; the request is on the Ticket. */
++  'ticket.approval_requested': { ticketId: string; approval: TicketApproval }
++  /** The owner decided an approval request; the decision is on the Ticket and delivered as an Input. */
++  'ticket.approval_decided': { ticketId: string; approval: TicketApproval }
+   'assignment.started': { ticketId: string; assignmentId: string }
+   'assignment.ended': { ticketId: string; assignmentId: string; reason: string }
+   'thread.subscribed': { threadKey: string; ticketId: string }
+diff --git a/src/core/tickets.ts b/src/core/tickets.ts
+index b7b2b9c..6ecc37b 100644
+--- a/src/core/tickets.ts
++++ b/src/core/tickets.ts
+@@ -2,8 +2,8 @@
+ import { key } from './ids.ts'
+ import { UserError } from './errors.ts'
+ import { frozenSpec, latestAssignment, latestReport, liveTicket, readUntil, runningAssignment, settled, threadKey, waitsForPerson } from './model.ts'
+-import type { Assignment, ChannelRef, Evaluation, Follow, Mandate, PolicyEffect, ThreadRef, Ticket, TicketAdmission, TicketEndBy, TicketInput,
+-  TicketOutcome, Trigger, TriggerDisposition } from './model.ts'
++import type { Assignment, ChannelRef, Evaluation, Follow, Mandate, PolicyEffect, ThreadRef, Ticket, TicketAdmission, TicketApproval, TicketEndBy,
++  TicketInput, TicketOutcome, Trigger, TriggerDisposition } from './model.ts'
+ import type { AssessmentOutcome } from './ports.ts'
+ import { EnginePart, type EngineOptions } from './part.ts'
+ import type { Replies } from './replies.ts'
+@@ -28,6 +28,16 @@ const RESUME_TEXT = 'A person stopped this ticket and has now resumed it. Contin
+ export const START_TEXT = (planRevision: number): string =>
+   `The owner approved plan revision ${planRevision}. Implement the plan now in the same worktree; update the existing PR. `
+   + 'If an existing pull request was closed unmerged, do not reopen it; report that a new task is needed.'
++/** What a reopened worker is told: the owner confirmed completion earlier and now continues on the same ticket. */
++const REOPEN_TEXT = 'The owner reopened this completed ticket to continue the same work in the same worktree and on the same pull request. '
++  + 'Do not repeat old work; wait for the owner\'s next instruction, then act on it. If the existing pull request was closed unmerged, '
++  + 'do not reopen it; report that a new task is needed.'
++/** The Input text a worker receives when the owner decided an approval request. */
++const approvalText = (approval: TicketApproval): string => approval.state === 'approved'
++  ? `The owner approved the approval request "${approval.action}". Continue the work and report the result.` +
++    (approval.note ? ` Owner note: ${approval.note}` : '')
++  : `The owner rejected the approval request "${approval.action}". Do not perform that action; report the current state and what the owner needs to decide.` +
++    (approval.note ? ` Owner note: ${approval.note}` : '')
+ 
+ /**
+  * Manages each ticket's lifecycle: creates the ticket for an accept decision with its Mandate, Subscriptions, and first
+@@ -53,8 +63,11 @@ export class Tickets extends EnginePart {
+     // commit, and mode on the ticket so a later settings change cannot move an already accepted task. Tickets accepted
+     // before this field existed, or from another Source, keep none and use the instance's role defaults.
+     const spec = frozenSpec(primary)
++    // The MoYu platform owns the ticket lifecycle: a ready report waits for the owner's confirmation. A workspace spec
++    // marks a platform ticket even on a runtime without admission; production also requires admission for every Ticket.
++    const reviewRequired = this.options.requireAdmission === true || spec !== undefined
+     let ticket: Ticket = { id, title: outcome.title, decisionId, mandate, channels: [], assignments: [], inputs: [], undelivered: [],
+-      createdAt: at, updatedAt: at, origin,
++      createdAt: at, updatedAt: at, origin, ...reviewRequired ? { reviewRequired: true as const } : {},
+       ...spec ? { model: spec.model, modelSource: spec.modelSource, base: { repository: spec.repository, branch: spec.baseBranch, commit: spec.baseCommit }, mode: spec.mode } : {} }
+     // A workspace Trigger carries the platform admission it was delivered under. A GitHub Trigger is created by the
+     // runtime itself, so its worker must wait until the platform admits it; no assignment is created before that.
+@@ -196,6 +209,123 @@ export class Tickets extends EnginePart {
+     this.end(ticketId, 'human', 'stopped', this.now(), reason)
+     return this.require(ticketId)
+   }
++  /**
++   * An owner confirms that a reviewed ticket is done: the ticket ends as completed by a person, its worker is stopped, and
++   * the worktree, pull request, history, and approvals stay for the audit. Completing a ticket that already ended as
++   * completed is idempotent; a merged, closed, dropped, or stopped ticket is not completion.
++   * @throws UserError when the ticket is unknown, ended with another outcome, or still has pending approval requests.
++   */
++  complete(ticketId: string, reason?: string): Ticket {
++    const ticket = this.require(ticketId)
++    if (ticket.ended) {
++      if (ticket.ended.outcome === 'completed') return ticket
++      throw new UserError('notCompletable')
++    }
++    if ((ticket.approvals ?? []).some(approval => approval.state === 'pending')) throw new UserError('approvalsPending')
++    delete ticket.paused
++    this.end(ticketId, 'human', 'completed', this.now(), reason)
++    return this.require(ticketId)
++  }
++  /**
++   * An owner reopens a completed ticket to continue the same work: the ended state clears, a new Assignment starts with a
++   * brief that waits for the owner's next instruction, and the worktree, pull request, Inputs, and approval history stay.
++   * The platform admits the new Assignment under an execution lease, as it does a resume.
++   * @throws UserError when the ticket is unknown, open, ended with an outcome other than completed, or the admission is
++   *   missing/stale while the runtime requires one.
++   */
++  reopen(ticketId: string, admission?: TicketAdmission): Ticket {
++    const ticket = this.require(ticketId)
++    if (liveTicket(ticket)) throw new UserError('alreadyOpen')
++    if (ticket.ended?.outcome !== 'completed') throw new UserError('notReopenable')
++    if (this.options.requireAdmission === true) {
++      if (!admission) throw new UserError('admissionRequired')
++      this.acceptAdmission(ticket, admission)
++    }
++    const at = this.now()
++    delete ticket.ended
++    delete ticket.paused
++    // A completed ticket's Assignments are ended; the reopened one is the only live worker.
++    const latest = latestAssignment(ticket)
++    if (latest && latest.state !== 'ended') this.endAssignment(ticket, latest, 'reopened')
++    const assignment = this.newAssignment(ticket)
++    const input: TicketInput = { id: key('input', ticket.id, 'reopen', assignment.id), kind: 'text', text: REOPEN_TEXT, at }
++    ticket.inputs.push(input)
++    ticket.undelivered.unshift(input.id)
++    ticket.updatedAt = at
++    this.repo.tickets.save(ticket)
++    this.options.executor.start(ticket, assignment)
++    this.emit('ticket.reopened', { ticketId })
++    return ticket
++  }
++  /**
++   * Record a worker's approval request on an open ticket. `requestId` makes a retried tool call idempotent; without one the
++   * request gets a new id and is shown as a second item. The request does not run anything by itself.
++   * @throws UserError when the ticket is unknown or has ended, or the action is empty.
++   */
++  requestApproval(ticketId: string, action: string, details?: string, requestId?: string): Ticket {
++    const ticket = this.require(ticketId)
++    if (!liveTicket(ticket)) throw new UserError('ticketEnded')
++    const text = action.trim()
++    if (!text) throw new UserError('invalidApproval')
++    const at = this.now()
++    const existing = requestId
++      ? (ticket.approvals ?? []).find(approval => approval.id === key('approval', ticket.id, requestId))
++      : undefined
++    if (existing) return ticket
++    const approval: TicketApproval = {
++      id: requestId ? key('approval', ticket.id, requestId) : key('approval', ticket.id, text, String(ticket.approvals?.length ?? 0), at),
++      action: text,
++      ...details?.trim() ? { details: details.trim() } : {},
++      requestedAt: at,
++      state: 'pending',
++      ...runningAssignment(ticket) ? { assignmentId: runningAssignment(ticket)!.id } : {},
++    }
++    ticket.approvals = [...ticket.approvals ?? [], approval]
++    ticket.updatedAt = at
++    this.repo.tickets.save(ticket)
++    this.emit('ticket.approval_requested', { ticketId, approval })
++    return ticket
++  }
++  /**
++   * Record the owner's decision on a pending approval request and hand the decision to the worker as an Input, so the action
++   * continues or stops with the owner's note. A repeated identical decision is idempotent; a different one is refused.
++   * @throws UserError when the ticket or approval is unknown, the ticket ended, or the approval was already decided differently.
++   */
++  decideApproval(ticketId: string, approvalId: string, decision: 'approved' | 'rejected', note?: string, operationId?: string,
++    admission?: TicketAdmission): Ticket {
++    const ticket = this.require(ticketId)
++    if (!liveTicket(ticket)) throw new UserError('ticketEnded')
++    // A decision that has to start an idle ticket's Assignment needs the current platform admission; one delivered to a
++    // running Assignment still binds a supplied generation, so a later delivery sees the same fence.
++    if (admission) this.acceptAdmission(ticket, admission)
++    else if (this.options.requireAdmission === true && !runningAssignment(ticket) && !this.admissionCurrent(ticket)) {
++      throw new UserError('admissionRequired')
++    }
++    const approval = (ticket.approvals ?? []).find(item => item.id === approvalId)
++    if (!approval) throw new UserError('unknownApproval', { approvalId })
++    if (approval.state !== 'pending') {
++      if (approval.state === decision) return ticket
++      throw new UserError('approvalDecided')
++    }
++    const at = this.now()
++    approval.state = decision
++    approval.decidedAt = at
++    if (note?.trim()) approval.note = note.trim()
++    if (operationId) approval.operationId = operationId
++    ticket.updatedAt = at
++    this.addInput(ticket, { id: key('input', ticket.id, 'approval', approval.id), kind: 'text', text: approvalText(approval), at })
++    // `addInput` saves the ticket with the decision; when no Assignment can take the Input, start one so the decision is not
++    // stranded on an idle ticket.
++    const current = this.require(ticketId)
++    if (!runningAssignment(current) && latestAssignment(current)?.state !== 'pending') {
++      const assignment = this.newAssignment(current)
++      current.updatedAt = at
++      this.repo.tickets.save(current)
++      this.options.executor.start(current, assignment)
++    }
++    this.emit('ticket.approval_decided', { ticketId, approval })
++    return this.require(ticketId)
++  }
+   /**
+    * A person's recoverable stop: keep the ticket open with its Inputs, undelivered messages, attention, worktree, and pull
+    * request, end the Assignment that runs, and ask the Executor to stop the worker and record its evidence. Idempotent while
+@@ -438,6 +568,22 @@ export class Tickets extends EnginePart {
+       this.options.executor.deliver(ticket, running)
+     } else if (latest?.state === 'pending' && !waitsForPerson(ticket) && admitted) this.options.executor.start(ticket, latest)
+   }
++  /**
++   * Bind a workspace Trigger's execution lease admission to the ticket it reached, before its Input is added. The platform
++   * acquires the repository lease for every delivery; accepting it here is what lets a follow-up message reach a live
++   * ticket's worker, or resume an ended one, under the current generation instead of waiting for a separate admission.
++   * @throws UserError when the admission is stale, or conflicts with another ticket's live generation.
++   */
++  acceptMessageAdmission(ticket: Ticket, trigger: Trigger): void {
++    if (this.options.requireAdmission !== true || trigger.source !== 'workspace') return
++    const admission = trigger.meta.admission as TicketAdmission | undefined
++    if (!admission) return
++    this.acceptAdmission(ticket, admission)
++    if (ticket.admissionRequired && latestAssignment(ticket)?.state === 'pending') {
++      delete ticket.admissionRequired
++      this.repo.tickets.save(ticket)
++    }
++  }
+   /**
+    * Resume an ended ticket under its unchanged Mandate when a person's message on one of its Threads waits for it: no Eval
+    * and no Decision, since nothing new is authorized. One whose Mandate the current Policy no longer holds stays ended and
+@@ -455,9 +601,9 @@ export class Tickets extends EnginePart {
+     if (first?.kind !== 'trigger') return
+     const at = this.now()
+     delete ticket.ended; ticket.updatedAt = at
+-    // A wake starts no worker without a current platform admission; the
+-    // platform acquires the lease and admits the resumed Ticket.
+-    if (this.options.requireAdmission === true) {
++    // A wake starts no worker without a current platform admission. The trigger's own delivery carries the lease the
++    // platform acquired; `acceptMessageAdmission` bound it before this wake, so only a missing or stale admission holds it.
++    if (this.options.requireAdmission === true && !this.admissionCurrent(ticket)) {
+       ticket.admissionRequired = true
+       const resumed: TicketInput = { id: key('input', ticket.id, 'resumed', first.triggerId), kind: 'resumed', triggerId: first.triggerId, at }
+       ticket.inputs.push(resumed); ticket.undelivered.unshift(resumed.id)
+diff --git a/tests/admission.spec.ts b/tests/admission.spec.ts
+index 2b7e43a..68d5243 100644
+--- a/tests/admission.spec.ts
++++ b/tests/admission.spec.ts
+@@ -93,24 +93,22 @@ describe('execution admission is enforced in the core', () => {
+     expect(h.repo.tickets.get(a.id)?.admissionRequired).toBe(true)
+   })
+ 
+-  it('keeps a GitHub follow-up pending and resumes the original Ticket once', () => {
++  it('does not resume a ticket the owner completed, even on a follow-up message', () => {
+     const h = harness()
+     const ticket = h.accept(githubTrigger())
+     h.engine.admitTicket(ticket.id, admission(7))
+     h.engine.assignmentStarted(ticket.id, latestAssignment(h.repo.tickets.get(ticket.id)!)!.id)
+     h.engine.report(ticket.id, { state: 'ready', summary: 'done' })
++    // A platform ticket waits for the owner; confirmation ends it as a person's completion.
++    expect(h.repo.tickets.get(ticket.id)).not.toHaveProperty('ended')
++    h.engine.completeTicket(ticket.id)
++    expect(projectTicketState(h.repo.tickets.get(ticket.id)!)).toBe('completed')
+     const followup: Trigger = { ...githubTrigger(), id: 'github:2', at: '2026-11-03T13:00:00.000Z', text: 'also fix the title' }
+     h.engine.receive(followup)
+     const held = h.repo.tickets.get(ticket.id)!
+-    expect(held.admissionRequired).toBe(true)
+-    expect(projectTicketState(held)).toBe('pending_admission')
++    expect(held.ended).toMatchObject({ by: 'human', outcome: 'completed' })
+     expect(h.starts).toHaveLength(1)
+-    h.engine.admitTicket(ticket.id, admission(8))
+-    expect(h.starts).toHaveLength(2)
+-    expect(() => h.engine.admitTicket(ticket.id, admission(7))).toThrow(/admission/i)
+-    expect(h.starts).toHaveLength(2)
+-    h.engine.admitTicket(ticket.id, admission(8))
+-    expect(h.starts).toHaveLength(2)
++    expect(() => h.engine.admitTicket(ticket.id, admission(7))).toThrow(/ended/i)
+   })
+ 
+   it('does not deliver to an old generation while another ticket holds the fence', () => {
+diff --git a/tests/bridge-control.spec.ts b/tests/bridge-control.spec.ts
+index e5cb52c..fbdb182 100644
+--- a/tests/bridge-control.spec.ts
++++ b/tests/bridge-control.spec.ts
+@@ -49,7 +49,9 @@ interface ControlHarness {
+   repo: MemoryRepositories
+   received: Trigger[]
+   commands: { api: ReturnType<typeof vi.fn> }
+-  engine: { pauseTicket: ReturnType<typeof vi.fn>; recheckPause: ReturnType<typeof vi.fn>; resumeTicket: ReturnType<typeof vi.fn>; startTicket: ReturnType<typeof vi.fn>; retryTicket: ReturnType<typeof vi.fn> }
++  engine: { pauseTicket: ReturnType<typeof vi.fn>; recheckPause: ReturnType<typeof vi.fn>; resumeTicket: ReturnType<typeof vi.fn>;
++    startTicket: ReturnType<typeof vi.fn>; retryTicket: ReturnType<typeof vi.fn>; completeTicket: ReturnType<typeof vi.fn>;
++    reopenTicket: ReturnType<typeof vi.fn>; decideApproval: ReturnType<typeof vi.fn> }
+ }
+ function harness(overrides: Partial<BridgeHost> = {}): ControlHarness {
+   const repo = new MemoryRepositories()
+@@ -104,6 +106,42 @@ function harness(overrides: Partial<BridgeHost> = {}): ControlHarness {
+       repo.tickets.save(t)
+       return t
+     }),
++    completeTicket: vi.fn((id: string) => {
++      const t = repo.tickets.get(id)!
++      if (t.ended) {
++        if (t.ended.outcome === 'completed') return t
++        throw new UserError('notCompletable')
++      }
++      if ((t.approvals ?? []).some(approval => approval.state === 'pending')) throw new UserError('approvalsPending')
++      t.ended = { at: '2026-11-03T12:30:00.000Z', by: 'human', outcome: 'completed' }
++      repo.tickets.save(t)
++      return t
++    }),
++    reopenTicket: vi.fn((id: string, admission?: { leaseId: string; fencingToken: string }) => {
++      const t = repo.tickets.get(id)!
++      if (!t.ended) throw new UserError('alreadyOpen')
++      if (t.ended.outcome !== 'completed') throw new UserError('notReopenable')
++      delete t.ended
++      if (admission) t.admission = admission
++      addAssignment(t)
++      repo.tickets.save(t)
++      return t
++    }),
++    decideApproval: vi.fn((id: string, approvalId: string, decision: 'approved' | 'rejected', note?: string, operationId?: string) => {
++      const t = repo.tickets.get(id)!
++      const approval = (t.approvals ?? []).find(item => item.id === approvalId)
++      if (!approval) throw new UserError('unknownApproval')
++      if (approval.state !== 'pending') {
++        if (approval.state === decision) return t
++        throw new UserError('approvalDecided')
++      }
++      approval.state = decision
++      approval.decidedAt = '2026-11-03T12:40:00.000Z'
++      if (note) approval.note = note
++      if (operationId) approval.operationId = operationId
++      repo.tickets.save(t)
++      return t
++    }),
+   }
+   const host: BridgeHost = {
+     stateDir: stateDir(), store: repo, commands: commands as never, engine: engine as never,
+@@ -538,7 +576,7 @@ describe('POST /bridge/v1/triggers with targetTicketId', () => {
+     const h = harness()
+     h.repo.triggers.save(workspaceTrigger())
+     h.repo.tickets.save(workspaceTicket())
+-    h.repo.tickets.save(workspaceTicket({ id: 'g2', ended: { at: 'e', by: 'executor', outcome: 'completed' }, origin: { triggerId: workspaceTrigger().id, triggerIds: [workspaceTrigger().id] } }))
++    h.repo.tickets.save(workspaceTicket({ id: 'g2', ended: { at: 'e', by: 'human', outcome: 'completed' }, origin: { triggerId: workspaceTrigger().id, triggerIds: [workspaceTrigger().id] } }))
+     const { call } = await serve(h)
+     expect(await call('POST', '/bridge/v1/triggers', body({ executionSpec: { ...body().executionSpec as object, model: { provider: 'other', model: 'x' } } })))
+       .toMatchObject({ status: 409 })
+@@ -642,3 +680,78 @@ describe('GitHub ticket import', () => {
+     expect(events.some(event => event.type === 'ticket.linked')).toBe(true)
+   })
+ })
++
++
++describe('owner review and approval operations', () => {
++  const completed = (overrides: Partial<Ticket> = {}) => frozen(ticket('t1', {
++    ended: { at: '2026-11-03T12:00:00.000Z', by: 'human', outcome: 'completed' },
++    assignments: [{ id: 'as1', state: 'ended', createdAt: '2026-11-03T11:00:00.000Z' }],
++    ...overrides,
++  }))
++  const reviewed = (overrides: Partial<Ticket> = {}) => frozen(ticket('t1', {
++    reviewRequired: true,
++    assignments: [{ id: 'as1', state: 'running', createdAt: '2026-11-03T12:00:00.000Z',
++      report: { state: 'ready', summary: 'Done', at: '2026-11-03T12:01:00.000Z' } }],
++    ...overrides,
++  }))
++
++  it('completes a live reviewed ticket and is idempotent for a completed one', async () => {
++    const h = harness()
++    h.repo.tickets.save(reviewed())
++    const { bridge, call } = await serve(h)
++    const accepted = await call('POST', '/bridge/v1/tickets/t1/complete', { operationId: 'op-complete' })
++    expect(accepted).toMatchObject({ status: 202, body: { kind: 'complete', state: 'queued' } })
++    bridge.settle()
++    expect(bridge.operationLog.get('op-complete')).toMatchObject({ state: 'succeeded' })
++    expect(h.repo.tickets.get('t1')!.ended).toMatchObject({ by: 'human', outcome: 'completed' })
++    // A repeated request returns the recorded operation, and an already completed ticket is accepted idempotently.
++    expect(await call('POST', '/bridge/v1/tickets/t1/complete', { operationId: 'op-complete' })).toMatchObject({ status: 202 })
++    expect(await call('POST', '/bridge/v1/tickets/t1/complete', { operationId: 'op-complete-2' }))
++      .toMatchObject({ status: 202, body: { state: 'succeeded' } })
++  })
++
++  it('refuses to complete a merged ticket and refuses a second owner command on the same id', async () => {
++    const h = harness()
++    h.repo.tickets.save(completed({ ended: { at: 'e', by: 'executor', outcome: 'merged' } }))
++    const { call } = await serve(h)
++    expect(await call('POST', '/bridge/v1/tickets/t1/complete', { operationId: 'op-1' }))
++      .toMatchObject({ status: 409 })
++    expect(await call('POST', '/bridge/v1/tickets/missing/complete', { operationId: 'op-2' })).toMatchObject({ status: 404 })
++  })
++
++  it('reopens a completed ticket under an admission and refuses a live or merged one', async () => {
++    const h = harness()
++    h.repo.tickets.save(completed())
++    const { bridge, call } = await serve(h)
++    const admission = { leaseId: '11111111-1111-4111-8111-111111111111', fencingToken: '7' }
++    const accepted = await call('POST', '/bridge/v1/tickets/t1/reopen', { operationId: 'op-reopen', admission })
++    expect(accepted).toMatchObject({ status: 202, body: { kind: 'reopen', state: 'queued' } })
++    bridge.settle()
++    expect(bridge.operationLog.get('op-reopen')).toMatchObject({ state: 'succeeded' })
++    expect(h.repo.tickets.get('t1')).not.toHaveProperty('ended')
++    expect(latestAssignment(h.repo.tickets.get('t1')!)?.state).toBe('pending')
++    expect(await call('POST', '/bridge/v1/tickets/t1/reopen', { operationId: 'op-open', admission })).toMatchObject({ status: 409 })
++    h.repo.tickets.save(completed({ id: 't2', ended: { at: 'e', by: 'executor', outcome: 'closed' } }))
++    expect(await call('POST', '/bridge/v1/tickets/t2/reopen', { operationId: 'op-closed', admission })).toMatchObject({ status: 409 })
++  })
++
++  it('records an approval decision once and exposes the request in the snapshot and events', async () => {
++    const h = harness()
++    h.repo.tickets.save(reviewed({ approvals: [{ id: 'approval-1', action: 'merge PR #7', requestedAt: '2026-11-03T12:00:00.000Z', state: 'pending' }] }))
++    const { bridge, call } = await serve(h)
++    const snapshot = await call('GET', '/bridge/v1/tickets/t1')
++    expect(snapshot.body).toMatchObject({ approvals: [{ id: 'approval-1', action: 'merge PR #7', state: 'pending' }] })
++    bridge.project()
++    const events = (await call('GET', '/bridge/v1/events')).body.events as { type: string }[]
++    expect(events.some(event => event.type === 'ticket.approval_requested')).toBe(true)
++    const accepted = await call('POST', '/bridge/v1/tickets/t1/approvals/approval-1', { operationId: 'op-approve', decision: 'approved', note: 'safe' })
++    expect(accepted).toMatchObject({ status: 202, body: { kind: 'approval', state: 'queued' } })
++    bridge.settle()
++    expect(bridge.operationLog.get('op-approve')).toMatchObject({ state: 'succeeded' })
++    expect(h.repo.tickets.get('t1')!.approvals![0]).toMatchObject({ state: 'approved', note: 'safe', operationId: 'op-approve' })
++    expect(await call('POST', '/bridge/v1/tickets/t1/approvals/approval-1', { operationId: 'op-reject', decision: 'rejected' }))
++      .toMatchObject({ status: 409 })
++    expect(await call('POST', '/bridge/v1/tickets/t1/approvals/missing', { operationId: 'op-missing', decision: 'approved' }))
++      .toMatchObject({ status: 404 })
++  })
++})
+diff --git a/tests/bridge.spec.ts b/tests/bridge.spec.ts
+index 8aeab56..90c660c 100644
+--- a/tests/bridge.spec.ts
++++ b/tests/bridge.spec.ts
+@@ -378,7 +378,7 @@ describe('GET /bridge/v1/tickets/:id', () => {
+       ticketId: 't1', title: 'Fix t1', state: 'running', question: null, attentionId: null,
+       model: { provider: 'commandcode', model: 'deepseek/deepseek-v4.1-flash', reasoningEffort: 'high' },
+       base: { repository: 'acme/widgets', branch: 'main', commit: 'abc123' },
+-      assignmentId: 'as1', admission: null, report: { state: 'progress', summary: 'working', at: '2026-11-03T12:00:04.000Z', assignmentId: 'as1' },
++      assignmentId: 'as1', approvals: [], admission: null, report: { state: 'progress', summary: 'working', at: '2026-11-03T12:00:04.000Z', assignmentId: 'as1' },
+       mode: 'execute', planRevision: null, paused: null, admissionRequired: false, execution: null,
+       pr: { number: 7, url: 'https://github.com/acme/widgets/pull/7' }, ended: null,
+     } })
+diff --git a/tests/model-surface.spec.ts b/tests/model-surface.spec.ts
+index f3d4018..a84289b 100644
+--- a/tests/model-surface.spec.ts
++++ b/tests/model-surface.spec.ts
+@@ -349,7 +349,7 @@ function failures(): Map<string, string> {
+ 
+ it('collects both roles\' tools, prompts, skills and inputs', () => {
+   expect([...toolsOf('worker').keys()].sort()).toEqual(['orchestrator_ack', 'orchestrator_read', 'orchestrator_report',
+-    'orchestrator_thread_follow',
++    'orchestrator_request_approval', 'orchestrator_thread_follow',
+     'orchestrator_thread_unrelated', 'orchestrator_trigger_handback'])
+   expect([...toolsOf('orchestrator').keys()]).toEqual(expect.arrayContaining(['orchestrator_route', 'orchestrator_eval_decide', 'orchestrator_reply']))
+   // The one routing tool takes the place of four.
+diff --git a/tests/pause.spec.ts b/tests/pause.spec.ts
+index c5cc29e..11824db 100644
+--- a/tests/pause.spec.ts
++++ b/tests/pause.spec.ts
+@@ -3,6 +3,7 @@ import { Context } from '@deepseek-ai/cordis'
+ import { Engine, MemoryRepositories, canRetry, latestAssignment, ticketStage, type Assessor, type Candidate, type Executor, type Outbox,
+   type Policy, type Ticket, type Trigger } from '../src/core/index.ts'
+ import { DshExecutor, ticketExecution } from '../src/executor/dsh.ts'
++import { UserError } from '../src/core/index.ts'
+ import { projectTicketState } from '../src/app/bridge.ts'
+ import { SettingsSchema } from '../src/policy.ts'
+ import { TEST_ADMISSION } from './fixtures/admission.ts'
+@@ -72,11 +73,47 @@ describe('a discussion plan', () => {
+     expect(started.planRevision).toBe(1)
+   })
+ 
+-  it('still ends an execute ticket on a ready report, as before', () => {
++  it('keeps an execute ticket open after a ready report and completes only when the owner confirms', () => {
+     const h = harness()
+     const accepted = h.accept('execute')
+     h.engine.report(accepted.id, { state: 'ready', summary: 'Done' })
+-    expect(h.repo.tickets.get(accepted.id)!.ended?.outcome).toBe('completed')
++    const reviewed = h.repo.tickets.get(accepted.id)!
++    expect(reviewed.ended).toBeUndefined()
++    expect(projectTicketState(reviewed)).toBe('awaiting_review')
++    // A follow-up message continues the same ticket; completion is a person's decision.
++    h.engine.completeTicket(accepted.id)
++    expect(h.repo.tickets.get(accepted.id)!.ended).toMatchObject({ by: 'human', outcome: 'completed' })
++    expect(projectTicketState(h.repo.tickets.get(accepted.id)!)).toBe('completed')
++  })
++
++  it('reopens a completed ticket on the same identity and gives it a fresh Assignment', () => {
++    const h = harness()
++    const accepted = h.accept('execute')
++    h.engine.report(accepted.id, { state: 'ready', summary: 'Done' })
++    h.engine.completeTicket(accepted.id)
++    const before = h.repo.tickets.get(accepted.id)!
++    const reopened = h.engine.reopenTicket(accepted.id, TEST_ADMISSION)
++    expect(reopened.id).toBe(accepted.id)
++    expect(reopened.ended).toBeUndefined()
++    expect(reopened.assignments.length).toBe(before.assignments.length + 1)
++    expect(reopened.assignments.at(-1)).toMatchObject({ state: 'pending' })
++    expect(reopened.inputs.at(-1)).toMatchObject({ kind: 'text', text: expect.stringContaining('reopened') })
++  })
++
++  it('records a real approval request and delivers the owner decision as an Input', () => {
++    const h = harness()
++    const accepted = h.accept('execute')
++    h.engine.report(accepted.id, { state: 'ready', summary: 'Needs permission' })
++    const asked = h.engine.requestApproval(accepted.id, 'merge PR #7', 'Squash merge into main', 'req-1')
++    const approval = asked.approvals?.at(-1)!
++    expect(approval).toMatchObject({ action: 'merge PR #7', state: 'pending', details: 'Squash merge into main' })
++    // A retried tool call with the same request id is idempotent.
++    expect(h.engine.requestApproval(accepted.id, 'merge PR #7', 'Squash merge into main', 'req-1').approvals).toHaveLength(1)
++    expect(() => h.engine.completeTicket(accepted.id)).toThrow(UserError)
++    const decided = h.engine.decideApproval(accepted.id, approval.id, 'approved', 'Looks safe', 'op-1', TEST_ADMISSION)
++    expect(decided.approvals?.find(item => item.id === approval.id)).toMatchObject({ state: 'approved', note: 'Looks safe', operationId: 'op-1' })
++    expect(decided.inputs.at(-1)).toMatchObject({ kind: 'text', text: expect.stringContaining('approved') })
++    expect(() => h.engine.decideApproval(accepted.id, approval.id, 'rejected', undefined, 'op-2', TEST_ADMISSION)).toThrow(UserError)
+   })
+ })
+ 

@@ -2058,7 +2058,7 @@ export function WorkspaceShell({
   ]);
 
   const runTaskCommand = useCallback(
-    async (action: 'start' | 'stop' | 'resume' | 'retry') => {
+    async (action: 'start' | 'stop' | 'resume' | 'retry' | 'complete' | 'reopen') => {
       const task = conversation?.task ?? null;
       if (!task || taskCommandBusy) {
         return;
@@ -2102,6 +2102,16 @@ export function WorkspaceShell({
       onSessionLost,
     ],
   );
+
+  const refreshTaskView = useCallback(() => {
+    if (selectedConversationIdRef.current) {
+      void loadConversation(selectedConversationIdRef.current, true);
+      void loadMessages(selectedConversationIdRef.current, true);
+    }
+    if (selectedRepositoryIdRef.current) {
+      void loadConversations(selectedRepositoryIdRef.current, { silent: true });
+    }
+  }, [loadConversation, loadMessages, loadConversations]);
 
   function toggleSidebar() {
     const next = !sidebarCollapsed;
@@ -2429,6 +2439,7 @@ export function WorkspaceShell({
                   taskCommandBusy={taskCommandBusy}
                   taskCommandError={taskCommandError}
                   onTaskCommand={runTaskCommand}
+                  onTaskRefresh={refreshTaskView}
                   onRetryConversation={() => {
                     if (selectedConversationIdRef.current) {
                       void loadConversation(selectedConversationIdRef.current);

@@ -26,5 +26,6 @@ export * from './runtime-lease-events';
 export * from './runtime-leases';
 export * from './runtime-resource-samples';
 export * from './sessions';
+export * from './task-approvals';
 export * from './task-links';
 export * from './task-operations';

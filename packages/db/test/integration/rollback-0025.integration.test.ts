@@ -72,6 +72,11 @@ const ROLLBACK_0039 = path.join(
   ROOT,
   'packages/db/migrations/rollback/0039_rollback_restore_target.down.sql',
 );
+const ROLLBACK_0040 = path.join(
+  ROOT,
+  'packages/db/migrations/rollback/0040_giant_omega_sentinel.down.sql',
+);
+const FORWARD_0040 = path.join(ROOT, 'packages/db/migrations/0040_giant_omega_sentinel.sql');
 const FORWARD_0035 = path.join(ROOT, 'packages/db/migrations/0035_rollback_completeness_head.sql');
 const FORWARD_0036 = path.join(ROOT, 'packages/db/migrations/0036_rollback_conflict_head.sql');
 const FORWARD_0037 = path.join(
@@ -101,6 +106,7 @@ let hash0036 = '';
 let hash0037 = '';
 let hash0038 = '';
 let hash0039 = '';
+let hash0040 = '';
 let latestLedgerTotal = 0;
 const databases: TestDatabase[] = [];
 
@@ -158,7 +164,12 @@ function runRollback(database: TestDatabase) {
   // reverses 0034, 0033, 0032, 0031, 0030 and 0029 before 0026 can drop them.
   // 0035 adds the head-bound completeness columns and must be reversed first.
 
-  // 0039 (restore target) is newest and goes first.
+  // 0040 (owner review and approvals) is newest and goes first.
+  const currentDown = runRollbackFile(database, ROLLBACK_0040, hash0040);
+  if (currentDown.status !== 0) {
+    return currentDown;
+  }
+  // 0039 (restore target) comes next.
   const restoreDown = runRollbackFile(database, ROLLBACK_0039, hash0039);
   if (restoreDown.status !== 0) {
     return restoreDown;
@@ -277,6 +288,9 @@ describe('0025 rollback and re-apply on real PostgreSQL', () => {
     hash0039 = createHash('sha256')
       .update(await readFile(FORWARD_0039))
       .digest('hex');
+    hash0040 = createHash('sha256')
+      .update(await readFile(FORWARD_0040))
+      .digest('hex');
     latestLedgerTotal = await expectedMigrationCount();
   });
 
@@ -302,7 +316,7 @@ describe('0025 rollback and re-apply on real PostgreSQL', () => {
     expect(rolledBack.enums).toEqual([]);
     expect(rolledBack.enrollmentCount).toBe(1);
     // 0039..0026 reversed first, then 0025 itself: fifteen ledger rows disappear.
-    expect(rolledBack.ledgerTotal).toBe(latestLedgerTotal - 15);
+    expect(rolledBack.ledgerTotal).toBe(latestLedgerTotal - 16);
 
     await migrateDatabase(database.db);
     const reapplied = await readState(database);

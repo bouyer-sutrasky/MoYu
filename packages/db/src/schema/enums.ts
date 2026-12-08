@@ -63,6 +63,9 @@ export const taskOperationKind = pgEnum('task_operation_kind', [
   'pause',
   'resume',
   'retry',
+  'complete',
+  'reopen',
+  'approval',
 ]);
 
 export const taskOperationState = pgEnum('task_operation_state', [
@@ -70,6 +73,14 @@ export const taskOperationState = pgEnum('task_operation_state', [
   'running',
   'succeeded',
   'failed',
+]);
+
+/** One real worker approval request and the owner's decision on it. */
+export const taskApprovalState = pgEnum('task_approval_state', [
+  'pending',
+  'approved',
+  'rejected',
+  'cancelled',
 ]);
 
 export const messageDirection = pgEnum('message_direction', ['inbound', 'outbound']);

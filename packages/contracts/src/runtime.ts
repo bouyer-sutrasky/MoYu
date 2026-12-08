@@ -65,6 +65,10 @@ export const bridgeCapabilitiesSchema = z.object({
      * strict trigger schema would answer 400, so the platform never sends them.
      */
     attachments: z.boolean().optional(),
+    /** M6: the owner can confirm a reviewed ticket, reopen a completed one, and decide real approval requests. */
+    complete: z.boolean().optional(),
+    reopen: z.boolean().optional(),
+    approvals: z.boolean().optional(),
     /**
      * M5-B legacy follow-up: a pause whose stop proof timed out can be checked
      * again for the original operation under the execution lease admission.
@@ -250,6 +254,21 @@ export const bridgeTicketExecutionSchema = z.object({
  * planRevision, paused, execution. Fields an M3 runtime does not send are
  * optional so the same client can read both.
  */
+/** One real worker approval request as the runtime stores it. */
+export const bridgeTicketApprovalSchema = z.object({
+  id: z.string().min(1),
+  action: z.string().min(1),
+  details: z.string().optional(),
+  requestedAt: isoTimestampSchema,
+  state: z.enum(['pending', 'approved', 'rejected']),
+  assignmentId: z.string().optional(),
+  decidedAt: isoTimestampSchema.optional(),
+  note: z.string().optional(),
+  operationId: z.string().optional(),
+});
+
+export type BridgeTicketApproval = z.infer<typeof bridgeTicketApprovalSchema>;
+
 export const bridgeTicketSnapshotSchema = z.object({
   ticketId: z.string().min(1),
   title: z.string(),
@@ -273,6 +292,8 @@ export const bridgeTicketSnapshotSchema = z.object({
   mode: z.enum(['execute', 'discuss']).optional(),
   planRevision: z.number().int().positive().nullable().optional(),
   paused: bridgeTicketPausedSchema.nullable().optional(),
+  /** Real approval requests the worker raised, with the owner's recorded decisions. */
+  approvals: z.array(bridgeTicketApprovalSchema).optional(),
   /** M5-B: a Source ticket is held until the platform admits it. */
   admissionRequired: z.boolean().optional(),
   admission: bridgeAdmissionSchema.nullable().optional(),
@@ -281,7 +302,15 @@ export const bridgeTicketSnapshotSchema = z.object({
 
 export type BridgeTicketSnapshot = z.infer<typeof bridgeTicketSnapshotSchema>;
 
-export const bridgeOperationKindSchema = z.enum(['start', 'pause', 'resume', 'retry']);
+export const bridgeOperationKindSchema = z.enum([
+  'start',
+  'pause',
+  'resume',
+  'retry',
+  'complete',
+  'reopen',
+  'approval',
+]);
 
 export type BridgeOperationKind = z.infer<typeof bridgeOperationKindSchema>;
 
@@ -356,6 +385,35 @@ export const bridgeRetryInputSchema = z
   .strict();
 
 export type BridgeRetryInput = z.infer<typeof bridgeRetryInputSchema>;
+
+export const bridgeCompleteInputSchema = z
+  .object({
+    operationId: z.string().min(1).max(200),
+    reason: z.string().max(2000).optional(),
+  })
+  .strict();
+
+export type BridgeCompleteInput = z.infer<typeof bridgeCompleteInputSchema>;
+
+export const bridgeReopenInputSchema = z
+  .object({
+    operationId: z.string().min(1).max(200),
+    admission: bridgeAdmissionSchema.optional(),
+  })
+  .strict();
+
+export type BridgeReopenInput = z.infer<typeof bridgeReopenInputSchema>;
+
+export const bridgeApprovalDecisionInputSchema = z
+  .object({
+    operationId: z.string().min(1).max(200),
+    decision: z.enum(['approved', 'rejected']),
+    note: z.string().max(2000).optional(),
+    admission: bridgeAdmissionSchema.optional(),
+  })
+  .strict();
+
+export type BridgeApprovalDecisionInput = z.infer<typeof bridgeApprovalDecisionInputSchema>;
 
 export const bridgeAdmitInputSchema = z
   .object({

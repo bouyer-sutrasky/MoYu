@@ -48,7 +48,15 @@ export const modelListDataSchema = z.object({
 export type ModelListData = z.infer<typeof modelListDataSchema>;
 
 /** One owner command for a task; `start` also carries the approved plan revision. */
-export const taskOperationKindSchema = z.enum(['start', 'pause', 'resume', 'retry']);
+export const taskOperationKindSchema = z.enum([
+  'start',
+  'pause',
+  'resume',
+  'retry',
+  'complete',
+  'reopen',
+  'approval',
+]);
 
 export type TaskOperationKind = z.infer<typeof taskOperationKindSchema>;
 
@@ -166,6 +174,32 @@ export const taskSummarySchema = z.object({
   conflict: z.boolean().optional(),
   /** The latest owner command for this task, so the UI can show a pending stop or start. */
   lastOperation: taskOperationSummarySchema.nullable(),
+  /** The runtime terminal fact last projected; cleared when the owner reopens the task. */
+  runtimeEnded: z
+    .object({
+      at: isoTimestampSchema,
+      by: z.enum(['executor', 'human']),
+      outcome: z.enum(['completed', 'merged', 'closed', 'dropped', 'stopped']),
+      reason: z.string().optional(),
+    })
+    .nullable()
+    .optional(),
+  /** When and by whom the owner confirmed completion, when that happened. */
+  completedConfirmedAt: isoTimestampSchema.nullable().optional(),
+  completedConfirmedBy: uuidSchema.nullable().optional(),
+  reopenedAt: isoTimestampSchema.nullable().optional(),
+  reopenedBy: uuidSchema.nullable().optional(),
+  reopenCount: z.number().int().nonnegative().optional(),
+  /** Pending real runtime approval requests on this task. */
+  pendingApprovals: z.number().int().nonnegative().optional(),
+  /** Server-computed menu state, so every client agrees on which actions are available. */
+  availableActions: z
+    .object({
+      complete: z.boolean(),
+      reopen: z.boolean(),
+      approvals: z.boolean(),
+    })
+    .optional(),
   version: z.number().int().nonnegative(),
   createdAt: isoTimestampSchema,
   updatedAt: isoTimestampSchema,
@@ -179,6 +213,51 @@ export const taskCommandDataSchema = z.object({
 });
 
 export type TaskCommandData = z.infer<typeof taskCommandDataSchema>;
+
+export const taskApprovalStateSchema = z.enum(['pending', 'approved', 'rejected', 'cancelled']);
+
+/** One real runtime approval request, with the owner's decision and its audit fields. */
+export const taskApprovalSchema = z.object({
+  id: uuidSchema,
+  taskId: uuidSchema,
+  approvalId: z.string().min(1),
+  action: z.string().min(1),
+  details: z.string().nullable(),
+  state: taskApprovalStateSchema,
+  requestedAt: isoTimestampSchema,
+  decidedAt: isoTimestampSchema.nullable(),
+  decidedBy: uuidSchema.nullable(),
+  decisionNote: z.string().nullable(),
+  decisionOperationId: uuidSchema.nullable(),
+  runtimeEvidence: z.record(z.string(), z.unknown()),
+  createdAt: isoTimestampSchema,
+  updatedAt: isoTimestampSchema,
+});
+
+export type TaskApproval = z.infer<typeof taskApprovalSchema>;
+
+export const taskApprovalListDataSchema = z.object({
+  approvals: z.array(taskApprovalSchema),
+});
+
+export type TaskApprovalListData = z.infer<typeof taskApprovalListDataSchema>;
+
+export const taskApprovalDecisionInputSchema = taskCommandInputSchema
+  .extend({
+    decision: z.enum(['approved', 'rejected']),
+    note: z.string().trim().max(2000).optional(),
+  })
+  .strict();
+
+export type TaskApprovalDecisionInput = z.infer<typeof taskApprovalDecisionInputSchema>;
+
+export const taskApprovalDecisionDataSchema = z.object({
+  operation: taskOperationSummarySchema,
+  approval: taskApprovalSchema,
+  task: taskSummarySchema,
+});
+
+export type TaskApprovalDecisionData = z.infer<typeof taskApprovalDecisionDataSchema>;
 
 export const artifactTypeSchema = z.enum([
   'diff',

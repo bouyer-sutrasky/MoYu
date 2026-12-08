@@ -44,6 +44,8 @@ import {
   rollbackListDataSchema,
   revokeSessionDataSchema,
   sessionListDataSchema,
+  taskApprovalDecisionDataSchema,
+  taskApprovalListDataSchema,
   taskCommandDataSchema,
   taskReviewDataSchema,
   teamActivityDataSchema,
@@ -95,6 +97,9 @@ import {
   type RepositorySummary,
   type SessionSummary,
   type StartTaskInput,
+  type TaskApprovalDecisionData,
+  type TaskApprovalDecisionInput,
+  type TaskApprovalListData,
   type TaskCommandData,
   type TaskCommandInput,
   type TaskReviewData,
@@ -685,13 +690,30 @@ export const api = {
   },
   taskCommand(
     taskId: string,
-    action: 'start' | 'stop' | 'resume' | 'retry',
+    action: 'start' | 'stop' | 'resume' | 'retry' | 'complete' | 'reopen',
     input: TaskCommandInput & { planRevision?: StartTaskInput['planRevision'] },
   ): Promise<TaskCommandData> {
     return request(`/api/v1/tasks/${encodeURIComponent(taskId)}/${action}`, taskCommandDataSchema, {
       method: 'POST',
       body: input,
     });
+  },
+  taskApprovals(taskId: string): Promise<TaskApprovalListData> {
+    return request(
+      `/api/v1/tasks/${encodeURIComponent(taskId)}/approvals`,
+      taskApprovalListDataSchema,
+    );
+  },
+  decideTaskApproval(
+    taskId: string,
+    approvalId: string,
+    input: TaskApprovalDecisionInput,
+  ): Promise<TaskApprovalDecisionData> {
+    return request(
+      `/api/v1/tasks/${encodeURIComponent(taskId)}/approvals/${encodeURIComponent(approvalId)}`,
+      taskApprovalDecisionDataSchema,
+      { method: 'POST', body: input },
+    );
   },
   models(repositoryId: string): Promise<ModelListData> {
     return request(

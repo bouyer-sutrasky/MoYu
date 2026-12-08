@@ -314,6 +314,9 @@ async function applyTaskEvent(
           set state = case when state in ('stopped', 'stopping') then state else $2 end,
               question = $3::text,
               question_message_id = case when $3::text is null then null else question_message_id end,
+              runtime_ended = case when $2::text in ('queued','running','discussing','waiting_input',
+                                                     'awaiting_review','stopping','pending_admission')
+                                   then '{}'::jsonb else runtime_ended end,
               last_event_seq = greatest(coalesce(last_event_seq, 0), $4),
               version = version + 1,
               updated_at = now()
@@ -385,16 +388,38 @@ async function applyTaskEvent(
   }
 
   if (event.type === 'ticket.ended') {
+    const runtimeEnded = {
+      at: asString(data.at) ?? new Date(event.at).toISOString(),
+      by: asString(data.by) ?? 'executor',
+      outcome: asString(data.outcome) ?? 'completed',
+      ...(asString(data.reason) ? { reason: asString(data.reason) } : {}),
+    };
+    // A pending approval cannot survive the ticket that raised it: mark it cancelled
+    // and clear the mirror, so the menu never offers a decision the runtime no longer
+    // has a worker waiting for.
+    await client.query(
+      `update task_approvals
+          set state = 'cancelled', decided_at = now(), updated_at = now()
+        where task_id = $1 and state = 'pending'`,
+      [existing.id],
+    );
     const updated = await client.query(
       `update task_links
           set state = $2,
               question = null,
               question_message_id = null,
+              runtime_ended = $4::jsonb,
+              pending_approvals = 0,
               last_event_seq = greatest(coalesce(last_event_seq, 0), $3),
               version = version + 1,
               updated_at = now()
         where id = $1 and (last_event_seq is null or last_event_seq < $3)`,
-      [existing.id, endedState(data.outcome), event.seq],
+      [
+        existing.id,
+        endedState(data.outcome, data.by, data.reviewRequired),
+        event.seq,
+        JSON.stringify(runtimeEnded),
+      ],
     );
     if ((updated.rowCount ?? 0) === 0) {
       return;
@@ -1830,6 +1855,95 @@ export async function recoverIgnoredLeases(
   return settled;
 }
 
+/**
+ * Projects one real runtime approval request or decision. The runtime is the
+ * source: the action and details are copied from its event, never from a
+ * browser, and a decision's audit fields come from the runtime record.
+ */
+async function applyApprovalEvent(
+  client: pg.PoolClient,
+  repository: RepositoryBinding,
+  event: BridgeEvent,
+  logger: DispatcherLogger,
+): Promise<void> {
+  const data = asRecord(event.data);
+  const ticketId = asString(data.ticketId);
+  const approval = asRecord(data.approval);
+  const approvalId = asString(approval.id);
+  const action = asString(approval.action);
+  if (!ticketId || !approvalId || !action) {
+    logger.warn(
+      { event: 'bridge.event_invalid', bridgeEvent: event.id },
+      'approval event had no ticket, approval id, or action',
+    );
+    return;
+  }
+  const task = await taskByTicket(client, ticketId, repository.id);
+  if (!task) {
+    logger.warn(
+      { event: 'bridge.task_unmapped', bridgeEvent: event.id, ticketId },
+      'approval event arrived before the platform task was linked',
+    );
+    return;
+  }
+  const state =
+    asString(approval.state) === 'pending'
+      ? 'pending'
+      : asString(approval.state) === 'approved'
+        ? 'approved'
+        : asString(approval.state) === 'rejected'
+          ? 'rejected'
+          : 'cancelled';
+  const requestedAt = asString(approval.requestedAt) ?? new Date(event.at).toISOString();
+  const decidedAt =
+    asString(approval.decidedAt) ?? (state === 'pending' ? null : new Date(event.at).toISOString());
+  await client.query(
+    `insert into task_approvals
+       (task_id, repository_id, approval_id, action, details, state, requested_at, decided_at,
+        decision_note, runtime_evidence, created_at, updated_at)
+     values ($1, $2, $3, $4, $5, $6, $7::timestamptz, $8::timestamptz, $9, $10::jsonb, now(), now())
+     on conflict (task_id, approval_id) do update
+       set action = excluded.action,
+           details = excluded.details,
+           state = excluded.state,
+           requested_at = excluded.requested_at,
+           decided_at = excluded.decided_at,
+           decision_note = excluded.decision_note,
+           runtime_evidence = excluded.runtime_evidence,
+           updated_at = now()`,
+    [
+      task.id,
+      repository.id,
+      approvalId,
+      action,
+      asString(approval.details) ?? null,
+      state,
+      requestedAt,
+      decidedAt,
+      asString(approval.note) ?? null,
+      JSON.stringify(approval),
+    ],
+  );
+  const updated = await client.query<TaskRow>(
+    `update task_links
+        set pending_approvals = (
+              select count(*)::int from task_approvals
+               where task_id = $1 and state = 'pending'
+            ),
+            version = version + 1,
+            updated_at = now()
+      where id = $1
+      returning ${TASK_COLUMNS.replaceAll('t.', 'task_links.')}`,
+    [task.id],
+  );
+  const next = updated.rows[0];
+  if (next) {
+    await emit(client, repository, event, 'task.state_changed', next.conversationId, next.id, {
+      task: taskSummary(next),
+    });
+  }
+}
+
 export async function applyEvent(
   client: pg.PoolClient,
   repository: RepositoryBinding,
@@ -1875,6 +1989,10 @@ export async function applyEvent(
       return;
     case 'artifact.created':
       await applyArtifactEvent(client, repository, event);
+      return;
+    case 'ticket.approval_requested':
+    case 'ticket.approval_decided':
+      await applyApprovalEvent(client, repository, event, logger);
       return;
     default:
       logger.warn(
