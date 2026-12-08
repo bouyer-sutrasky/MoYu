@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-/* global fetch, setTimeout, clearTimeout, document */
+/* global fetch, setTimeout, clearTimeout, document, window */
 /**
  * Issue #132 browser evidence: Work repository memory, administrator-entry
  * permission prompt, Work home switching/layout, repository strip scrolling,
@@ -131,8 +131,18 @@ async function startApi({ root, port, databaseUrl, label }) {
   });
   api.stdout.on('data', (chunk) => log.push(chunk.toString()));
   api.stderr.on('data', (chunk) => log.push(chunk.toString()));
-  await waitForHealth(`http://127.0.0.1:${port}`);
+  try {
+    await waitForHealth(`http://127.0.0.1:${port}`);
+  } catch (error) {
+    // A health-check timeout must not leak the child: the caller does not have
+    // the handle yet, so this is the only place that can reap it.
+    await stopApi(api);
+    throw new Error(`${label} API did not become healthy: ${log.join('').slice(-2000)}`, {
+      cause: error,
+    });
+  }
   if (api.exitCode !== null) {
+    await stopApi(api);
     throw new Error(`${label} API exited before serving: ${log.join('').slice(-2000)}`);
   }
   return api;
@@ -202,10 +212,42 @@ async function prepareDatabase(databaseUrl, label) {
                repeat('a', 40), 'open', 'passed')`,
       [organization.rows[0].id, repositoryIds[1], member.rows[0]?.id ?? owner.rows[0].id],
     );
+
+    // A second organisation makes the Team page render its organisation
+    // switcher, which the refresh-race regression needs.
+    const second = await client.query(
+      `insert into organizations (display_name)
+       values ('Second Lab')
+       on conflict (display_name) do update set updated_at = now()
+       returning id`,
+    );
+    const secondOrganizationId = second.rows[0].id;
+    await client.query(
+      `insert into organization_members (organization_id, owner_id, role)
+       values ($1, $2, 'admin')
+       on conflict (organization_id, owner_id) do nothing`,
+      [secondOrganizationId, owner.rows[0].id],
+    );
+    await client.query('update repositories set organization_id = $1 where id = $2', [
+      secondOrganizationId,
+      repositoryIds[4],
+    ]);
+    await client.query(
+      `insert into organization_publications
+         (organization_id, repository_id, issue_number, issue_url, issue_title,
+          source_owner_id, pr_number, pr_url, pr_head_sha, pr_state, checks_state)
+       values ($1, $2, 905, 'https://github.com/sutrasky/moyu-ui-lab-05-long-repository/issues/905',
+               '第二组织动态', $3, 906,
+               'https://github.com/sutrasky/moyu-ui-lab-05-long-repository/pull/906',
+               repeat('c', 40), 'open', 'passed')`,
+      [secondOrganizationId, repositoryIds[4], member.rows[0]?.id ?? owner.rows[0].id],
+    );
+
     return {
       code,
       ownerId: owner.rows[0].id,
       organizationId: organization.rows[0].id,
+      secondOrganizationId,
       repositoryIds,
     };
   } finally {
@@ -339,9 +381,11 @@ async function exercise(state, version, browser, checks) {
     await page.getByRole('dialog', { name: '需要管理员权限' }).waitFor({ state: 'detached' });
   } else {
     // The old build immediately runs the Passkey ceremony (the virtual
-    // authenticator accepts it) and never shows the permission prompt.
-    checks[`${prefix}.chatPermissionPrompt`] = false;
+    // authenticator accepts it) and never shows the permission prompt. Query
+    // the dialog instead of asserting the old behaviour from a constant.
     await page.waitForTimeout(800);
+    checks[`${prefix}.chatPermissionPrompt`] =
+      (await page.getByRole('dialog', { name: '需要管理员权限' }).count()) > 0;
     await screenshot(page, `${prefix}-chat-click-desktop-light.png`);
     await page.goto(`${base}/?repo=${workRepositoryId}`, { waitUntil: 'domcontentloaded' });
     await page.getByRole('heading', { name: 'moyu-ui-lab-01-long-repository' }).waitFor();
@@ -480,6 +524,176 @@ async function mobileStrip(state, version, browser, checks) {
   await context.close();
 }
 
+async function managementHeading(page) {
+  await page.getByRole('heading', { name: '仓库', exact: true }).waitFor({ timeout: 20_000 });
+  const heading = page.locator('#main-content h2').first();
+  await heading.waitFor({ timeout: 20_000 });
+  return heading.innerText();
+}
+
+/**
+ * A direct link and a browser history entry must count as opening that
+ * repository. The test first seeds A as the remembered repository, opens B (or
+ * a management URL for C) through the address, and then checks that leaving
+ * and re-entering 仓库 uses the target from the address rather than A.
+ */
+async function directLinkMemory(state, version, browser, checks) {
+  const base = `http://localhost:${state.port}`;
+  const prefix = version === 'before' ? 'before' : 'after';
+  const context = await browser.newContext({
+    viewport: { width: 1440, height: 900 },
+    colorScheme: 'light',
+    locale: 'zh-CN',
+  });
+  const page = await context.newPage();
+  await login(page, base);
+  const A = repositoryByName(state, WORK_REPOSITORY);
+  const B = repositoryByName(state, SELECTED_REPOSITORY);
+  const C = repositoryByName(state, REPOSITORY_NAMES[4]);
+  const key = `moyu.lastOpenedRepository:${state.ownerId}`;
+  const seedRemembered = (repositoryId) =>
+    page.evaluate(
+      ({ key: storageKey, repositoryId: value }) => window.localStorage.setItem(storageKey, value),
+      { key, repositoryId },
+    );
+
+  // Work direct link: A is remembered, the valid ?repo=B link is opened, and
+  // then a bare entry is loaded. 仓库 must use the repository the link adopted,
+  // not the previously remembered one.
+  await page.goto(`${base}/?repo=${A}`, { waitUntil: 'domcontentloaded' });
+  await page.getByRole('heading', { name: 'moyu-ui-lab-01-long-repository' }).waitFor();
+  await seedRemembered(A);
+  await page.goto(`${base}/?repo=${B}`, { waitUntil: 'domcontentloaded' });
+  await page.getByRole('heading', { name: 'moyu-ui-lab-03-long-repository' }).waitFor();
+  await page.goto(base, { waitUntil: 'domcontentloaded' });
+  await page.getByRole('heading', { name: '我的任务' }).waitFor();
+  await page.getByRole('button', { name: '仓库', exact: true }).click();
+  checks[`${prefix}.workDirectLinkRemembered`] =
+    (await managementHeading(page)) === SELECTED_REPOSITORY;
+
+  // Management direct link: A is remembered; a valid view=repositories
+  //&manageRepo=C address opens C, and the bare entry afterwards must still use C.
+  await page.goto(`${base}/?repo=${A}`, { waitUntil: 'domcontentloaded' });
+  await page.getByRole('heading', { name: 'moyu-ui-lab-01-long-repository' }).waitFor();
+  await seedRemembered(A);
+  await page.goto(`${base}/?view=repositories&manageRepo=${C}`, {
+    waitUntil: 'domcontentloaded',
+  });
+  checks[`${prefix}.managementDirectLinkRemembered`] =
+    (await managementHeading(page)) === REPOSITORY_NAMES[4];
+  await page.goto(base, { waitUntil: 'domcontentloaded' });
+  await page.getByRole('heading', { name: '我的任务' }).waitFor();
+  await page.getByRole('button', { name: '仓库', exact: true }).click();
+  checks[`${prefix}.managementDirectLinkSurvivedLeave`] =
+    (await managementHeading(page)) === REPOSITORY_NAMES[4];
+
+  // Browser history: A -> B -> Back to A -> Forward to B. The forward entry
+  // must be remembered when the owner later enters 仓库 from the bare entry.
+  await page.goto(`${base}/?repo=${A}`, { waitUntil: 'domcontentloaded' });
+  await page.getByRole('heading', { name: 'moyu-ui-lab-01-long-repository' }).waitFor();
+  await page.goto(`${base}/?repo=${B}`, { waitUntil: 'domcontentloaded' });
+  await page.getByRole('heading', { name: 'moyu-ui-lab-03-long-repository' }).waitFor();
+  await page.goBack({ waitUntil: 'domcontentloaded' });
+  await page.getByRole('heading', { name: 'moyu-ui-lab-01-long-repository' }).waitFor();
+  await page.goForward({ waitUntil: 'domcontentloaded' });
+  await page.getByRole('heading', { name: 'moyu-ui-lab-03-long-repository' }).waitFor();
+  await page.goto(base, { waitUntil: 'domcontentloaded' });
+  await page.getByRole('heading', { name: '我的任务' }).waitFor();
+  await page.getByRole('button', { name: '仓库', exact: true }).click();
+  checks[`${prefix}.historyDirectLinkRemembered`] =
+    (await managementHeading(page)) === SELECTED_REPOSITORY;
+
+  await context.close();
+}
+
+/**
+ * Refresh on organisation A, switch to B before the delayed organisation list
+ * resolves, and prove the refresh callback cannot project A's activity under B.
+ */
+async function teamRefreshRace(state, version, browser, checks) {
+  const base = `http://localhost:${state.port}`;
+  const prefix = version === 'before' ? 'before' : 'after';
+  const context = await browser.newContext({
+    viewport: { width: 1440, height: 900 },
+    colorScheme: 'light',
+    locale: 'zh-CN',
+  });
+  const page = await context.newPage();
+  await login(page, base);
+  await page.getByRole('button', { name: '团队动态', exact: true }).click();
+  await page.getByRole('heading', { name: '团队动态' }).waitFor();
+  await waitForTeamFacts(page);
+  await page.getByText('仓库记忆与 Work 交互验收').first().waitFor();
+
+  await page.route('**/api/v1/organizations', async (route) => {
+    await new Promise((resolve) => setTimeout(resolve, 1200));
+    await route.continue();
+  });
+  await page.getByRole('button', { name: '刷新', exact: true }).click();
+  const switcher = page.getByLabel('组织');
+  await switcher.waitFor();
+  await switcher.selectOption({ label: 'Second Lab' });
+  await page.getByText('第二组织动态').first().waitFor({ timeout: 15_000 });
+  await page
+    .getByRole('button', { name: '刷新中…', exact: true })
+    .waitFor({ state: 'detached', timeout: 15_000 })
+    .catch(() => undefined);
+  await page.waitForTimeout(1500);
+
+  const visible = await page.locator('#main-content').innerText();
+  checks[`${prefix}.refreshRaceKeptCurrentOrganization`] =
+    visible.includes('第二组织动态') && !visible.includes('仓库记忆与 Work 交互验收');
+  checks[`${prefix}.refreshRaceSelectedOrganization`] = await switcher.inputValue();
+  await page.unroute('**/api/v1/organizations');
+  await context.close();
+}
+
+/** Desktop and mobile dark-mode captures required by the deployment standard. */
+async function darkScreens(state, version, browser, checks) {
+  const base = `http://localhost:${state.port}`;
+  const prefix = version === 'before' ? 'before' : 'after';
+  const workRepositoryId = repositoryByName(state, WORK_REPOSITORY);
+
+  const desktop = await browser.newContext({
+    viewport: { width: 1440, height: 900 },
+    colorScheme: 'dark',
+    locale: 'zh-CN',
+  });
+  const desktopPage = await desktop.newPage();
+  await login(desktopPage, base);
+  await desktopPage.goto(`${base}/?repo=${workRepositoryId}`, {
+    waitUntil: 'domcontentloaded',
+  });
+  await desktopPage.getByRole('heading', { name: 'moyu-ui-lab-01-long-repository' }).waitFor();
+  checks[`${prefix}.darkDesktop`] = await desktopPage.evaluate(
+    () => window.matchMedia('(prefers-color-scheme: dark)').matches,
+  );
+  await screenshot(desktopPage, `${prefix}-home-buttons-desktop-dark.png`);
+  await desktopPage.getByRole('button', { name: '团队动态', exact: true }).click();
+  await desktopPage.getByRole('heading', { name: '团队动态' }).waitFor();
+  await waitForTeamFacts(desktopPage);
+  await screenshot(desktopPage, `${prefix}-team-bound-desktop-dark.png`);
+  await desktop.close();
+
+  const mobile = await browser.newContext({
+    viewport: { width: 390, height: 844 },
+    colorScheme: 'dark',
+    locale: 'zh-CN',
+    isMobile: true,
+    hasTouch: true,
+  });
+  const mobilePage = await mobile.newPage();
+  await login(mobilePage, base);
+  await mobilePage.getByRole('button', { name: '打开导航' }).click();
+  await mobilePage.getByRole('button', { name: '仓库', exact: true }).click();
+  await mobilePage.getByRole('heading', { name: '仓库', exact: true }).waitFor();
+  checks[`${prefix}.darkMobile`] = await mobilePage.evaluate(
+    () => window.matchMedia('(prefers-color-scheme: dark)').matches,
+  );
+  await screenshot(mobilePage, `${prefix}-repository-strip-mobile-dark.png`);
+  await mobile.close();
+}
+
 async function main() {
   assert(beforeDatabaseUrl, 'E2E_BEFORE_DATABASE_URL is required');
   assert(afterDatabaseUrl, 'E2E_AFTER_DATABASE_URL is required');
@@ -524,6 +738,15 @@ async function main() {
     await mobileStrip(beforeState, 'before', browser, checks);
     await mobileStrip(afterState, 'after', browser, checks);
     process.stdout.write('stage: mobile strips captured\n');
+    await directLinkMemory(beforeState, 'before', browser, checks);
+    await directLinkMemory(afterState, 'after', browser, checks);
+    process.stdout.write('stage: direct-link memory captured\n');
+    await teamRefreshRace(beforeState, 'before', browser, checks);
+    await teamRefreshRace(afterState, 'after', browser, checks);
+    process.stdout.write('stage: refresh race captured\n');
+    await darkScreens(beforeState, 'before', browser, checks);
+    await darkScreens(afterState, 'after', browser, checks);
+    process.stdout.write('stage: dark screens captured\n');
 
     // Every after artefact must clear its acceptance boundary; the before run
     // records the observed defect instead of asserting it is fixed.
@@ -541,6 +764,13 @@ async function main() {
       checks['after.refreshLoadedNewActivity'] === true,
       checks['after.stripWheelScrollLeft'] > 0,
       checks['after.mobileStripScrollAfter'] > 0,
+      checks['after.workDirectLinkRemembered'] === true,
+      checks['after.managementDirectLinkRemembered'] === true,
+      checks['after.managementDirectLinkSurvivedLeave'] === true,
+      checks['after.historyDirectLinkRemembered'] === true,
+      checks['after.refreshRaceKeptCurrentOrganization'] === true,
+      checks['after.darkDesktop'] === true,
+      checks['after.darkMobile'] === true,
     ];
     checks.accepted = accepted.every(Boolean);
     await writeFile(path.join(evidenceDir, 'checks.json'), `${JSON.stringify(checks, null, 2)}\n`);
@@ -549,8 +779,8 @@ async function main() {
       `# Issue #132 浏览器证据\n\n` +
         `- Before: main 释放版 \`db558b7\`（\`${beforeRoot}\`）\n` +
         `- After: 本分支构建（\`${repoRoot}\`）\n` +
-        `- 浏览器: Playwright Chromium 1.56.1, 1440×900 桌面浅色 + 390×844 手机浅色\n` +
-        `- 数据: 隔离 PostgreSQL 数据库，固定账号与 6 个仓库夹具；未使用 mock 页面\n\n` +
+        `- 浏览器: Playwright Chromium 1.56.1, 1440×900 桌面浅色/深色 + 390×844 手机浅色/深色\n` +
+        `- 数据: 隔离 PostgreSQL 数据库，固定账号、6 个仓库、2 个组织夹具；未使用 mock 页面\n\n` +
         `断言结果见 \`checks.json\`；其中只含本次隔离数据库的夹具 UUID 与本地端口，不含凭据。\n`,
     );
     assert(checks.accepted, `acceptance checks failed: ${JSON.stringify(checks, null, 2)}`);

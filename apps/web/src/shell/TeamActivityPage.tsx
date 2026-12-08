@@ -106,6 +106,8 @@ export function TeamActivityPage({
   const [unlocking, setUnlocking] = useState(false);
   const organizationsRequestRef = useRef(0);
   const activityRequestRef = useRef(0);
+  /** The organisation whose activity is currently on screen, updated on render. */
+  const organizationIdRef = useRef<string | null>(null);
 
   const loadOrganizations = useCallback(
     async (silent = false) => {
@@ -140,6 +142,10 @@ export function TeamActivityPage({
 
   const loadActivity = useCallback(
     async (organizationId: string, silent = false) => {
+      // A refresh started for organisation A must not run after the owner has
+      // switched to B: it would take the newest request token and project A's
+      // rows under B. The current organisation is the only valid target.
+      if (organizationIdRef.current !== organizationId) return;
       const token = ++activityRequestRef.current;
       if (!silent) {
         setActivityStatus('loading');
@@ -149,12 +155,16 @@ export function TeamActivityPage({
         const result = await api.organizationActivity(organizationId, {
           limit: ACTIVITY_LIMIT,
         });
-        if (token !== activityRequestRef.current) return;
+        if (token !== activityRequestRef.current || organizationIdRef.current !== organizationId) {
+          return;
+        }
         setActivity(result);
         setActivityStatus('ready');
         setActivityError(null);
       } catch (caught) {
-        if (token !== activityRequestRef.current) return;
+        if (token !== activityRequestRef.current || organizationIdRef.current !== organizationId) {
+          return;
+        }
         if (caught instanceof ApiClientError && caught.status === 401) {
           onSessionLost();
           return;
@@ -173,6 +183,7 @@ export function TeamActivityPage({
   const organization =
     organizations.find((item) => item.id === selectedId) ?? organizations[0] ?? null;
   const organizationId = organization?.id ?? null;
+  organizationIdRef.current = organizationId;
 
   /**
    * Reloads the organisation projection and the current organisation's team
@@ -184,11 +195,15 @@ export function TeamActivityPage({
     setRefreshing(true);
     try {
       await loadOrganizations(true);
-      if (organizationId) await loadActivity(organizationId, true);
+      // The owner may have switched organisations while the list was loading;
+      // refresh whatever is selected now, never the organisation from the
+      // closure that started the click.
+      const current = organizationIdRef.current;
+      if (current) await loadActivity(current, true);
     } finally {
       setRefreshing(false);
     }
-  }, [loadOrganizations, loadActivity, organizationId, refreshing]);
+  }, [loadOrganizations, loadActivity, refreshing]);
 
   useEffect(() => {
     if (!organizationId) {
@@ -213,7 +228,13 @@ export function TeamActivityPage({
         const restored = await api.organizationActivity(organizationId, {
           activityId: targetActivityId,
         });
-        if (cancelled || restored.items.length === 0) return;
+        if (
+          cancelled ||
+          organizationIdRef.current !== organizationId ||
+          restored.items.length === 0
+        ) {
+          return;
+        }
         const item = restored.items[0]!;
         setActivity((current) =>
           current

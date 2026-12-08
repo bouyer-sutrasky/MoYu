@@ -1521,6 +1521,22 @@ export function WorkspaceShell({
       return;
     }
 
+    // A valid Work link (including a browser-history entry) adopts the
+    // repository named in the address; that adoption is what "last opened"
+    // means, so the 仓库 and Superagent entries must remember it too. A
+    // management address keeps the Work repository only as context: its own
+    // target (manageRepo/settingsRepo) is what those entries opened.
+    const managementAddress = Boolean(
+      desired.repositories || desired.settings || desired.organization,
+    );
+    if (
+      !managementAddress &&
+      desired.repositoryId &&
+      lastOpenedRepositoryId !== desired.repositoryId
+    ) {
+      rememberOpenedRepository(desired.repositoryId);
+    }
+
     // 我的任务 and the organisation page are owner-wide surfaces. Resolve a
     // repository internally for 新建任务, but do not write it into a bare
     // address: a refresh must stay on the owner-wide page instead of silently
@@ -1619,6 +1635,8 @@ export function WorkspaceShell({
     routeRetryKey,
     commitRoute,
     lastTaskRepositoryId,
+    lastOpenedRepositoryId,
+    rememberOpenedRepository,
     recentRepositoryId,
     recentRepositoryStatus,
     rememberTaskRepository,
@@ -1631,7 +1649,12 @@ export function WorkspaceShell({
     const superagent = route.settings?.section === 'superagent' ? route.settings : null;
     const target = route.repositories ?? superagent;
     if (!target) return;
-    if (repositories.some((item) => item.id === target.repositoryId)) return;
+    if (target.repositoryId && repositories.some((item) => item.id === target.repositoryId)) {
+      if (lastOpenedRepositoryId !== target.repositoryId) {
+        rememberOpenedRepository(target.repositoryId);
+      }
+      return;
+    }
     const repositoryId =
       (lastOpenedRepositoryId &&
         repositories.some((item) => item.id === lastOpenedRepositoryId) &&
@@ -1649,7 +1672,14 @@ export function WorkspaceShell({
             : { ...superagent, repositoryId },
         };
     if (next) commitRoute(next, { replace: true });
-  }, [route, repositories, repositoriesStatus, commitRoute, lastOpenedRepositoryId]);
+  }, [
+    route,
+    repositories,
+    repositoriesStatus,
+    commitRoute,
+    lastOpenedRepositoryId,
+    rememberOpenedRepository,
+  ]);
 
   const openConversationTarget = useCallback(
     (target: { conversationId: string; repositoryId: string }) => {

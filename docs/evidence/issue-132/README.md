@@ -1,6 +1,6 @@
 # Issue #132 验收证据
 
-对照 [MoYu #132](https://github.com/bouyer-sutrasky/MoYu/issues/132) 的 7 项验收条件。
+对照 [MoYu #132](https://github.com/bouyer-sutrasky/MoYu/issues/132) 的 7 项验收条件，并包含 PR #133 返修意见的回归覆盖。
 
 ## 基线
 
@@ -8,23 +8,34 @@
 | --- | --- |
 | Before | main `db558b7`；使用 2026-12-01 发布的 `db558b72cc81` 构建制品 |
 | After | 分支 `agent/repo-memory-work-ux-505ebe57bd7d` 构建 |
-| 浏览器 | Playwright Chromium 1.56.1；桌面 1440×900 浅色、手机 390×844 浅色 |
-| 数据 | 两个隔离 PostgreSQL 数据库；固定账号、6 个仓库、1 个已绑定组织与发布动态夹具 |
+| 浏览器 | Playwright Chromium 1.56.1；桌面 1440×900、手机 390×844；浅色与深色各一组 |
+| 数据 | 两个隔离 PostgreSQL 数据库；固定账号、6 个仓库、2 个组织与发布动态夹具 |
 | 认证 | CDP 虚拟认证器完成管理员 Passkey 登记；未使用 mock 页面或静态页面 |
 
-`run-20261208T065631/checks.json` 是本次运行的机器可读断言；`accepted: true` 表示 After 的全部断言通过，同时 Before 记录了相同场景下的旧行为。
+`run-20261208T072613/checks.json` 是本次运行的机器可读断言；`accepted: true` 表示 After 的全部断言通过，同时 Before 在相同场景下记录了旧行为。
 
 ## Before / After 对照
 
 | 验收项 | Before | After | 断言 |
 | --- | --- | --- | --- |
-| 1 管理员入口 | Chat/SuperAgent 带橙色钥匙图标（Chat 入口 2 个 SVG）；点击直接进入 Passkey 流程 | 无钥匙图标（1 个 SVG）；点击显示「需要管理员权限」提示，可在提示内解锁 | `chatEntrySvgCount`、`chatPermissionPrompt` |
-| 2 恢复上次仓库 | 在「仓库」选中另一仓库后离开再进入，回到 Work 仓库 | 回到最后打开的仓库；Superagent 入口同样恢复 | `restoredRepository`、`superagentRepository` |
+| 1 管理员入口 | Chat/SuperAgent 带橙色钥匙图标（Chat 入口 2 个 SVG）；点击直接进入 Passkey 流程，不显示权限对话框 | 无钥匙图标（1 个 SVG）；点击显示「需要管理员权限」提示，可在提示内解锁 | `chatEntrySvgCount`、`chatPermissionPrompt`（Before 通过实际查询对话框记录，不再硬编码） |
+| 2 恢复上次仓库 | 在「仓库」选中另一仓库后离开再进入，回到 Work 仓库；直达链接/历史打开的目标不记入最近记录 | 回到最后打开的仓库；Work 直达链接、有效管理地址与浏览器前进/后退都会更新最近记录 | `restoredRepository`、`superagentRepository`、`workDirectLinkRemembered`、`managementDirectLinkSurvivedLeave`、`historyDirectLinkRemembered` |
 | 3 共享仓库绑定状态 | 团队动态只显示仓库名，状态不可辨 | 按实际数据显示「已绑定」/「未绑定」；刷新和重新进入一致 | `teamBindingBadge`、`teamBindingBadgeAfterReload` |
 | 4 团队动态刷新 | 刷新只重读组织列表，新发布动态不出现（1 → 1） | 刷新同时重载组织与动态，新动态出现（1 → 2） | `refreshLoadedNewActivity` |
+| 1 刷新竞态（返修） | 旧实现不刷新动态；新回调在延迟组织列表期间切到 B 时，仍可能用 A 的动态覆盖 B | 刷新完成时读取当前组织，A 的请求/结果不会显示在 B 下；刷新期间切换组织的浏览器回归通过 | `refreshRaceKeptCurrentOrganization` |
 | 5 Work 首页按钮 | 只有「新建任务」「先讨论」，无更换仓库入口 | 增加灰色「更换仓库」，三个按钮独立可点且不重叠；选择后切换当前仓库 | `workHomeButtons`、`workHomeOverlap`、`repositorySwitched` |
 | 6 仓库列表横向 | 触摸横滑无效（scrollLeft 0）；桌面竖向滚轮不移动列表 | 触摸横滑和竖向滚轮都能到达两侧 | `mobileStripScrollAfter`、`stripWheelScrollLeft` |
 | 7 用户确认完成 | — | 未实现；见下方「阻塞」 | — |
+
+## 深色与手机证据
+
+`run-20261208T072613/` 同时包含桌面（1440×900）与手机（390×844）的浅色和深色截图：
+
+- `*-home-buttons-desktop-light.png` / `*-home-buttons-desktop-dark.png`
+- `*-team-bound-desktop-light.png` / `*-team-bound-desktop-dark.png`
+- `*-repository-strip-mobile-light.png` / `*-repository-strip-mobile-dark.png`
+
+深色上下文使用 `colorScheme: 'dark'`，脚本同时断言 `prefers-color-scheme: dark` 生效。
 
 ## 阻塞
 
