@@ -24,6 +24,7 @@ import './markdown.css';
 import { NewTaskFromTaskDialog } from './NewTaskFromTaskDialog';
 import { NewTaskPanel } from './NewTaskPanel';
 import { PublicationDialog } from './PublicationDialog';
+import { TaskActionsMenu } from './TaskActionsMenu';
 import { WorkbenchHome } from './WorkbenchHome';
 import styles from './WorkspaceShell.module.css';
 
@@ -51,7 +52,9 @@ interface ConversationPaneProps {
   creatingTask: boolean;
   taskCommandBusy: boolean;
   taskCommandError: string | null;
-  onTaskCommand: (action: 'start' | 'stop' | 'resume' | 'retry') => void;
+  onTaskCommand: (action: 'start' | 'stop' | 'resume' | 'retry' | 'complete' | 'reopen') => void;
+  /** Re-read the conversation and messages after an approval decision. */
+  onTaskRefresh: () => void;
   onRetryConversation: () => void;
   onRetryMessages: () => void;
   onLoadOlderMessages: () => void;
@@ -178,6 +181,7 @@ export function ConversationPane({
   taskCommandBusy,
   taskCommandError,
   onTaskCommand,
+  onTaskRefresh,
   repositories,
   onRetryConversation,
   onRetryMessages,
@@ -530,6 +534,16 @@ export function ConversationPane({
             >
               重试
             </button>
+          ) : null}
+          {task ? (
+            <TaskActionsMenu
+              task={task}
+              disabled={actionDisabled}
+              onOpenDetails={onOpenDetails}
+              onTaskCommand={onTaskCommand}
+              onRefresh={onTaskRefresh}
+              onSessionLost={onSessionLost}
+            />
           ) : null}
           <button type="button" className={styles.secondaryButton} onClick={onOpenDetails}>
             <Icon name="panel" />

@@ -53,6 +53,11 @@ const ROLLBACK_0039 = path.join(
   ROOT,
   'packages/db/migrations/rollback/0039_rollback_restore_target.down.sql',
 );
+const ROLLBACK_0040 = path.join(
+  ROOT,
+  'packages/db/migrations/rollback/0040_giant_omega_sentinel.down.sql',
+);
+const FORWARD_0040 = path.join(ROOT, 'packages/db/migrations/0040_giant_omega_sentinel.sql');
 const FORWARD_0035 = path.join(ROOT, 'packages/db/migrations/0035_rollback_completeness_head.sql');
 const FORWARD_0036 = path.join(ROOT, 'packages/db/migrations/0036_rollback_conflict_head.sql');
 const FORWARD_0037 = path.join(
@@ -76,6 +81,7 @@ let hash0036 = '';
 let hash0037 = '';
 let hash0038 = '';
 let hash0039 = '';
+let hash0040 = '';
 const databases: TestDatabase[] = [];
 
 function runScript(database: TestDatabase) {
@@ -179,6 +185,9 @@ describe('0031 rollback guards the merge audit', () => {
     hash0039 = createHash('sha256')
       .update(await readFile(FORWARD_0039))
       .digest('hex');
+    hash0040 = createHash('sha256')
+      .update(await readFile(FORWARD_0040))
+      .digest('hex');
   });
 
   it('refuses while any merge operation exists', async () => {
@@ -228,6 +237,13 @@ describe('0031 rollback guards the merge audit', () => {
     databases.push(database);
 
     // 0039 (restore target) is newest and goes first.
+    const currentDown = spawnSync(
+      'psql',
+      [database.url, '-v', 'ON_ERROR_STOP=1', '-v', `hash=${hash0040}`, '-f', ROLLBACK_0040],
+      { encoding: 'utf8' },
+    );
+    expect(currentDown.stderr).toBe('');
+    expect(currentDown.status).toBe(0);
     const restoreDown = spawnSync(
       'psql',
       [database.url, '-v', 'ON_ERROR_STOP=1', '-v', `hash=${hash0039}`, '-f', ROLLBACK_0039],

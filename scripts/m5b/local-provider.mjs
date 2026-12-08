@@ -193,6 +193,17 @@ const server = http.createServer(async (request, response) => {
   // worker's report kind without restarting the provider.
   const reportFile = process.env.LOCAL_PROVIDER_WORKER_REPORT_FILE;
   let reportArguments = process.env.LOCAL_PROVIDER_WORKER_REPORT;
+  // Fixture knob for the owner-review flow: the worker asks for approval with these JSON arguments before it reports.
+  const approvalFile = process.env.LOCAL_PROVIDER_WORKER_APPROVAL_FILE;
+  let approvalArguments = null;
+  if (approvalFile) {
+    try {
+      const value = fs.readFileSync(approvalFile, 'utf8').trim();
+      if (value) approvalArguments = JSON.parse(value);
+    } catch {
+      /* a missing or malformed file means the worker does not ask */
+    }
+  }
   if (reportFile) {
     try {
       const value = fs.readFileSync(reportFile, 'utf8').trim();
@@ -204,11 +215,22 @@ const server = http.createServer(async (request, response) => {
   // A worker turn: report once at the turn start, then keep the turn open with a
   // real long-running bash call when the scenario asks for it. A plain text reply
   // ends the turn, which is what the executor turns into an ended ticket.
-  const reportedAlready = messages.some(
+  // One report per user turn. The approval fixture needs a fresh ready report after the owner's decision and after a
+  // follow-up, so it must not suppress later turns merely because an earlier turn reported.
+  const lastUser = messages.findLastIndex((message) => message.role === 'user');
+  const reportedAlready = messages
+    .slice(lastUser + 1)
+    .some(
+      (message) =>
+        message.role === 'assistant' &&
+        Array.isArray(message.tool_calls) &&
+        message.tool_calls.some((call) => call?.function?.name === 'orchestrator_report'),
+    );
+  const askedApproval = messages.some(
     (message) =>
       message.role === 'assistant' &&
       Array.isArray(message.tool_calls) &&
-      message.tool_calls.some((call) => call?.function?.name === 'orchestrator_report'),
+      message.tool_calls.some((call) => call?.function?.name === 'orchestrator_request_approval'),
   );
   const longBashAlready = messages.some(
     (message) =>
@@ -291,11 +313,17 @@ const server = http.createServer(async (request, response) => {
   if (tools.includes('orchestrator_route') && turnStart) {
     choice = call('orchestrator_route', decision);
   } else if (
+    tools.includes('orchestrator_request_approval') &&
+    approvalArguments &&
+    !askedApproval
+  ) {
+    choice = call('orchestrator_request_approval', approvalArguments);
+  } else if (
     tools.includes('orchestrator_report') &&
-    turnStart &&
     reportArguments &&
     !reportedAlready &&
-    !openPrScript
+    !openPrScript &&
+    (turnStart || askedApproval)
   ) {
     choice = call('orchestrator_report', JSON.parse(reportArguments));
   } else if (tools.includes('bash') && openPrScript && !longBashAlready) {

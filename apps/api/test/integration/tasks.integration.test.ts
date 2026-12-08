@@ -8,10 +8,20 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 
 import {
   conversationDetailDataSchema,
+  taskApprovalDecisionDataSchema,
+  taskApprovalListDataSchema,
   taskCommandDataSchema,
   type TaskSummary,
 } from '@moyu/contracts';
-import { owners, repositories, sessions, taskLinks, taskOperations, type Database } from '@moyu/db';
+import {
+  owners,
+  repositories,
+  sessions,
+  taskApprovals,
+  taskLinks,
+  taskOperations,
+  type Database,
+} from '@moyu/db';
 
 import { buildApp } from '../../src/app';
 import { hashSecret, randomToken } from '../../src/auth/crypto';
@@ -128,7 +138,7 @@ async function makeRuntimeAccepted(
 async function command(
   harness: Harness,
   taskId: string,
-  action: 'start' | 'stop' | 'resume' | 'retry',
+  action: 'start' | 'stop' | 'resume' | 'retry' | 'complete' | 'reopen',
   payload: Record<string, unknown>,
 ) {
   return harness.app.inject({
@@ -437,6 +447,239 @@ describe('M4 task commands', () => {
       payload: {},
     });
     expect(missing.statusCode).toBe(404);
+  }, 30_000);
+
+  it('marks a reviewed task completed only when no approval is pending, and reopens a completed task', async () => {
+    const conversation = await createConversation(harness, 'execute');
+    const task = await makeRuntimeAccepted(harness, conversation.id, 'awaiting_review');
+
+    const wrongState = await command(harness, task.id, 'reopen', {
+      expectedVersion: task.version,
+      clientCommandId: `cmd-${randomUUID()}`,
+    });
+    expect(wrongState.statusCode).toBe(409);
+
+    const [pendingTask] = await harness.database
+      .update(taskLinks)
+      .set({ pendingApprovals: 1 })
+      .where(eq(taskLinks.id, task.id))
+      .returning();
+    const blocked = await command(harness, task.id, 'complete', {
+      expectedVersion: pendingTask!.version,
+      clientCommandId: `cmd-${randomUUID()}`,
+    });
+    expect(blocked.statusCode).toBe(409);
+
+    await harness.database
+      .update(taskLinks)
+      .set({ pendingApprovals: 0 })
+      .where(eq(taskLinks.id, task.id));
+    const [current] = await harness.database
+      .select()
+      .from(taskLinks)
+      .where(eq(taskLinks.id, task.id));
+    const completed = await command(harness, task.id, 'complete', {
+      expectedVersion: current!.version,
+      clientCommandId: `complete-${randomUUID()}`,
+    });
+    expect(completed.statusCode).toBe(202);
+    expect(taskCommandDataSchema.parse(envelope(completed.json())).operation).toMatchObject({
+      kind: 'complete',
+      state: 'queued',
+    });
+    // The dispatcher settles the command; the test simulates that so the next
+    // command is not blocked by the one-active-operation boundary.
+    await harness.database
+      .update(taskOperations)
+      .set({ state: 'succeeded' })
+      .where(eq(taskOperations.taskId, task.id));
+
+    // A merged task is terminal, not reopenable; a completed one is.
+    await harness.database
+      .update(taskLinks)
+      .set({
+        state: 'completed',
+        runtimeEnded: { at: new Date().toISOString(), by: 'executor', outcome: 'merged' },
+      })
+      .where(eq(taskLinks.id, task.id));
+    const [merged] = await harness.database
+      .select()
+      .from(taskLinks)
+      .where(eq(taskLinks.id, task.id));
+    const mergedReopen = await command(harness, task.id, 'reopen', {
+      expectedVersion: merged!.version,
+      clientCommandId: `reopen-${randomUUID()}`,
+    });
+    expect(mergedReopen.statusCode).toBe(409);
+
+    await harness.database
+      .update(taskLinks)
+      .set({
+        runtimeEnded: { at: new Date().toISOString(), by: 'human', outcome: 'completed' },
+      })
+      .where(eq(taskLinks.id, task.id));
+    const [humanCompleted] = await harness.database
+      .select()
+      .from(taskLinks)
+      .where(eq(taskLinks.id, task.id));
+    const reopened = await command(harness, task.id, 'reopen', {
+      expectedVersion: humanCompleted!.version,
+      clientCommandId: `reopen-${randomUUID()}`,
+    });
+    expect(reopened.statusCode).toBe(202);
+    expect(taskCommandDataSchema.parse(envelope(reopened.json())).operation).toMatchObject({
+      kind: 'reopen',
+      state: 'queued',
+    });
+  }, 30_000);
+
+  it('records an approval decision as a durable, idempotent operation with its requester and runtime id', async () => {
+    const conversation = await createConversation(harness, 'execute');
+    const task = await makeRuntimeAccepted(harness, conversation.id, 'blocked');
+    const [approval] = await harness.database
+      .insert(taskApprovals)
+      .values({
+        taskId: task.id,
+        repositoryId: harness.repositoryId,
+        approvalId: 'runtime-approval-1',
+        action: 'merge pull request #7',
+        details: 'Squash merge into main',
+        state: 'pending',
+        requestedAt: new Date(),
+      })
+      .returning();
+    expect(approval).toBeDefined();
+    await harness.database
+      .update(taskLinks)
+      .set({ pendingApprovals: 1 })
+      .where(eq(taskLinks.id, task.id));
+
+    // Another account cannot read or decide this private task's approvals.
+    const [otherOwner] = await harness.database
+      .insert(owners)
+      .values({ displayName: 'Other Owner', role: 'member' })
+      .returning();
+    const otherToken = randomUUID().replaceAll('-', '') + randomUUID().replaceAll('-', '');
+    await harness.database.insert(sessions).values({
+      ownerId: otherOwner!.id,
+      tokenHash: hashSecret(otherToken),
+      expiresAt: new Date(Date.now() + 86_400_000),
+    });
+    const otherCookie = { cookies: { [harness.cookieName]: otherToken } };
+    const forbiddenList = await harness.app.inject({
+      method: 'GET',
+      url: `/api/v1/tasks/${task.id}/approvals`,
+      ...otherCookie,
+    });
+    expect(forbiddenList.statusCode).toBe(404);
+    const forbiddenDecision = await harness.app.inject({
+      method: 'POST',
+      url: `/api/v1/tasks/${task.id}/approvals/${approval!.id}`,
+      ...otherCookie,
+      payload: {
+        expectedVersion: task.version,
+        clientCommandId: `other-${randomUUID()}`,
+        decision: 'approved',
+      },
+    });
+    expect(forbiddenDecision.statusCode).toBe(404);
+
+    const list = await harness.app.inject({
+      method: 'GET',
+      url: `/api/v1/tasks/${task.id}/approvals`,
+      ...authCookie(harness),
+    });
+    expect(list.statusCode).toBe(200);
+    const listed = taskApprovalListDataSchema.parse(envelope(list.json()));
+    expect(listed.approvals).toHaveLength(1);
+    expect(listed.approvals[0]).toMatchObject({
+      action: 'merge pull request #7',
+      state: 'pending',
+    });
+
+    const clientCommandId = `approve-${randomUUID()}`;
+    const decide = await harness.app.inject({
+      method: 'POST',
+      url: `/api/v1/tasks/${task.id}/approvals/${approval!.id}`,
+      ...authCookie(harness),
+      payload: {
+        expectedVersion: task.version,
+        clientCommandId,
+        decision: 'approved',
+        note: 'Looks safe',
+      },
+    });
+    expect(decide.statusCode).toBe(202);
+    const decided = taskApprovalDecisionDataSchema.parse(envelope(decide.json()));
+    expect(decided.operation).toMatchObject({ kind: 'approval', state: 'queued' });
+    // The approval stays pending until the runtime confirms the decision.
+    expect(decided.approval.state).toBe('pending');
+
+    const [operation] = await harness.database
+      .select()
+      .from(taskOperations)
+      .where(eq(taskOperations.id, decided.operation.id));
+    expect(operation).toMatchObject({
+      kind: 'approval',
+      requestedBy: harness.ownerId,
+      evidence: { approvalId: 'runtime-approval-1', decision: 'approved', note: 'Looks safe' },
+    });
+
+    // The same command and payload returns the first result; a different payload conflicts.
+    const replay = await harness.app.inject({
+      method: 'POST',
+      url: `/api/v1/tasks/${task.id}/approvals/${approval!.id}`,
+      ...authCookie(harness),
+      payload: {
+        expectedVersion: task.version,
+        clientCommandId,
+        decision: 'approved',
+        note: 'Looks safe',
+      },
+    });
+    expect(replay.statusCode).toBe(200);
+    const conflict = await harness.app.inject({
+      method: 'POST',
+      url: `/api/v1/tasks/${task.id}/approvals/${approval!.id}`,
+      ...authCookie(harness),
+      payload: { expectedVersion: task.version, clientCommandId, decision: 'rejected' },
+    });
+    expect(conflict.statusCode).toBe(409);
+
+    await harness.database
+      .update(taskApprovals)
+      .set({ state: 'approved', decidedAt: new Date(), decidedBy: harness.ownerId })
+      .where(eq(taskApprovals.id, approval!.id));
+
+    // After settlement, the same clientCommandId and payload still replays the
+    // original operation instead of failing on the now-decided request.
+    const replayAfterSettlement = await harness.app.inject({
+      method: 'POST',
+      url: `/api/v1/tasks/${task.id}/approvals/${approval!.id}`,
+      ...authCookie(harness),
+      payload: {
+        expectedVersion: task.version,
+        clientCommandId,
+        decision: 'approved',
+        note: 'Looks safe',
+      },
+    });
+    expect(replayAfterSettlement.statusCode).toBe(200);
+    expect(
+      taskApprovalDecisionDataSchema.parse(envelope(replayAfterSettlement.json())).operation.id,
+    ).toBe(decided.operation.id);
+
+    const afterDecision = await harness.app.inject({
+      method: 'POST',
+      url: `/api/v1/tasks/${task.id}/approvals/${approval!.id}`,
+      ...authCookie(harness),
+      payload: {
+        expectedVersion: task.version,
+        clientCommandId: `again-${randomUUID()}`,
+        decision: 'rejected',
+      },
+    });
+    expect(afterDecision.statusCode).toBe(409);
   }, 30_000);
 
   it('keeps one active command per task', async () => {

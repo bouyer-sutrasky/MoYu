@@ -205,6 +205,36 @@ PR 返回 409，且不会改变第一条 PR 的已有（含失败）操作。重
 - **差异与授权针对同一个 head**：概览返回的 `pullRequest.headSha`、`diffHeadSha` 与差异都来自
   同一份读取；读取期间 head 变化或读取失败时不渲染差异并给出提示，避免授权没看过的版本。
 
+## M6 用户确认完成、`⋯` 菜单与真实审批
+
+本轮在 `0040_giant_omega_sentinel` 增加 `task_approvals`，给 `task_links` 增加
+`runtime_ended`、完成确认、重开与待审批计数，给 `task_operations` 增加 `requested_by`，
+并新增 `task_operation_kind` 值 `complete`/`reopen`/`approval`。迁移可重复执行；
+`task_approval_state` 与三个新操作值在回滚后仍保留（PostgreSQL 不能安全删除枚举值，
+旧代码不会写入它们）。
+
+平台任务（workspace Trigger，以及按部署要求启用执行准入的 GitHub 导入任务）的 runtime
+Ticket 记录 `reviewRequired`。执行器以 `ready` 结束时不再直接结束 Ticket，而是保持打开并
+投影为 `awaiting_review`：会话仍可发消息，追加指令走同一 Ticket 的新 Input/Assignment。
+只有所有者确认完成时才以 `by='human', outcome='completed'` 结束；PR 合并/关闭仍按原规则
+结束。旧版本已经因 `ready` 结束的历史 Ticket 保持 `completed`，不会被追溯改写。
+
+| 接口 | 请求 | 响应/约束 |
+| --- | --- | --- |
+| POST /api/v1/tasks/:id/complete | `{expectedVersion,clientCommandId}` | 仅会话所有者；仅 `awaiting_review` 且无待审批事项。写入 durable `complete` 操作，dispatcher 调 Bridge `POST /bridge/v1/tickets/:id/complete`；runtime 以人确认结束同一 Ticket。成功后任务 `completed`，记录 `completed_confirmed_at/by` 与 runtime `ended`；同一命令幂等，重复点击不重复结束。已合并、关闭、丢弃或停止的 Ticket 拒绝；runtime 不可达时操作失败并保留待确认态。 |
+| POST /api/v1/tasks/:id/reopen | `{expectedVersion,clientCommandId}` | 仅所有者；仅 `completed` 且 runtime 结束原因为 `completed`（不是 merged/closed/stopped/dropped）。写入 `reopen` 操作并带执行租约准入；runtime 清 `ended`、保留 Ticket/工作区/历史并新建等待指令的 Assignment。成功后 `reopen_count+1`、记录 `reopened_at/by`、清空 `runtime_ended`；同一 Ticket 可继续发指令。已合并任务按产品决定不能重开，应新建关联任务。 |
+| GET /api/v1/tasks/:id/approvals | 无 | 仅所有者；返回该任务的真实审批请求（含运行时 id、动作、说明、状态、请求时间、决定账号/时间/备注/操作 id 与 runtime 证据）。请求只从 Bridge 事件写入，浏览器不能创建审批项。 |
+| POST /api/v1/tasks/:id/approvals/:approvalId | `{expectedVersion,clientCommandId,decision:'approved'\|'rejected',note?}` | 仅所有者；仅 `pending`。写入 durable `approval` 操作（含运行时 approvalId、决定、备注、`requested_by`），dispatcher 调 Bridge `POST /bridge/v1/tickets/:id/approvals/:runtimeApprovalId` 并带执行租约。runtime 记录决定、把决定作为 Input 送交 worker，并保留 `operationId`；平台在操作成功后写 `decided_by/decided_at/decision_note/decision_operation_id` 并减少待审批计数。相同命令与 payload 幂等；已按另一决定处理返回 409；未知审批 404。 |
+
+审批来自执行器新增的 `orchestrator_request_approval` 工具（仅执行态 worker 可用）：
+worker 记录动作、原因和可选稳定 request id，平台显示「处理审批」；批准/驳回后 worker
+在下一轮收到明确决定。没有待审批事项时菜单不显示该项。Bridge capabilities 增加
+`complete`/`reopen`/`approvals`，旧 runtime 不声明时平台不显示对应操作。
+
+`⋯` 菜单按服务端 `availableActions` 渲染：始终可「查看任务详情」，`awaiting_review`
+且无待审批时可「标记完成」，`completed` 且未合并时可「重新打开」，有待审批时显示
+「处理审批」。所有动作都经真实 API 与 runtime，不以静态按钮或假数据代替。
+
 ## 仓库、任务与消息
 
 | 接口 | 主要字段与语义 |

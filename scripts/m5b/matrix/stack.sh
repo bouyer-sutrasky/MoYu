@@ -298,6 +298,7 @@ start_provider() {
     ${M5B_MATRIX_PROVIDER_DUMP:+--setenv=LOCAL_PROVIDER_DUMP="$M5B_MATRIX_TMP/provider-prompts.jsonl"} \
     --setenv=LOCAL_PROVIDER_WORKER_REPORT="${M5B_MATRIX_WORKER_REPORT:-}" \
     --setenv=LOCAL_PROVIDER_WORKER_REPORT_FILE="$M5B_MATRIX_CONTROL/worker-report.json" \
+    --setenv=LOCAL_PROVIDER_WORKER_APPROVAL_FILE="$M5B_MATRIX_CONTROL/worker-approval.json" \
     --setenv=LOCAL_PROVIDER_WORKER_SLEEP_FILE="$M5B_MATRIX_CONTROL/worker-sleep.txt" \
     --setenv=LOCAL_PROVIDER_WORKER_DELAY_FILE="$M5B_MATRIX_CONTROL/worker-delay.txt" \
     --setenv=LOCAL_PROVIDER_WORKER_OPEN_PR_FILE="$M5B_MATRIX_CONTROL/open-pr.txt" \

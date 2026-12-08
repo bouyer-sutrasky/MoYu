@@ -15,6 +15,7 @@ import { sql } from 'drizzle-orm';
 
 import { conversations } from './conversations';
 import { executionMode, taskState } from './enums';
+import { owners } from './owners';
 import { repositories } from './repositories';
 import { runtimeLeases } from './runtime-leases';
 
@@ -77,6 +78,23 @@ export const taskLinks = pgTable(
      */
     prUpdatedAt: timestamp('pr_updated_at', { withTimezone: true }),
     lastEventSeq: bigint('last_event_seq', { mode: 'bigint' }),
+    /**
+     * The runtime terminal fact the platform last projected. A round end keeps
+     * the owner's confirmation state open; a PR merge/close or a person's stop
+     * is terminal. Cleared when the task is reopened.
+     */
+    runtimeEnded: jsonb('runtime_ended').$type<Record<string, unknown>>().notNull().default({}),
+    /** When the owner confirmed completion, and which account did. */
+    completedConfirmedAt: timestamp('completed_confirmed_at', { withTimezone: true }),
+    completedConfirmedBy: uuid('completed_confirmed_by').references(() => owners.id, {
+      onDelete: 'set null',
+    }),
+    /** When the owner last reopened this task, and which account did. */
+    reopenedAt: timestamp('reopened_at', { withTimezone: true }),
+    reopenedBy: uuid('reopened_by').references(() => owners.id, { onDelete: 'set null' }),
+    reopenCount: integer('reopen_count').notNull().default(0),
+    /** Pending runtime approval requests, mirrored for list rendering and menu state. */
+    pendingApprovals: integer('pending_approvals').notNull().default(0),
     createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
     updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
   },
@@ -87,6 +105,8 @@ export const taskLinks = pgTable(
       .where(sql`${table.upstreamTicketId} is not null`),
     index('task_links_state_idx').on(table.state),
     check('task_links_version_nonnegative', sql`${table.version} >= 0`),
+    check('task_links_pending_approvals_nonnegative', sql`${table.pendingApprovals} >= 0`),
+    check('task_links_reopen_count_nonnegative', sql`${table.reopenCount} >= 0`),
     // A task must belong to the same repository as its conversation. The
     // existing single-column FKs keep their delete semantics; this composite key
     // rejects a task that points at another repository's conversation.

@@ -13,6 +13,7 @@ import {
 import { sql } from 'drizzle-orm';
 
 import { taskOperationKind, taskOperationState } from './enums';
+import { owners } from './owners';
 import { repositories } from './repositories';
 import { runtimeLeases } from './runtime-leases';
 import { taskLinks } from './task-links';
@@ -36,6 +37,8 @@ export const taskOperations = pgTable(
       .references(() => repositories.id, { onDelete: 'cascade' }),
     kind: taskOperationKind('kind').notNull(),
     state: taskOperationState('state').notNull().default('queued'),
+    /** The account that requested the command; the approval and completion audit uses it. */
+    requestedBy: uuid('requested_by').references(() => owners.id, { onDelete: 'set null' }),
     clientCommandId: text('client_command_id').notNull(),
     /** Hash of the command payload, so a reused id with a different payload is a conflict. */
     requestFingerprint: text('request_fingerprint').notNull(),

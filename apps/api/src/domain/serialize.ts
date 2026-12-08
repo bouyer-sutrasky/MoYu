@@ -87,6 +87,34 @@ export function toTaskDecision(task: Pick<TaskLink, 'decision'>): TaskDecision |
   return parsed.success ? parsed.data : null;
 }
 
+/** The stored runtime terminal fact, or null when the platform has not projected one. */
+export function toRuntimeEnded(value: Record<string, unknown>): TaskSummary['runtimeEnded'] {
+  if (!value || typeof value !== 'object') return null;
+  const { at, by, outcome, reason } = value;
+  if (typeof at !== 'string' || typeof by !== 'string' || typeof outcome !== 'string') {
+    return null;
+  }
+  if (by !== 'executor' && by !== 'human') return null;
+  if (!['completed', 'merged', 'closed', 'dropped', 'stopped'].includes(outcome)) return null;
+  return {
+    at,
+    by,
+    outcome: outcome as NonNullable<TaskSummary['runtimeEnded']>['outcome'],
+    ...(typeof reason === 'string' && reason ? { reason } : {}),
+  };
+}
+
+/**
+ * Whether the owner may reopen a completed task. A merged, closed-unmerged,
+ * dropped, or stopped task needs a new task; a completed one keeps its history
+ * and worktree, so reopening continues the same conversation.
+ */
+export function canReopen(task: Pick<TaskLink, 'state' | 'runtimeEnded'>): boolean {
+  if (task.state !== 'completed') return false;
+  const ended = toRuntimeEnded(task.runtimeEnded);
+  return ended == null || ended.outcome === 'completed';
+}
+
 export function toTaskSummary(
   task: TaskLink,
   lastOperation: TaskOperation | null = null,
@@ -121,6 +149,18 @@ export function toTaskSummary(
     decision,
     conflict: decision?.reason?.some((reason) => /conflict/i.test(reason.code)) ?? false,
     lastOperation: lastOperation ? toTaskOperationSummary(lastOperation) : null,
+    runtimeEnded: toRuntimeEnded(task.runtimeEnded),
+    completedConfirmedAt: task.completedConfirmedAt?.toISOString() ?? null,
+    completedConfirmedBy: task.completedConfirmedBy,
+    reopenedAt: task.reopenedAt?.toISOString() ?? null,
+    reopenedBy: task.reopenedBy,
+    reopenCount: task.reopenCount,
+    pendingApprovals: task.pendingApprovals,
+    availableActions: {
+      complete: task.state === 'awaiting_review' && task.pendingApprovals === 0,
+      reopen: canReopen(task),
+      approvals: task.pendingApprovals > 0,
+    },
     version: task.version,
     createdAt: task.createdAt.toISOString(),
     updatedAt: task.updatedAt.toISOString(),

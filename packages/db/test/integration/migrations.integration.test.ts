@@ -35,6 +35,7 @@ const EXPECTED_TABLES = [
   'runtime_leases',
   'runtime_resource_samples',
   'sessions',
+  'task_approvals',
   'task_links',
   'task_operations',
 ];
@@ -59,6 +60,7 @@ const EXPECTED_ENUMS = [
   'runtime_instance_state',
   'runtime_lease_state',
   'session_auth_method',
+  'task_approval_state',
   'task_operation_kind',
   'task_operation_state',
   'task_state',

@@ -1,13 +1,16 @@
 import {
   bridgeAdmitInputSchema,
   bridgeAdmitResultSchema,
+  bridgeApprovalDecisionInputSchema,
   bridgeBranchListSchema,
+  bridgeCompleteInputSchema,
   bridgeCapabilitiesSchema,
   bridgeEventPageSchema,
   bridgeModelListSchema,
   bridgeOperationAcceptedSchema,
   bridgeOperationSchema,
   bridgePauseInputSchema,
+  bridgeReopenInputSchema,
   bridgeResumeInputSchema,
   bridgeRetryInputSchema,
   bridgeStartInputSchema,
@@ -16,13 +19,16 @@ import {
   bridgeTriggerResultSchema,
   type BridgeAdmitInput,
   type BridgeAdmitResult,
+  type BridgeApprovalDecisionInput,
   type BridgeBranchList,
+  type BridgeCompleteInput,
   type BridgeCapabilities,
   type BridgeEventPage,
   type BridgeModelList,
   type BridgeOperation,
   type BridgeOperationAccepted,
   type BridgePauseInput,
+  type BridgeReopenInput,
   type BridgeResumeInput,
   type BridgeRetryInput,
   type BridgeStartInput,
@@ -40,14 +46,17 @@ export * from './credentials';
  * imports upstream superagent code or browser credentials.
  */
 export type {
+  BridgeApprovalDecisionInput,
   BridgeBranchList,
   BridgeCapabilities,
+  BridgeCompleteInput,
   BridgeEvent,
   BridgeEventPage,
   BridgeModelList,
   BridgeOperation,
   BridgeOperationAccepted,
   BridgePauseInput,
+  BridgeReopenInput,
   BridgeResumeInput,
   BridgeRetryInput,
   BridgeStartInput,
@@ -177,6 +186,48 @@ export class RuntimeBridgeClient {
       `/bridge/v1/tickets/${encodeURIComponent(ticketId)}/start`,
       bridgeOperationAcceptedSchema,
       { method: 'POST', body: bridgeStartInputSchema.parse(input), signal, timeoutMs: 30_000 },
+    );
+  }
+
+  async complete(
+    ticketId: string,
+    input: BridgeCompleteInput,
+    signal?: AbortSignal,
+  ): Promise<BridgeOperationAccepted> {
+    return this.request(
+      `/bridge/v1/tickets/${encodeURIComponent(ticketId)}/complete`,
+      bridgeOperationAcceptedSchema,
+      { method: 'POST', body: bridgeCompleteInputSchema.parse(input), signal, timeoutMs: 30_000 },
+    );
+  }
+
+  async reopen(
+    ticketId: string,
+    input: BridgeReopenInput,
+    signal?: AbortSignal,
+  ): Promise<BridgeOperationAccepted> {
+    return this.request(
+      `/bridge/v1/tickets/${encodeURIComponent(ticketId)}/reopen`,
+      bridgeOperationAcceptedSchema,
+      { method: 'POST', body: bridgeReopenInputSchema.parse(input), signal, timeoutMs: 30_000 },
+    );
+  }
+
+  async decideApproval(
+    ticketId: string,
+    approvalId: string,
+    input: BridgeApprovalDecisionInput,
+    signal?: AbortSignal,
+  ): Promise<BridgeOperationAccepted> {
+    return this.request(
+      `/bridge/v1/tickets/${encodeURIComponent(ticketId)}/approvals/${encodeURIComponent(approvalId)}`,
+      bridgeOperationAcceptedSchema,
+      {
+        method: 'POST',
+        body: bridgeApprovalDecisionInputSchema.parse(input),
+        signal,
+        timeoutMs: 30_000,
+      },
     );
   }
 

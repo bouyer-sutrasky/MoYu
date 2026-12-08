@@ -1,0 +1,194 @@
+{
+  "startedAt": "2026-12-08T13:28:48.149Z",
+  "api": "http://127.0.0.1:4510",
+  "runtime": "http://127.0.0.1:3403",
+  "runtimeBuild": "/root/src/upstream/m5b-review-final3",
+  "taskA": {
+    "conversationId": "60386a75-b8ef-44b1-b03a-dd93a2b1caa1",
+    "taskId": "e901d95e-7cfe-4e82-84c9-1634e46bdc78"
+  },
+  "approvalRequested": {
+    "approvalId": "fa9e64e3dae80ff6913f724bb8f1ecc1",
+    "action": "merge pull request #7",
+    "state": "pending",
+    "runtimeEvidence": {
+      "id": "fa9e64e3dae80ff6913f724bb8f1ecc1",
+      "state": "pending",
+      "action": "merge pull request #7",
+      "details": "Squash merge the reviewed change into main; the owner must approve it first.",
+      "requestedAt": "2026-12-08T13:28:51.203Z",
+      "assignmentId": "c0efa4df553451e0871f2a319db74763"
+    }
+  },
+  "awaitingReview": {
+    "state": "awaiting_review",
+    "ticketId": "a5365261daf42b40db0bdee2532e4293",
+    "pendingApprovals": 1
+  },
+  "capture_pending": {
+    "taskState": "awaiting_review",
+    "screenshots": 8
+  },
+  "runtimeBeforeApproval": {
+    "state": "awaiting_review",
+    "ended": null,
+    "approvals": [
+      {
+        "id": "fa9e64e3dae80ff6913f724bb8f1ecc1",
+        "action": "merge pull request #7",
+        "details": "Squash merge the reviewed change into main; the owner must approve it first.",
+        "requestedAt": "2026-12-08T13:28:51.203Z",
+        "state": "pending",
+        "assignmentId": "c0efa4df553451e0871f2a319db74763"
+      }
+    ]
+  },
+  "approveResponse": {
+    "status": 202,
+    "operation": "approval"
+  },
+  "approvalDecided": {
+    "state": "approved",
+    "decidedBy": "716816de-ad35-44e2-a9b0-519fbd451421",
+    "decisionNote": "Looks safe; merge it.",
+    "decisionOperationId": "b066c644-0740-4407-9ce8-bee45ae5c627"
+  },
+  "runtimeAfterApproval": {
+    "ticketId": "a5365261daf42b40db0bdee2532e4293",
+    "title": "Fix README probe line",
+    "state": "awaiting_review",
+    "question": null,
+    "attentionId": null,
+    "model": {
+      "provider": "local-test",
+      "model": "local-test"
+    },
+    "base": {
+      "repository": "Bouyer12/m5a-beta-adf10ad9",
+      "branch": "main",
+      "commit": "4f4639ceb87693cc00e3c87e8cfa168074141ce0"
+    },
+    "assignmentId": "c0efa4df553451e0871f2a319db74763",
+    "admission": {
+      "leaseId": "4058f104-d0ad-4e75-a9f1-65315a110c6d",
+      "fencingToken": "2"
+    },
+    "report": {
+      "state": "ready",
+      "summary": "Issue 135 probe ready for owner review.",
+      "at": "2026-12-08T13:28:57.180Z",
+      "assignmentId": "c0efa4df553451e0871f2a319db74763"
+    },
+    "mode": "execute",
+    "planRevision": null,
+    "paused": null,
+    "approvals": [
+      {
+        "id": "fa9e64e3dae80ff6913f724bb8f1ecc1",
+        "action": "merge pull request #7",
+        "details": "Squash merge the reviewed change into main; the owner must approve it first.",
+        "requestedAt": "2026-12-08T13:28:51.203Z",
+        "state": "approved",
+        "assignmentId": "c0efa4df553451e0871f2a319db74763",
+        "decidedAt": "2026-12-08T13:28:57.110Z",
+        "note": "Looks safe; merge it.",
+        "operationId": "b066c644-0740-4407-9ce8-bee45ae5c627"
+      }
+    ],
+    "admissionRequired": false,
+    "execution": {
+      "name": "fix-readme-probe-a5365261daf4",
+      "directory": "/tmp/m5bmatrix/worktrees/m5b/fix-readme-probe-a5365261daf4",
+      "assignment": ""
+    },
+    "ended": null
+  },
+  "approvalReplayAfterSettlement": {
+    "status": 200,
+    "sameOperation": true
+  },
+  "followUp": {
+    "ticketId": "a5365261daf42b40db0bdee2532e4293",
+    "sameTicket": true,
+    "state": "awaiting_review",
+    "pendingApprovals": 0
+  },
+  "completeResponse": {
+    "status": 202,
+    "operation": "complete"
+  },
+  "completed": {
+    "state": "completed",
+    "confirmedBy": "716816de-ad35-44e2-a9b0-519fbd451421",
+    "confirmedAt": "2026-12-08T13:29:03.160Z",
+    "runtimeEnded": {
+      "at": "2026-12-08T13:29:02.148Z",
+      "by": "human",
+      "outcome": "completed"
+    },
+    "runtimeState": "completed"
+  },
+  "capture_completed": {
+    "taskState": "completed",
+    "screenshots": 12
+  },
+  "reopenResponse": {
+    "status": 202,
+    "operation": "reopen"
+  },
+  "reopened": {
+    "state": "awaiting_review",
+    "sameTicket": true,
+    "reopenCountBefore": 0,
+    "reopenCount": 1,
+    "reopenedBy": "716816de-ad35-44e2-a9b0-519fbd451421",
+    "reopenedAt": "2026-12-08T13:29:07.707Z",
+    "runtimeEnded": null,
+    "runtimeState": "awaiting_review"
+  },
+  "rejectResponse": {
+    "status": 202,
+    "operation": "approval"
+  },
+  "rejected": {
+    "state": "rejected",
+    "decidedBy": "716816de-ad35-44e2-a9b0-519fbd451421",
+    "decisionNote": "Keep the branch for now.",
+    "runtimeDecision": {
+      "id": "5387d8f273e6757a84490d7e9d72d110",
+      "action": "delete the archived branch",
+      "details": "The branch is old, but the owner must decide first.",
+      "requestedAt": "2026-12-08T13:29:15.989Z",
+      "state": "rejected",
+      "assignmentId": "9151e5054d1c3d5abd95a5478fd26c31",
+      "decidedAt": "2026-12-08T13:29:17.760Z",
+      "note": "Keep the branch for now.",
+      "operationId": "e56b01ad-b26d-4e83-9e8f-a6ee2c68f0a9"
+    }
+  },
+  "capture_reviewed": {
+    "taskState": "awaiting_review",
+    "screenshots": 16
+  },
+  "finishedAt": "2026-12-08T13:29:21.545Z",
+  "screenshots": [
+    "docs/evidence/issue-135/run-20261208T114724Z/after-menu-pending-desktop-light.png",
+    "docs/evidence/issue-135/run-20261208T114724Z/after-approval-dialog-desktop-light.png",
+    "docs/evidence/issue-135/run-20261208T114724Z/after-menu-pending-mobile-light.png",
+    "docs/evidence/issue-135/run-20261208T114724Z/after-approval-dialog-mobile-light.png",
+    "docs/evidence/issue-135/run-20261208T114724Z/after-menu-pending-desktop-dark.png",
+    "docs/evidence/issue-135/run-20261208T114724Z/after-approval-dialog-desktop-dark.png",
+    "docs/evidence/issue-135/run-20261208T114724Z/after-menu-pending-mobile-dark.png",
+    "docs/evidence/issue-135/run-20261208T114724Z/after-approval-dialog-mobile-dark.png",
+    "docs/evidence/issue-135/run-20261208T114724Z/after-menu-completed-desktop-light.png",
+    "docs/evidence/issue-135/run-20261208T114724Z/after-menu-completed-mobile-light.png",
+    "docs/evidence/issue-135/run-20261208T114724Z/after-menu-completed-desktop-dark.png",
+    "docs/evidence/issue-135/run-20261208T114724Z/after-menu-completed-mobile-dark.png",
+    "docs/evidence/issue-135/run-20261208T114724Z/after-menu-reviewed-desktop-light.png",
+    "docs/evidence/issue-135/run-20261208T114724Z/after-menu-reviewed-mobile-light.png",
+    "docs/evidence/issue-135/run-20261208T114724Z/after-menu-reviewed-desktop-dark.png",
+    "docs/evidence/issue-135/run-20261208T114724Z/after-menu-reviewed-mobile-dark.png"
+  ],
+  "accepted": true,
+  "runtimeLibSha256": "a3441f42437a0a1ce1403caf9c9d682a5077a8f1d830e0af7f261dee47fa6c3b"
+}

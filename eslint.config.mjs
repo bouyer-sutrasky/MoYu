@@ -53,6 +53,17 @@ export default tseslint.config(
     },
   },
   {
+    files: ['scripts/e2e-issue-135.mjs', 'scripts/e2e-issue-135-before.mjs'],
+    languageOptions: {
+      globals: {
+        fetch: 'readonly',
+        setTimeout: 'readonly',
+        URL: 'readonly',
+        Buffer: 'readonly',
+      },
+    },
+  },
+  {
     files: ['scripts/e2e.mjs'],
     languageOptions: {
       globals: {

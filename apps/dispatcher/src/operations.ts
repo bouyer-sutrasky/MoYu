@@ -40,6 +40,7 @@ interface OperationRow {
   evidence: Record<string, unknown>;
   runtimeLeaseId: string | null;
   fencingToken: string | null;
+  requestedBy: string | null;
 }
 
 interface ClaimedOperation extends OperationRow {
@@ -49,7 +50,8 @@ interface ClaimedOperation extends OperationRow {
 const OPERATION_COLUMNS = `
   op.id, op.task_id as "taskId", op.repository_id as "repositoryId", op.kind, op.state,
   op.bridge_operation_id as "bridgeOperationId", op.attempt_count as "attemptCount", op.evidence,
-  op.runtime_lease_id as "runtimeLeaseId", op.fencing_token as "fencingToken"
+  op.runtime_lease_id as "runtimeLeaseId", op.fencing_token as "fencingToken",
+  op.requested_by as "requestedBy"
 `;
 
 async function appendTaskEvent(
@@ -143,7 +145,9 @@ async function storeOperationEvidence(
     `update task_operations
         set state = $2,
             bridge_operation_id = coalesce($3, bridge_operation_id),
-            evidence = $4::jsonb,
+            -- A state update may carry diagnostics (lease wait, non-terminal poll) beside the command's own
+            -- parameters. Merge instead of replacing so an approval id/decision/note survives every transition.
+            evidence = task_operations.evidence || $4::jsonb,
             error = $5,
             next_attempt_at = case when $6::double precision is null then now()
                                    else now() + make_interval(secs => $6::double precision) end,
@@ -276,6 +280,10 @@ async function applyOperationResult(
       if (task.state === 'failed' || task.state === 'blocked') {
         nextState = 'queued';
       }
+    } else if (succeeded && operation.kind === 'complete') {
+      nextState = 'completed';
+    } else if (succeeded && operation.kind === 'reopen') {
+      nextState = 'queued';
     } else if (!succeeded && operation.kind === 'pause') {
       // A stop that could not be proven is not shown as stopped. It keeps the
       // blocked placeholder and says what the next check needs.
@@ -351,6 +359,93 @@ async function applyOperationResult(
             where id = $1`,
           [task.conversationId, executionMode, task.planRevision],
         );
+      }
+    }
+    // The full-text success path above does not carry the new audit columns;
+    // write them in the same transaction and emit the event once from the final row.
+    if (
+      succeeded &&
+      (operation.kind === 'complete' ||
+        operation.kind === 'reopen' ||
+        operation.kind === 'approval')
+    ) {
+      if (operation.kind === 'complete') {
+        const audit = await client.query<TaskRow>(
+          `update task_links
+              set completed_confirmed_at = now(),
+                  completed_confirmed_by = $2,
+                  runtime_ended = case when $3::jsonb = '{}'::jsonb then runtime_ended else $3::jsonb end,
+                  state = 'completed',
+                  version = version + 1,
+                  updated_at = now()
+            where id = $1
+            returning ${TASK_COLUMNS.replaceAll('t.', 'task_links.')}`,
+          [
+            task.id,
+            operation.requestedBy,
+            JSON.stringify(
+              bridgeOperation.evidence?.ended && typeof bridgeOperation.evidence.ended === 'object'
+                ? bridgeOperation.evidence.ended
+                : {},
+            ),
+          ],
+        );
+        updated = audit.rows[0] ?? updated;
+      } else if (operation.kind === 'reopen') {
+        const audit = await client.query<TaskRow>(
+          `update task_links
+              set reopened_at = now(),
+                  reopened_by = $2,
+                  reopen_count = reopen_count + 1,
+                  runtime_ended = '{}'::jsonb,
+                  version = version + 1,
+                  updated_at = now()
+            where id = $1
+            returning ${TASK_COLUMNS.replaceAll('t.', 'task_links.')}`,
+          [task.id, operation.requestedBy],
+        );
+        updated = audit.rows[0] ?? updated;
+      } else {
+        const approvalId = String(operation.evidence.approvalId ?? '');
+        const decision = operation.evidence.decision;
+        await client.query(
+          `update task_approvals
+              set state = $3,
+                  decided_at = now(),
+                  decided_by = $4,
+                  decision_note = $5,
+                  decision_operation_id = $6,
+                  runtime_evidence = coalesce($7::jsonb, runtime_evidence),
+                  updated_at = now()
+            where task_id = $1 and approval_id = $2`,
+          [
+            task.id,
+            approvalId,
+            decision === 'rejected' ? 'rejected' : 'approved',
+            operation.requestedBy,
+            typeof operation.evidence.note === 'string' ? operation.evidence.note : null,
+            operation.id,
+            JSON.stringify(
+              bridgeOperation.evidence?.approval &&
+                typeof bridgeOperation.evidence.approval === 'object'
+                ? bridgeOperation.evidence.approval
+                : {},
+            ),
+          ],
+        );
+        const audit = await client.query<TaskRow>(
+          `update task_links
+              set pending_approvals = (
+                    select count(*)::int from task_approvals
+                     where task_id = $1 and state = 'pending'
+                  ),
+                  version = version + 1,
+                  updated_at = now()
+            where id = $1
+            returning ${TASK_COLUMNS.replaceAll('t.', 'task_links.')}`,
+          [task.id],
+        );
+        updated = audit.rows[0] ?? updated;
       }
       await appendTaskEvent(client, repository, updated, `operation:${operation.id}`);
     }
@@ -706,7 +801,7 @@ async function sendOperation(
   };
   try {
     let accepted;
-    if (!admissionSupported && operation.kind !== 'pause') {
+    if (!admissionSupported && operation.kind !== 'pause' && operation.kind !== 'complete') {
       await failOperation(
         pool,
         repository,
@@ -716,7 +811,16 @@ async function sendOperation(
       );
       return;
     }
-    if (operation.kind === 'pause') {
+    if (operation.kind === 'complete') {
+      // Completion ends the ticket as the owner's decision; it starts no worker, so it takes no new lease. An older runtime
+      // that already ended the ticket as executor/completed answers idempotently.
+      accepted = await bridge.complete(ticketId, {
+        operationId: operation.id,
+        ...(typeof operation.evidence.reason === 'string' && operation.evidence.reason
+          ? { reason: operation.evidence.reason }
+          : {}),
+      });
+    } else if (operation.kind === 'pause') {
       // A blocked task whose stop was not proven asks the runtime to check the
       // original pause again. The request is admitted under the lease generation
       // the original pause observed, and that binding is recorded on the task
@@ -920,6 +1024,30 @@ async function sendOperation(
           operationId: operation.id,
           admission: { leaseId: lease.id, fencingToken: lease.fencingToken },
         });
+      } else if (operation.kind === 'reopen') {
+        accepted = await bridge.reopen(ticketId, {
+          operationId: operation.id,
+          ...(admissionSupported
+            ? { admission: { leaseId: lease.id, fencingToken: lease.fencingToken } }
+            : {}),
+        });
+      } else if (operation.kind === 'approval') {
+        const approvalId = String(operation.evidence.approvalId ?? '');
+        const decision = operation.evidence.decision;
+        if (!approvalId || (decision !== 'approved' && decision !== 'rejected')) {
+          await failWithLease('The approval operation has no runtime approval id or decision');
+          return;
+        }
+        accepted = await bridge.decideApproval(ticketId, approvalId, {
+          operationId: operation.id,
+          decision,
+          ...(typeof operation.evidence.note === 'string' && operation.evidence.note
+            ? { note: operation.evidence.note }
+            : {}),
+          ...(admissionSupported
+            ? { admission: { leaseId: lease.id, fencingToken: lease.fencingToken } }
+            : {}),
+        });
       } else {
         accepted = await bridge.retry(ticketId, {
           operationId: operation.id,
@@ -932,7 +1060,9 @@ async function sendOperation(
 
     await storeOperationEvidence(pool, operation.id, 'running', {
       bridgeOperationId: accepted.operationId,
-      evidence: { runtimeState: accepted.state },
+      // Keep the command's own evidence (such as the approval id and decision) so settlement can use it after the
+      // operation is polled back from the database.
+      evidence: { ...operation.evidence, runtimeState: accepted.state },
       retryInSeconds: 1,
     });
     logger.info(
@@ -958,6 +1088,7 @@ async function sendOperation(
       await storeOperationEvidence(pool, operation.id, 'queued', {
         retryInSeconds: delayMs / 1000,
         error: bridgeErrorMessage(error),
+        evidence: operation.evidence,
       });
       logger.warn(
         {
@@ -1011,7 +1142,8 @@ async function pollOperations(
       } else {
         await pool.query(
           `update task_operations set next_attempt_at = now() + interval '1 second',
-                  evidence = $2::jsonb, updated_at = now()
+                  -- Keep the command's own parameters beside the runtime diagnostic.
+                  evidence = task_operations.evidence || $2::jsonb, updated_at = now()
             where id = $1`,
           [operation.id, JSON.stringify({ runtimeState: bridgeOperation.state })],
         );
