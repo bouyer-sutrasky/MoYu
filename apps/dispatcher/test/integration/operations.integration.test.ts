@@ -2410,10 +2410,12 @@ describe('M4 task operations, reconciliation and GitHub import on real PostgreSQ
       [fixture.repository.id],
     );
     const logger = createConsoleLogger('test');
+    // The fake bridge records every call of the whole suite; only this test's sends matter.
+    const callsBefore = fakeBridge.calls.length;
 
     // No execution slot: the operation stays queued and keeps its command evidence.
     await operationsOnce(testDatabase.pool, config, fixture.repository, client, logger);
-    expect(fakeBridge.calls).toHaveLength(0);
+    expect(fakeBridge.calls).toHaveLength(callsBefore);
     const waiting = await testDatabase.pool.query(
       `select evidence from task_operations where id = $1`,
       [operationId],
