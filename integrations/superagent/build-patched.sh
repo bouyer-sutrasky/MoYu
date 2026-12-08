@@ -148,6 +148,13 @@ done
 # the out directory is a complete, loadable artifact.
 cp -a "$BUILD_DIR/node_modules" "$OUT/node_modules"
 
+# Pinned shared runtimes execute as their own low-privilege uid and do not inherit
+# the supervisor's DAC_OVERRIDE. The source checkout may have been created under a
+# 0700 umask, and `cp -a` would preserve that, so normalize the published tree:
+# without this the runtime cannot stat `node_modules/<dependency>` and
+# `dsh-superagent` fails to import with EACCES.
+chmod -R a+rX "$OUT"
+
 echo "==> done"
 echo "lib files: $(find "$OUT/lib" -maxdepth 1 -type f | wc -l)"
 sha256sum "$OUT/package.json" "$OUT/cordis.patch.yml" "$OUT/lib/index.js" "$OUT/lib/workspace-watch.js"
