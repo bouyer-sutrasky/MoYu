@@ -22,9 +22,11 @@ import {
   repositories,
   rollbackRequests,
   type Database,
+  type DatabaseTransaction,
   type OrganizationPublication,
   type PublicationMergeOperation,
   type Repository,
+  type RollbackRequest,
 } from '@moyu/db';
 
 import { requireAdminUnlocked } from '../auth/guards';
@@ -2098,6 +2100,58 @@ async function recordExternalRollbackMerge(
  * lease transfer and this terminal write must be serial, never interleaved between
  * a read and an update.
  */
+/**
+ * The one lock order every rollback result write uses: the merge operation first,
+ * then the rollback row.
+ *
+ * Both writers (the verdict writer and the audit finalisation) take these two rows,
+ * so a late verdict from an expired worker and a current worker finishing the audit
+ * must never take them in opposite orders -- that is a deadlock PostgreSQL can only
+ * resolve by aborting one of them. The operation row is locked FOR UPDATE by id and
+ * the claim is then checked on the values that locked read returned: under READ
+ * COMMITTED that read re-evaluates after waiting, so it can never decide from a
+ * snapshot taken before the lease moved.
+ *
+ * Returns null when the claim is no longer held or the operation is terminal.
+ */
+async function lockClaim(
+  transaction: DatabaseTransaction,
+  claim: { operation: PublicationMergeOperation; leaseToken: string },
+): Promise<{ id: string } | null> {
+  const [claimed] = await transaction
+    .select({
+      id: publicationMergeOperations.id,
+      leaseToken: publicationMergeOperations.leaseToken,
+      state: publicationMergeOperations.state,
+    })
+    .from(publicationMergeOperations)
+    .where(eq(publicationMergeOperations.id, claim.operation.id))
+    .for('update')
+    .limit(1);
+  if (
+    !claimed ||
+    claimed.leaseToken !== claim.leaseToken ||
+    ['merged', 'failed', 'superseded', 'dequeued'].includes(claimed.state)
+  ) {
+    return null;
+  }
+  return { id: claimed.id };
+}
+
+/** Locks the rollback row this claim may write; always called after `lockClaim`. */
+async function lockRollbackRow(
+  transaction: DatabaseTransaction,
+  claim: { operation: PublicationMergeOperation },
+): Promise<RollbackRequest | undefined> {
+  const [locked] = await transaction
+    .select()
+    .from(rollbackRequests)
+    .where(eq(rollbackRequests.id, claim.operation.rollbackRequestId!))
+    .for('update')
+    .limit(1);
+  return locked;
+}
+
 async function finalizeRollbackInTransaction(
   database: Database,
   context: ProcessContext,
@@ -2108,25 +2162,8 @@ async function finalizeRollbackInTransaction(
   const claim = { operation: context.operation, leaseToken: context.leaseToken };
   let finalized = false;
   await database.transaction(async (transaction) => {
-    const [held] = await transaction
-      .select({ id: publicationMergeOperations.id })
-      .from(publicationMergeOperations)
-      .where(
-        and(
-          eq(publicationMergeOperations.id, claim.operation.id),
-          eq(publicationMergeOperations.leaseToken, claim.leaseToken),
-          sql`${publicationMergeOperations.state} not in ('merged', 'failed', 'superseded', 'dequeued')`,
-        ),
-      )
-      .for('update')
-      .limit(1);
-    if (!held) return;
-    const [existing] = await transaction
-      .select()
-      .from(rollbackRequests)
-      .where(eq(rollbackRequests.id, context.operation.rollbackRequestId!))
-      .for('update')
-      .limit(1);
+    if (!(await lockClaim(transaction, claim))) return;
+    const existing = await lockRollbackRow(transaction, claim);
     // A row that recorded another commit proves a different merge: never touch it.
     if (!existing) return;
     if (existing.state === 'merged' && existing.mergedSha !== mergedSha) return;
@@ -2202,37 +2239,15 @@ async function writeRollbackVerdict(
   let written = false;
   let lost = false;
   await database.transaction(async (transaction) => {
-    // Lock the rollback row FIRST, then the operation row. Any writer that could
-    // hold the rollback row while the lease moves (another worker finishing the
-    // same rollback, or an independent sync) is thereby serialized ahead of the
-    // lease check, so the check below can never run on a snapshot that predates a
-    // transfer. Locking the operation row before the rollback row would leave that
-    // window open while this statement waits on the rollback row.
-    const [locked] = await transaction
-      .select({ id: rollbackRequests.id })
-      .from(rollbackRequests)
-      .where(eq(rollbackRequests.id, claim.operation.rollbackRequestId!))
-      .for('update')
-      .limit(1);
-    if (!locked) return;
-    const [claimed] = await transaction
-      .select({
-        id: publicationMergeOperations.id,
-        leaseToken: publicationMergeOperations.leaseToken,
-        state: publicationMergeOperations.state,
-      })
-      .from(publicationMergeOperations)
-      .where(eq(publicationMergeOperations.id, claim.operation.id))
-      .for('update')
-      .limit(1);
-    if (
-      !claimed ||
-      claimed.leaseToken !== claim.leaseToken ||
-      ['merged', 'failed', 'superseded', 'dequeued'].includes(claimed.state)
-    ) {
+    // Same lock order as every other rollback result write: operation, then the
+    // rollback row. Taking them in the opposite order here deadlocked against the
+    // audit finalisation whenever a late verdict met a current worker finishing.
+    if (!(await lockClaim(transaction, claim))) {
       lost = true;
       return;
     }
+    // Only now touch the rollback row, still under both locks.
+    if (!(await lockRollbackRow(transaction, claim))) return;
     const [updated] = await transaction
       .update(rollbackRequests)
       .set(patch)

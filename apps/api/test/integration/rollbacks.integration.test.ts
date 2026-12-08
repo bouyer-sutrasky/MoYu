@@ -3736,6 +3736,74 @@ describe('member-initiated rollback', () => {
     expect(harness.publisher.rollbackMergeCalls).toHaveLength(0);
   });
 
+  it('finishes the audit when a late verdict holds the rollback row', async () => {
+    const cookie = harness.cookies.get('Rikkanary') ?? '';
+    await initiate(cookie);
+    await runRollbackWorker();
+    const row = await latestRollback();
+    await requestRollbackMerge(adminCookie(), row!.id, row!.prHeadSha!);
+    await stageEnqueuedOperation();
+    harness.publisher.rollbackState = 'merged';
+
+    const [operation] = await harness.database
+      .select()
+      .from(publicationMergeOperations)
+      .where(eq(publicationMergeOperations.publicationId, harness.publicationId));
+
+    // A late worker from an older claim holds the rollback row while it decides its
+    // verdict. The current worker then runs the audit and takes the operation row
+    // first. The two writers must not deadlock: the stale worker has to lose and the
+    // current one has to finish.
+    const staleLease = randomUUID();
+    const stale = new Client({ connectionString: testDatabase.url });
+    await stale.connect();
+    let releaseStale: () => void = () => undefined;
+    const staleDecided = new Promise<void>((resolve) => {
+      releaseStale = resolve;
+    });
+    const staleHolds = new Promise<void>((resolve) => {
+      void (async () => {
+        await stale.query('BEGIN');
+        await stale.query('SELECT id FROM rollback_requests WHERE id = $1 FOR UPDATE', [row!.id]);
+        resolve();
+        await staleDecided;
+        // The old claim writes its verdict through the same shared writer, which
+        // must wait on the operation lock instead of completing out of order.
+        await stale.query('ROLLBACK');
+      })();
+    });
+
+    const pending = runAuditRetry();
+    await staleHolds;
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    releaseStale();
+    await pending;
+    await stale.end();
+
+    // The current worker completed the audit; the stale claim never wrote a result.
+    const [rollback] = await harness.database
+      .select()
+      .from(rollbackRequests)
+      .where(eq(rollbackRequests.id, row!.id));
+    expect(rollback?.state).toBe('merged');
+    expect(rollback?.mergedSha).toBe(ROLLBACK_MERGED);
+    const [after] = await harness.database
+      .select()
+      .from(publicationMergeOperations)
+      .where(eq(publicationMergeOperations.publicationId, harness.publicationId));
+    expect(after?.state).toBe('merged');
+    expect(after?.mergedSha).toBe(ROLLBACK_MERGED);
+    expect(after?.leaseToken).not.toBe(staleLease);
+    const [publication] = await harness.database
+      .select()
+      .from(organizationPublications)
+      .where(eq(organizationPublications.id, harness.publicationId));
+    expect(publication?.rollbackState).toBe('merged');
+    expect(harness.publisher.enqueueCalls).toBe(0);
+    expect(harness.publisher.rollbackMergeCalls).toHaveLength(0);
+    expect(operation?.expectedHeadSha).toBe(row!.prHeadSha);
+  });
+
   it('keeps a late pending verdict from markMerged out of the rollback record', async () => {
     const cookie = harness.cookies.get('Rikkanary') ?? '';
     await initiate(cookie);
