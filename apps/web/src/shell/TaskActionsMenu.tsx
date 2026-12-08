@@ -1,5 +1,6 @@
 import clsx from 'clsx';
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 
 import type { TaskApproval, TaskSummary } from '@moyu/contracts';
 
@@ -19,6 +20,14 @@ interface TaskActionsMenuProps {
   onTaskCommand: (action: LifecycleAction) => void;
   onRefresh: () => void;
   onSessionLost: () => void;
+  /**
+   * `header` renders the bordered action-menu button used by the conversation
+   * actions; `row` renders the compact trigger inside one sidebar session row
+   * and portals its menu so the scrolling list cannot clip it.
+   */
+  variant?: 'header' | 'row';
+  /** Accessible name for the trigger, unique to the session row when needed. */
+  triggerLabel?: string;
 }
 
 const APPROVAL_LABEL: Record<TaskApproval['state'], string> = {
@@ -40,6 +49,8 @@ export function TaskActionsMenu({
   onTaskCommand,
   onRefresh,
   onSessionLost,
+  variant = 'header',
+  triggerLabel = '任务操作',
 }: TaskActionsMenuProps) {
   const [open, setOpen] = useState(false);
   const [approvalsOpen, setApprovalsOpen] = useState(false);
@@ -52,7 +63,12 @@ export function TaskActionsMenu({
   const [decidingId, setDecidingId] = useState<string | null>(null);
   const [decisionError, setDecisionError] = useState<string | null>(null);
   const [decisionStatus, setDecisionStatus] = useState<string | null>(null);
+  const [rowMenuPosition, setRowMenuPosition] = useState<{ top: number; left: number } | null>(
+    null,
+  );
   const rootRef = useRef<HTMLDivElement>(null);
+  const triggerRef = useRef<HTMLButtonElement>(null);
+  const menuRef = useRef<HTMLDivElement>(null);
   const openRef = useRef(open);
   openRef.current = open;
 
@@ -76,7 +92,10 @@ export function TaskActionsMenu({
   useEffect(() => {
     if (!open) return;
     const onPointerDown = (event: MouseEvent) => {
-      if (!rootRef.current?.contains(event.target as Node)) setOpen(false);
+      const target = event.target as Node;
+      if (!rootRef.current?.contains(target) && !menuRef.current?.contains(target)) {
+        setOpen(false);
+      }
     };
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === 'Escape') setOpen(false);
@@ -88,6 +107,44 @@ export function TaskActionsMenu({
       document.removeEventListener('keydown', onKeyDown);
     };
   }, [open]);
+
+  // A row menu lives in a scrollable list; close it when the anchor moves so a
+  // portaled menu never floats over unrelated rows.
+  useEffect(() => {
+    if (!open || variant !== 'row') return;
+    const close = () => setOpen(false);
+    window.addEventListener('scroll', close, true);
+    window.addEventListener('resize', close);
+    return () => {
+      window.removeEventListener('scroll', close, true);
+      window.removeEventListener('resize', close);
+    };
+  }, [open, variant]);
+
+  // Measure after render and keep the portaled row menu inside the viewport,
+  // flipping above the trigger when there is no room below.
+  useLayoutEffect(() => {
+    if (!open || variant !== 'row') {
+      setRowMenuPosition(null);
+      return;
+    }
+    const trigger = triggerRef.current;
+    const menu = menuRef.current;
+    if (!trigger || !menu) return;
+    const anchor = trigger.getBoundingClientRect();
+    const size = menu.getBoundingClientRect();
+    const margin = 8;
+    const left = Math.max(
+      margin,
+      Math.min(anchor.right - size.width, window.innerWidth - margin - size.width),
+    );
+    const below = anchor.bottom + 6;
+    const top =
+      below + size.height <= window.innerHeight - margin
+        ? below
+        : Math.max(margin, anchor.top - size.height - 6);
+    setRowMenuPosition({ top, left });
+  }, [open, variant]);
 
   const loadApprovals = useCallback(async () => {
     setApprovalsStatus('loading');
@@ -147,79 +204,107 @@ export function TaskActionsMenu({
     [decidingId, notes, onRefresh, onSessionLost, task.id, task.version],
   );
 
+  const menu = (
+    <div
+      ref={menuRef}
+      className={styles.menu}
+      role="menu"
+      aria-label="任务操作"
+      style={
+        variant === 'row'
+          ? {
+              position: 'fixed',
+              top: rowMenuPosition?.top ?? 0,
+              left: rowMenuPosition?.left ?? 0,
+              right: 'auto',
+              visibility: rowMenuPosition ? 'visible' : 'hidden',
+            }
+          : undefined
+      }
+    >
+      <button
+        type="button"
+        role="menuitem"
+        className={styles.item}
+        onClick={() => {
+          setOpen(false);
+          onOpenDetails();
+        }}
+      >
+        <Icon name="panel" size={14} />
+        查看任务详情
+      </button>
+      <div className={styles.separator} role="separator" />
+      {hasApprovals ? (
+        <button
+          type="button"
+          role="menuitem"
+          className={styles.item}
+          data-testid="task-actions-approvals"
+          onClick={openApprovals}
+        >
+          <Icon name="task" size={14} />
+          处理审批
+          {pendingCount > 0 ? <span className={styles.badge}>{pendingCount}</span> : null}
+        </button>
+      ) : null}
+      <button
+        type="button"
+        role="menuitem"
+        className={styles.item}
+        data-testid="task-actions-complete"
+        disabled={!canComplete || disabled}
+        title={canComplete ? undefined : '只有待审阅且没有待审批事项的任务可以标记完成'}
+        onClick={() => {
+          setOpen(false);
+          onTaskCommand('complete');
+        }}
+      >
+        <Icon name="task" size={14} />
+        标记完成
+      </button>
+      <button
+        type="button"
+        role="menuitem"
+        className={styles.item}
+        data-testid="task-actions-reopen"
+        disabled={!canReopen || disabled}
+        title={canReopen ? undefined : '只有已完成的任务可以重新打开'}
+        onClick={() => {
+          setOpen(false);
+          onTaskCommand('reopen');
+        }}
+      >
+        <Icon name="session" size={14} />
+        重新打开
+      </button>
+    </div>
+  );
+
   return (
     <div className={styles.root} ref={rootRef}>
       <button
+        ref={triggerRef}
         type="button"
-        className={clsx(styles.trigger, 'moyu-secondary-button')}
-        aria-label="任务操作"
+        className={clsx(
+          styles.trigger,
+          variant === 'header' && 'moyu-secondary-button',
+          variant === 'row' && styles.rowTrigger,
+        )}
+        aria-label={triggerLabel}
         aria-haspopup="menu"
         aria-expanded={open}
         data-testid="task-actions-menu"
-        onClick={() => setOpen((current) => !current)}
+        data-variant={variant}
+        onClick={() => {
+          // Recompute the portaled row position on every open, never a stale one.
+          setRowMenuPosition(null);
+          setOpen((current) => !current);
+        }}
       >
         ⋯
       </button>
-      {open ? (
-        <div className={styles.menu} role="menu" aria-label="任务操作">
-          <button
-            type="button"
-            role="menuitem"
-            className={styles.item}
-            onClick={() => {
-              setOpen(false);
-              onOpenDetails();
-            }}
-          >
-            <Icon name="panel" size={14} />
-            查看任务详情
-          </button>
-          <div className={styles.separator} role="separator" />
-          {hasApprovals ? (
-            <button
-              type="button"
-              role="menuitem"
-              className={styles.item}
-              data-testid="task-actions-approvals"
-              onClick={openApprovals}
-            >
-              <Icon name="task" size={14} />
-              处理审批
-              {pendingCount > 0 ? <span className={styles.badge}>{pendingCount}</span> : null}
-            </button>
-          ) : null}
-          <button
-            type="button"
-            role="menuitem"
-            className={styles.item}
-            data-testid="task-actions-complete"
-            disabled={!canComplete || disabled}
-            title={canComplete ? undefined : '只有待审阅且没有待审批事项的任务可以标记完成'}
-            onClick={() => {
-              setOpen(false);
-              onTaskCommand('complete');
-            }}
-          >
-            <Icon name="task" size={14} />
-            标记完成
-          </button>
-          <button
-            type="button"
-            role="menuitem"
-            className={styles.item}
-            data-testid="task-actions-reopen"
-            disabled={!canReopen || disabled}
-            title={canReopen ? undefined : '只有已完成的任务可以重新打开'}
-            onClick={() => {
-              setOpen(false);
-              onTaskCommand('reopen');
-            }}
-          >
-            <Icon name="session" size={14} />
-            重新打开
-          </button>
-        </div>
-      ) : null}
+      {open ? (variant === 'row' ? createPortal(menu, document.body) : menu) : null}
 
       {approvalsOpen ? (
         <Modal

@@ -11,6 +11,8 @@ export class SupervisorRequestError extends Error {
   constructor(
     readonly statusCode: number,
     message: string,
+    /** Structured refusal code from the supervisor, when it sent one. */
+    readonly code?: string,
   ) {
     super(message);
     this.name = 'SupervisorRequestError';
@@ -218,12 +220,13 @@ export function createSupervisorClient(config: ApiConfig): SupervisorClient | nu
       });
       const payload = (await response.json().catch(() => ({}))) as {
         data?: T;
-        error?: { message?: string };
+        error?: { message?: string; code?: string };
       };
       if ((!response.ok && !acceptStatuses.includes(response.status)) || !payload.data) {
         throw new SupervisorRequestError(
           response.ok ? 502 : response.status,
           payload.error?.message ?? `supervisor request failed (${response.status})`,
+          payload.error?.code,
         );
       }
       return payload.data;

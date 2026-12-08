@@ -26,7 +26,7 @@ import { readOrganizationRepositoryBinding } from '../github/repositories';
 import { decodeCursorValue, encodeCursorValue } from '../lib/cursor';
 import { ApiProblem } from '../lib/errors';
 import { resolveBridgeCredentials } from '../runtime/bridge';
-import { createSupervisorClient } from '../runtime/supervisor';
+import { createSupervisorClient, SupervisorRequestError } from '../runtime/supervisor';
 import { ensureConfiguredRepository } from './repositories';
 
 const ACTIVITY_PAGE_DEFAULT = 30;
@@ -293,11 +293,23 @@ export async function bindOrganizationRepository(
           throw new Error('Runtime 在等待时间内未确认机器人凭据');
         }
       } catch (error) {
+        // The binding is not usable unless the runtime actually runs shared, so
+        // roll the organisation association back. A preflight refusal happens
+        // before the supervisor stops anything, so the original instance is
+        // still running and the administrator can fix the deployment first.
+        const preflightRefusal =
+          error instanceof SupervisorRequestError &&
+          error.code === 'shared_binding_preflight_failed';
         await database
           .update(repositories)
           .set({ organizationId: null, updatedAt: new Date() })
           .where(eq(repositories.id, boundRepositoryId));
         const detail = error instanceof Error ? error.message.slice(0, 300) : String(error);
+        if (preflightRefusal) {
+          throw ApiProblem.conflict(
+            `共享仓库绑定未开始：Supervisor 缺少有效的 GitHub App broker 配置，原实例继续运行。请管理员补齐 GITHUB_APP_BROKER_UID 等部署配置后重试：${detail}`,
+          );
+        }
         const identityHint = detail.includes('pinned low-privilege')
           ? '（部署实例清单缺少该仓库固定的低权 runtimeUid/runtimeGid）'
           : '';

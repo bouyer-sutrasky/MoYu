@@ -1,7 +1,7 @@
 import { useEffect, useState, type CSSProperties } from 'react';
 import clsx from 'clsx';
 
-import type { ConversationSummary } from '@moyu/contracts';
+import type { ConversationSummary, TaskSummary } from '@moyu/contracts';
 
 import { Icon } from '../components/Icon';
 import { useTheme } from '../theme/ThemeProvider';
@@ -46,9 +46,14 @@ interface SidebarProps {
   conversationsHasMore: boolean;
   conversationsMoreStatus: 'idle' | 'loading' | 'error';
   conversationsMoreError: string | null;
+  taskCommandBusy: boolean;
   onLoadMoreConversations: () => void;
   selectedConversationId: string | null;
   onSelectConversation: (id: string) => void;
+  onOpenConversationDetails: (id: string) => void;
+  onConversationTaskCommand: (task: TaskSummary, action: 'complete' | 'reopen') => void;
+  onTaskRefresh: () => void;
+  onSessionLost: () => void;
   onReloadConversations: () => void;
   onNewTask: () => void;
   onOpenTasks: () => void;
@@ -77,9 +82,14 @@ export function Sidebar({
   conversationsHasMore,
   conversationsMoreStatus,
   conversationsMoreError,
+  taskCommandBusy,
   onLoadMoreConversations,
   selectedConversationId,
   onSelectConversation,
+  onOpenConversationDetails,
+  onConversationTaskCommand,
+  onTaskRefresh,
+  onSessionLost,
   onReloadConversations,
   onNewTask,
   onOpenTasks,
@@ -257,9 +267,14 @@ export function Sidebar({
               hasMore={conversationsHasMore}
               moreStatus={conversationsMoreStatus}
               moreError={conversationsMoreError}
+              taskCommandBusy={taskCommandBusy}
               onSelect={onSelectConversation}
               onRetry={onReloadConversations}
               onLoadMore={onLoadMoreConversations}
+              onOpenDetails={onOpenConversationDetails}
+              onTaskCommand={onConversationTaskCommand}
+              onTaskRefresh={onTaskRefresh}
+              onSessionLost={onSessionLost}
             />
           )}
         </div>

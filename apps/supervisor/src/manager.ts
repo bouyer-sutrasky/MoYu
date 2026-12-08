@@ -42,6 +42,7 @@ import {
 import { githubCloneUrl, githubHttpsUrl, gitCachePath, RepositoryGitCache } from './git-cache';
 import { removeRepositoryPaths, repositoryRemovalPaths } from './removal';
 import {
+  assertSharedSwitchPreflight,
   instanceLogPath,
   instanceProcessEnvironment,
   parseEnvFile,
@@ -777,6 +778,14 @@ export class InstanceManager {
         throw Object.assign(new Error('该仓库不是组织共享仓库'), { statusCode: 409 });
       }
       const instance = await this.store.getInstance(repositoryId);
+      // Validate the whole broker boundary before touching the live instance.
+      // A deployment missing GITHUB_APP_BROKER_UID (or a reachable socket and
+      // helper) must leave the existing personal runtime running.
+      assertSharedSwitchPreflight(
+        this.config,
+        repository,
+        this.config.pinned?.get(repository.fullName),
+      );
       if (instance && ['online', 'starting', 'stopping'].includes(instance.state)) {
         const stopped = await this.stopInstance(instance, 'github_credentials_changed', null);
         if (!stopped) {

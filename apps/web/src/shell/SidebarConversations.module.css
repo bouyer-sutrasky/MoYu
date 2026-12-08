@@ -62,18 +62,35 @@
   min-width: 0;
 }
 
-.row {
+/* The row is one hover/selection surface; the select button and the right-end
+   action area sit inside it without nesting buttons. */
+.rowWrap {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 2px;
   width: 100%;
   min-width: 0;
-  max-width: 100%;
   height: 32px;
-  overflow: hidden;
-  padding: 0 8px;
-  border: 0;
   border-radius: 8px;
+}
+
+.rowWrap:hover,
+.rowWrap[data-active='true'] {
+  background: var(--dsw-alias-interactive-bg-hover);
+}
+
+.row {
+  display: flex;
+  flex: 1 1 auto;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  max-width: 100%;
+  height: 100%;
+  overflow: hidden;
+  padding: 0 0 0 8px;
+  border: 0;
+  border-radius: 8px 0 0 8px;
   background: transparent;
   color: var(--dsw-alias-label-primary);
   text-align: left;
@@ -81,13 +98,21 @@
   cursor: pointer;
 }
 
-.row:hover,
-.row[aria-current='true'] {
-  background: var(--dsw-alias-interactive-bg-hover);
+.row:focus-visible {
+  outline: 2px solid var(--dsw-alias-state-business-primary);
+  outline-offset: -2px;
 }
 
 .row[aria-current='true'] .title {
   font-weight: 600;
+}
+
+.rowTail {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 4px;
+  padding-inline-end: 4px;
 }
 
 .title {

@@ -13,6 +13,7 @@ import {
   type RepositorySummary,
   type RepositoryRuntimeData,
   type TaskReview,
+  type TaskSummary,
   type WorkspaceEvent,
 } from '@moyu/contracts';
 
@@ -2182,8 +2183,11 @@ export function WorkspaceShell({
   ]);
 
   const runTaskCommand = useCallback(
-    async (action: 'start' | 'stop' | 'resume' | 'retry' | 'complete' | 'reopen') => {
-      const task = conversation?.task ?? null;
+    async (
+      action: 'start' | 'stop' | 'resume' | 'retry' | 'complete' | 'reopen',
+      taskOverride?: TaskSummary,
+    ) => {
+      const task = taskOverride ?? conversation?.task ?? null;
       if (!task || taskCommandBusy) {
         return;
       }
@@ -2200,9 +2204,11 @@ export function WorkspaceShell({
             ? { ...current, task: result.task }
             : current,
         );
-        if (selectedConversationIdRef.current) {
-          void loadConversation(selectedConversationIdRef.current, true);
-          void loadMessages(selectedConversationIdRef.current, true);
+        // A command can come from a sidebar row that is not the open one; only
+        // reload the conversation view when the target is actually selected.
+        if (selectedConversationIdRef.current === result.task.conversationId) {
+          void loadConversation(result.task.conversationId, true);
+          void loadMessages(result.task.conversationId, true);
         }
         if (selectedRepositoryIdRef.current) {
           void loadConversations(selectedRepositoryIdRef.current, { silent: true });
@@ -2302,6 +2308,12 @@ export function WorkspaceShell({
     });
   }
 
+  /** The sidebar menu's "查看任务详情" acts on its own row, not the open pane. */
+  function openConversationDetails(id: string) {
+    openConversation(id);
+    setDetailsOpen(true);
+  }
+
   function rememberPublication(publication: PublicationSummary) {
     setPublications((current) => [
       publication,
@@ -2384,6 +2396,11 @@ export function WorkspaceShell({
           onLoadMoreConversations={() => void loadMoreConversations()}
           selectedConversationId={selectedConversationId}
           onSelectConversation={openConversation}
+          onOpenConversationDetails={openConversationDetails}
+          onConversationTaskCommand={(task, action) => void runTaskCommand(action, task)}
+          onTaskRefresh={refreshTaskView}
+          onSessionLost={onSessionLost}
+          taskCommandBusy={taskCommandBusy}
           onReloadConversations={() => {
             if (selectedRepositoryIdRef.current) {
               void loadConversations(selectedRepositoryIdRef.current);
@@ -2564,7 +2581,6 @@ export function WorkspaceShell({
                   taskCommandBusy={taskCommandBusy}
                   taskCommandError={taskCommandError}
                   onTaskCommand={runTaskCommand}
-                  onTaskRefresh={refreshTaskView}
                   onRetryConversation={() => {
                     if (selectedConversationIdRef.current) {
                       void loadConversation(selectedConversationIdRef.current);

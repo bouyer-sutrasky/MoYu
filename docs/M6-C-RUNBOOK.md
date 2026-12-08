@@ -74,10 +74,29 @@ The published artifact and its `node_modules` must be readable and traversable
 by that uid. `build-patched.sh` normalizes the artifact to `a+rX`; a mode-0700
 `node_modules` makes the runtime fail to import `dsh-superagent` with `EACCES`.
 
-A shared repository also requires the GitHub App broker
-(`GITHUB_APP_BROKER_UID/GID`, `GITHUB_APP_BROKER_SOCKET`,
-`GITHUB_APP_BROKER_TOKENS_FILE`, `GITHUB_APP_RUNTIME_HELPER`). Without it the
-supervisor rejects the shared switch even when the runtime identity is pinned.
+A shared repository also requires the GitHub App broker. Add all of these to
+`/etc/moyu-m6c/supervisor.env` (the broker owns the App signing key; the
+supervisor only asks it for per-repository tokens):
+
+```dotenv
+GITHUB_APP_BROKER_UID=<id -u moyu-broker>
+GITHUB_APP_BROKER_GID=<id -g moyu-broker>
+GITHUB_APP_BROKER_SOCKET=/run/moyu-broker/broker.sock
+GITHUB_APP_BROKER_TOKENS_FILE=/var/lib/moyu-broker/tokens.json
+GITHUB_APP_RUNTIME_HELPER=/opt/moyu/github-app-credential.mjs
+```
+
+`GITHUB_APP_BROKER_UID/GID` own the token mapping file; the uid must differ
+from the supervisor uid and from the pinned runtime uid. The socket must exist
+as a Unix socket and the helper must be executable. Restart the supervisor after
+changing these values.
+
+Binding a shared repository performs a read-only preflight of the pinned
+identity and the broker boundary **before** stopping the existing personal
+instance. If a value is missing or the socket/helper is unavailable, the bind
+request returns 409, the organisation association is rolled back, and the old
+instance keeps running. Fix the deployment and retry the binding; only a valid
+preflight proceeds to stop, re-prepare and verify the broker handshake.
 
 ## Start and stop
 

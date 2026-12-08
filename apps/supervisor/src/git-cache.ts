@@ -213,8 +213,11 @@ async function runGit(input: RunGitInput, spawn: GitSpawn = defaultSpawn): Promi
         '--',
       ]
     : [];
+  // With an identity the executable is setpriv, so Git itself must still be
+  // named after `--`; otherwise setpriv tries to execute the first Git
+  // subcommand (`clone`) and exits 127.
   const command = prefix.length > 0 ? prefix[0]! : 'git';
-  const args = [...prefix.slice(1), ...input.argv];
+  const args = prefix.length > 0 ? [...prefix.slice(1), 'git', ...input.argv] : input.argv;
   return await new Promise<GitRunResult>((resolve) => {
     let stdout = '';
     let stderr = '';

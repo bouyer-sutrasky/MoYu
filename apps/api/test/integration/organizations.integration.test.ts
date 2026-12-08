@@ -53,6 +53,8 @@ let modeBridge: Server;
 let modeCalls: { authorization: string | undefined; body: string }[] = [];
 let supervisor: Server;
 let supervisorCalls: string[] = [];
+/** When set, the fake supervisor refuses the shared switch before stopping anything. */
+let supervisorSwitchFailure: { status: number; code: string; message: string } | null = null;
 
 function envelope(body: unknown): unknown {
   return (body as { data?: unknown }).data;
@@ -67,6 +69,7 @@ case "$*" in
   *user/repos*) echo '[[{"id":900,"full_name":"acme/widgets","default_branch":"main","private":true,"owner":{"id":501,"login":"acme","type":"Organization"},"permissions":{"admin":true,"push":true}}]]' ;;
   *repos/acme/widgets*) echo '{"id":900,"full_name":"acme/widgets","default_branch":"main","private":true,"owner":{"id":501,"login":"acme","type":"Organization"},"permissions":{"admin":true,"push":true}}' ;;
   *repos/acme/admin-new*) echo '{"id":903,"full_name":"acme/admin-new","default_branch":"main","private":true,"owner":{"id":501,"login":"acme","type":"Organization"},"permissions":{"admin":true,"push":true}}' ;;
+  *repos/acme/preflight*) echo '{"id":905,"full_name":"acme/preflight-target","default_branch":"main","private":true,"owner":{"id":501,"login":"acme","type":"Organization"},"permissions":{"admin":true,"push":true}}' ;;
   *repos/acme/second*) echo '{"id":904,"full_name":"acme/second","default_branch":"main","private":true,"owner":{"id":501,"login":"acme","type":"Organization"},"permissions":{"admin":true,"push":true}}' ;;
   *repos/acme/user-repo*) echo '{"id":901,"full_name":"acme/user-repo","default_branch":"main","private":true,"owner":{"id":777,"login":"acme","type":"User"},"permissions":{"admin":true,"push":true}}' ;;
   *repos/other/widgets*) echo '{"id":902,"full_name":"other/widgets","default_branch":"main","private":true,"owner":{"id":502,"login":"other","type":"Organization"},"permissions":{"admin":true,"push":true}}' ;;
@@ -167,6 +170,18 @@ beforeAll(async () => {
       return;
     }
     if (url.pathname.endsWith('/github/switch')) {
+      if (supervisorSwitchFailure) {
+        response.writeHead(supervisorSwitchFailure.status, { 'content-type': 'application/json' });
+        response.end(
+          JSON.stringify({
+            error: {
+              code: supervisorSwitchFailure.code,
+              message: supervisorSwitchFailure.message,
+            },
+          }),
+        );
+        return;
+      }
       response.end(JSON.stringify({ data: { repositoryId: 'runtime', state: 'starting' } }));
       return;
     }
@@ -285,6 +300,45 @@ describe('organisation workspace, binding and private-data isolation', () => {
     expect(admin.membershipRole).toBe('admin');
     const member = parseOrganizations(await getOrganizations('Xero-Blip'))[0]!;
     expect(member.membershipRole).toBe('member');
+  });
+
+  it('keeps the original instance running when the shared switch preflight refuses', async () => {
+    process.env.TEST_BRIDGE_TOKEN = 'repository-specific-token-0123456789';
+    const liveBridge = `http://127.0.0.1:${(modeBridge.address() as { port: number }).port}`;
+    const adminId = harness.idsByLogin.get('sutrasky')!;
+    const [repository] = await harness.database
+      .insert(repositories)
+      .values({
+        ownerId: adminId,
+        fullName: 'acme/preflight-target',
+        githubRepositoryId: 905,
+        defaultBranch: 'main',
+        status: 'active',
+        bridgeUrl: liveBridge,
+        bridgeCredentialRef: 'TEST_BRIDGE_TOKEN',
+      })
+      .returning();
+    supervisorSwitchFailure = {
+      status: 409,
+      code: 'shared_binding_preflight_failed',
+      message:
+        'Shared repositories require GITHUB_APP_BROKER_UID so the broker signing key stays outside the runtime identity.',
+    };
+    try {
+      const response = await bind('sutrasky', 'acme/preflight-target');
+      expect(response.statusCode).toBe(409);
+      const body = response.json() as { error?: { message?: string } };
+      expect(body.error?.message).toContain('原实例继续运行');
+      expect(body.error?.message).toContain('GITHUB_APP_BROKER_UID');
+      expect(body.error?.message).not.toContain('已停止旧实例');
+      const [row] = await harness.database
+        .select()
+        .from(repositories)
+        .where(eq(repositories.id, repository!.id));
+      expect(row?.organizationId).toBeNull();
+    } finally {
+      supervisorSwitchFailure = null;
+    }
   });
 
   it('requires an unlocked administrator and a GitHub organisation to bind', async () => {

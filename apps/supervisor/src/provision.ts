@@ -706,6 +706,61 @@ interface SharedGithubAccess {
   env: Record<string, string>;
 }
 
+/** The three broker paths are one boundary; a partial configuration is refused. */
+function sharedBrokerBoundary(config: SupervisorConfig): {
+  socket: string;
+  tokensFile: string;
+  helper: string;
+} {
+  const socket = config.githubAppBrokerSocket;
+  const tokensFile = config.githubAppBrokerTokensFile;
+  const helper = config.githubAppRuntimeHelper;
+  if (!socket || !tokensFile || !helper) {
+    throw new Error(
+      'Shared repositories require GITHUB_APP_BROKER_SOCKET, GITHUB_APP_BROKER_TOKENS_FILE and GITHUB_APP_RUNTIME_HELPER; refusing to start with personal GitHub credentials.',
+    );
+  }
+  return { socket, tokensFile, helper };
+}
+
+/** Read-only reachability checks for the configured broker boundary. */
+function assertSharedBrokerReachable(boundary: { socket: string; helper: string }): void {
+  if (!existsSync(boundary.socket) || !statSync(boundary.socket).isSocket()) {
+    throw new Error(
+      `The GitHub App broker socket is missing or not a socket at ${boundary.socket}; shared repository publishing is blocked until the broker is running.`,
+    );
+  }
+  if (!existsSync(boundary.helper) || (lstatSync(boundary.helper).mode & 0o111) === 0) {
+    throw new Error(
+      `The GitHub App runtime helper is missing or not executable at ${boundary.helper}`,
+    );
+  }
+}
+
+/**
+ * Read-only preflight for turning a running personal instance into a shared
+ * one. The supervisor must run this before stopping that instance: a deployment
+ * missing the broker identity, socket or helper would otherwise take a working
+ * instance offline and only then report the configuration error.
+ */
+export function assertSharedSwitchPreflight(
+  config: SupervisorConfig,
+  repository: RepositoryRow,
+  pinned: { runtimeUid?: number; runtimeGid?: number } | undefined,
+): void {
+  if (repository.organizationId === null) return;
+  try {
+    assertSharedRuntimeIdentity(config, repository, pinned);
+    assertSharedBrokerReachable(sharedBrokerBoundary(config));
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    throw Object.assign(new Error(message), {
+      statusCode: 409,
+      code: 'shared_binding_preflight_failed',
+    });
+  }
+}
+
 /**
  * Selects the GitHub App broker for a shared repository. The signing key stays
  * with the broker; this function only provisions a per-instance client token,
@@ -721,22 +776,8 @@ async function prepareSharedGithubAccess(
   uid?: number,
   gid?: number,
 ): Promise<SharedGithubAccess> {
-  const socket = config.githubAppBrokerSocket;
-  const tokensFile = config.githubAppBrokerTokensFile;
-  const helper = config.githubAppRuntimeHelper;
-  if (!socket || !tokensFile || !helper) {
-    throw new Error(
-      'Shared repositories require GITHUB_APP_BROKER_SOCKET, GITHUB_APP_BROKER_TOKENS_FILE and GITHUB_APP_RUNTIME_HELPER; refusing to start with personal GitHub credentials.',
-    );
-  }
-  if (!existsSync(socket) || !statSync(socket).isSocket()) {
-    throw new Error(
-      `The GitHub App broker socket is missing or not a socket at ${socket}; shared repository publishing is blocked until the broker is running.`,
-    );
-  }
-  if (!existsSync(helper) || (lstatSync(helper).mode & 0o111) === 0) {
-    throw new Error(`The GitHub App runtime helper is missing or not executable at ${helper}`);
-  }
+  const { socket, tokensFile, helper } = sharedBrokerBoundary(config);
+  assertSharedBrokerReachable({ socket, helper });
 
   const binDir = join(home, 'bin');
   mkdirSync(binDir, { recursive: true, mode: 0o700 });

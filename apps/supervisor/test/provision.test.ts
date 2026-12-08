@@ -17,6 +17,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import type { SupervisorConfig } from '../src/config';
 import {
   assertSharedRuntimeIdentity,
+  assertSharedSwitchPreflight,
   instanceProcessEnvironment,
   prepareInstance,
   requestBrokerToken,
@@ -299,6 +300,40 @@ describe('runtime home provisioning', () => {
         runtimeGid: 65_533,
       }),
     ).not.toThrow();
+  });
+
+  it('refuses a shared switch preflight before the old instance is stopped', () => {
+    const repository = {
+      organizationId: 'org',
+      fullName: 'bouyer-sutrasky/shared-one',
+    } as never;
+    const pinned = { runtimeUid: 65_533, runtimeGid: 65_533 };
+    const missingUid = { ...config } as SupervisorConfig;
+    expect(() => assertSharedSwitchPreflight(missingUid, repository, pinned)).toThrow(
+      /GITHUB_APP_BROKER_UID/,
+    );
+    try {
+      assertSharedSwitchPreflight(missingUid, repository, pinned);
+    } catch (error) {
+      expect((error as { code?: string }).code).toBe('shared_binding_preflight_failed');
+      expect((error as { statusCode?: number }).statusCode).toBe(409);
+    }
+
+    const boundary = {
+      ...config,
+      githubAppBrokerUid: 65_534,
+      githubAppBrokerSocket: configBroker.socket,
+      githubAppBrokerTokensFile: configBroker.tokens,
+      githubAppRuntimeHelper: configBroker.helper,
+    } as SupervisorConfig;
+    expect(() => assertSharedSwitchPreflight(boundary, repository, pinned)).not.toThrow();
+    expect(() =>
+      assertSharedSwitchPreflight(
+        { ...boundary, githubAppBrokerSocket: join(root, 'missing-broker.sock') },
+        repository,
+        pinned,
+      ),
+    ).toThrow(/broker socket is missing/);
   });
 
   it.skipIf(process.getuid?.() !== 0)(
