@@ -1132,6 +1132,69 @@ function databaseLosingClaimOnShaFill() {
 }
 
 /**
+ * Wraps the database so the second statement awaited inside a worker transaction
+ * waits for `gate`. Used to park one result write after it took its first row lock,
+ * while a second worker runs its own result transaction against the same rows.
+ */
+function gateSecondTransactionQuery(
+  database: Database,
+  options: { onSecondQuery: () => void; gate: Promise<void> },
+) {
+  const wrapTransaction = (tx: unknown) => {
+    let awaited = 0;
+    const wrapBuilder = (builder: object): object =>
+      new Proxy(builder, {
+        get(target, property, receiver) {
+          if (property === 'then') {
+            return (...args: unknown[]) => {
+              awaited += 1;
+              const isSecond = awaited === 2;
+              if (isSecond) options.onSecondQuery();
+              const proceed = isSecond ? options.gate : Promise.resolve();
+              return proceed.then(() => {
+                const value = Reflect.get(target, property, receiver) as (
+                  ...rest: unknown[]
+                ) => unknown;
+                return value.apply(target, args);
+              });
+            };
+          }
+          const value = Reflect.get(target, property, receiver);
+          if (typeof value !== 'function') return value;
+          return (...args: unknown[]) => {
+            const next = (value as (...rest: unknown[]) => object).apply(target, args);
+            return typeof next === 'object' && next !== null ? wrapBuilder(next) : next;
+          };
+        },
+      });
+    return new Proxy(tx as object, {
+      get(target, property, receiver) {
+        const value = Reflect.get(target, property, receiver);
+        if (typeof value !== 'function') return value;
+        return (...args: unknown[]) => {
+          const next = (value as (...rest: unknown[]) => object).apply(target, args);
+          return typeof next === 'object' && next !== null ? wrapBuilder(next) : next;
+        };
+      },
+    });
+  };
+  return new Proxy(database as object, {
+    get(target, property, receiver) {
+      if (property === 'transaction') {
+        return (callback: (tx: unknown) => Promise<unknown>) =>
+          (
+            target as { transaction: (fn: (tx: unknown) => Promise<unknown>) => Promise<unknown> }
+          ).transaction((tx) => callback(wrapTransaction(tx)));
+      }
+      const value = Reflect.get(target, property, receiver);
+      return typeof value === 'function'
+        ? (value as (...args: unknown[]) => unknown).bind(target)
+        : value;
+    },
+  });
+}
+
+/**
  * Wraps the database so writing the "old authorisation is superseded" result fails.
  * Used to prove the retry reuses the already recorded rollback verdict instead of
  * re-reading the same merge commit.
@@ -3736,64 +3799,94 @@ describe('member-initiated rollback', () => {
     expect(harness.publisher.rollbackMergeCalls).toHaveLength(0);
   });
 
-  it('finishes the audit when a late verdict holds the rollback row', async () => {
+  it('takes the operation row before the rollback row in a late verdict', async () => {
     const cookie = harness.cookies.get('Rikkanary') ?? '';
     await initiate(cookie);
     await runRollbackWorker();
     const row = await latestRollback();
     await requestRollbackMerge(adminCookie(), row!.id, row!.prHeadSha!);
     await stageEnqueuedOperation();
+
+    // Force the late worker onto the verdict transaction (unreadable tree), and park
+    // it on the SECOND awaited statement of that transaction: by then it already
+    // holds whichever row it locks first. Probing the two rows from independent
+    // connections then shows the real lock order.
     harness.publisher.rollbackState = 'merged';
+    harness.publisher.failMergedTreeRead = true;
+
+    let secondQueryReached: () => void = () => undefined;
+    const atSecondQuery = new Promise<void>((resolve) => {
+      secondQueryReached = resolve;
+    });
+    let releaseSecondQuery: () => void = () => undefined;
+    const secondQueryGate = new Promise<void>((resolve) => {
+      releaseSecondQuery = resolve;
+    });
+    const gatedDatabase = gateSecondTransactionQuery(harness.database, {
+      onSecondQuery: () => secondQueryReached(),
+      gate: secondQueryGate,
+    });
+    const staleRun = processPublicationMergeOperations(
+      {
+        config: harness.config,
+        database: gatedDatabase as typeof harness.database,
+        publisher: harness.publisher,
+      },
+      logger,
+    );
+    await atSecondQuery;
+
+    // The rollback row must still be free: a writer that followed the old order
+    // (rollback first) would already hold it and this NOWAIT probe would fail.
+    const probe = new Client({ connectionString: testDatabase.url });
+    await probe.connect();
+    let rollbackRowFree = true;
+    let operationRowHeld = false;
+    try {
+      await probe.query('SELECT id FROM rollback_requests WHERE id = $1 FOR UPDATE NOWAIT', [
+        row!.id,
+      ]);
+      await probe.query('ROLLBACK');
+      try {
+        await probe.query('BEGIN');
+        await probe.query(
+          'SELECT id FROM publication_merge_operations WHERE publication_id = $1 FOR UPDATE NOWAIT',
+          [harness.publicationId],
+        );
+        await probe.query('ROLLBACK');
+      } catch {
+        // The parked writer holds the operation row, which is the order we require.
+        operationRowHeld = true;
+        await probe.query('ROLLBACK');
+      }
+    } catch {
+      rollbackRowFree = false;
+    } finally {
+      await probe.end();
+    }
+    expect(rollbackRowFree).toBe(true);
+    expect(operationRowHeld).toBe(true);
+
+    // Release the parked writer; it must lose the claim and write nothing, and the
+    // audit must then complete under the current claim.
+    releaseSecondQuery();
+    await staleRun;
+
+    harness.publisher.failMergedTreeRead = false;
+    await runAuditRetry();
 
     const [operation] = await harness.database
       .select()
       .from(publicationMergeOperations)
       .where(eq(publicationMergeOperations.publicationId, harness.publicationId));
-
-    // A late worker from an older claim holds the rollback row while it decides its
-    // verdict. The current worker then runs the audit and takes the operation row
-    // first. The two writers must not deadlock: the stale worker has to lose and the
-    // current one has to finish.
-    const staleLease = randomUUID();
-    const stale = new Client({ connectionString: testDatabase.url });
-    await stale.connect();
-    let releaseStale: () => void = () => undefined;
-    const staleDecided = new Promise<void>((resolve) => {
-      releaseStale = resolve;
-    });
-    const staleHolds = new Promise<void>((resolve) => {
-      void (async () => {
-        await stale.query('BEGIN');
-        await stale.query('SELECT id FROM rollback_requests WHERE id = $1 FOR UPDATE', [row!.id]);
-        resolve();
-        await staleDecided;
-        // The old claim writes its verdict through the same shared writer, which
-        // must wait on the operation lock instead of completing out of order.
-        await stale.query('ROLLBACK');
-      })();
-    });
-
-    const pending = runAuditRetry();
-    await staleHolds;
-    await new Promise((resolve) => setTimeout(resolve, 200));
-    releaseStale();
-    await pending;
-    await stale.end();
-
-    // The current worker completed the audit; the stale claim never wrote a result.
+    expect(operation?.state).toBe('merged');
+    expect(operation?.mergedSha).toBe(ROLLBACK_MERGED);
     const [rollback] = await harness.database
       .select()
       .from(rollbackRequests)
       .where(eq(rollbackRequests.id, row!.id));
     expect(rollback?.state).toBe('merged');
     expect(rollback?.mergedSha).toBe(ROLLBACK_MERGED);
-    const [after] = await harness.database
-      .select()
-      .from(publicationMergeOperations)
-      .where(eq(publicationMergeOperations.publicationId, harness.publicationId));
-    expect(after?.state).toBe('merged');
-    expect(after?.mergedSha).toBe(ROLLBACK_MERGED);
-    expect(after?.leaseToken).not.toBe(staleLease);
     const [publication] = await harness.database
       .select()
       .from(organizationPublications)
@@ -3801,7 +3894,6 @@ describe('member-initiated rollback', () => {
     expect(publication?.rollbackState).toBe('merged');
     expect(harness.publisher.enqueueCalls).toBe(0);
     expect(harness.publisher.rollbackMergeCalls).toHaveLength(0);
-    expect(operation?.expectedHeadSha).toBe(row!.prHeadSha);
   });
 
   it('keeps a late pending verdict from markMerged out of the rollback record', async () => {
