@@ -22,7 +22,6 @@ import {
   repositories,
   rollbackRequests,
   type Database,
-  type DatabaseTransaction,
   type OrganizationPublication,
   type PublicationMergeOperation,
   type Repository,
@@ -1746,7 +1745,12 @@ async function recordExternalMerge(
   publication: OrganizationPublication,
   pull: GitHubPullRequestDetail,
   operation?: PublicationMergeOperation,
-  context?: { publisher: GitHubPublisher | null; repository: Repository },
+  context?: {
+    publisher: GitHubPublisher | null;
+    repository: Repository;
+    /** The worker's claim, so a late external merge cannot overwrite it. */
+    leaseToken?: string;
+  },
 ): Promise<void> {
   if (operation && isRollbackOperation(operation)) {
     await recordExternalRollbackMerge(
@@ -1755,6 +1759,7 @@ async function recordExternalMerge(
       pull,
       context?.publisher ?? null,
       context?.repository ?? null,
+      context?.leaseToken,
     );
     return;
   }
@@ -1795,6 +1800,7 @@ async function markMerged(
       // the original PR's merge columns with the rollback PR's facts.
       await recordExternalMerge(database, context.publication, pull, context.operation, {
         publisher,
+        leaseToken: context.leaseToken,
         repository: context.repository,
       });
     }
@@ -1885,6 +1891,23 @@ async function markMerged(
       return false;
     }
   }
+  const execution = {
+    login:
+      pull.mergedByLogin ??
+      (options.fallbackIdentity === false
+        ? null
+        : (context.operation.executionLogin ?? publisherLabel)),
+    id:
+      pull.mergedById ??
+      (options.fallbackIdentity === false ? null : context.operation.executionId),
+  };
+  if (context.operation.kind === 'rollback') {
+    // The audit row, the rollback record and the team feed are one fact here: they
+    // commit together under the claim. Writing the audit row first and the rollback
+    // projection afterwards left a window where a losing worker could still change
+    // the rollback record.
+    return finalizeRollbackInTransaction(database, context, mergedSha, mergedAt, execution);
+  }
   return database.transaction(async (transaction) => {
     const [updated] = await transaction
       .update(publicationMergeOperations)
@@ -1892,14 +1915,8 @@ async function markMerged(
         state: 'merged',
         mergedSha,
         mergedAt,
-        executionLogin:
-          pull.mergedByLogin ??
-          (options.fallbackIdentity === false
-            ? null
-            : (context.operation.executionLogin ?? publisherLabel)),
-        executionId:
-          pull.mergedById ??
-          (options.fallbackIdentity === false ? null : context.operation.executionId),
+        executionLogin: execution.login,
+        executionId: execution.id,
         message: null,
         updatedAt: new Date(),
         lastCheckedAt: new Date(),
@@ -1917,33 +1934,26 @@ async function markMerged(
       // state); a late response must not overwrite that result.
       return false;
     }
-    if (context.operation.kind === 'rollback') {
-      // A rollback PR merging updates the published PR it reverts, not the
-      // rollback PR's own projection. Keep it in the same transaction so a
-      // partial write can never claim "已回滚" without the audit row.
-      await markRollbackMergedInTransaction(transaction, context.operation, mergedSha, mergedAt);
-    } else {
-      await transaction
-        .update(organizationPublications)
-        .set({
-          prState: 'merged',
-          prHeadSha: pull.headSha,
-          prId: pull.id,
-          prUrl: pull.url,
-          prBaseBranch: pull.baseBranch || context.repository.defaultBranch,
-          prMergeable: pull.mergeable,
-          prMergeStateStatus: pull.mergeStateStatus,
-          prAuthorLogin: pull.authorLogin,
-          prAuthorId: pull.authorId,
-          mergedSha,
-          mergedAt,
-          checksState: 'passed',
-          checksCheckedAt: new Date(),
-          requestedMergeBy: context.operation.requestedBy,
-          updatedAt: new Date(),
-        })
-        .where(eq(organizationPublications.id, context.publication.id));
-    }
+    await transaction
+      .update(organizationPublications)
+      .set({
+        prState: 'merged',
+        prHeadSha: pull.headSha,
+        prId: pull.id,
+        prUrl: pull.url,
+        prBaseBranch: pull.baseBranch || context.repository.defaultBranch,
+        prMergeable: pull.mergeable,
+        prMergeStateStatus: pull.mergeStateStatus,
+        prAuthorLogin: pull.authorLogin,
+        prAuthorId: pull.authorId,
+        mergedSha,
+        mergedAt,
+        checksState: 'passed',
+        checksCheckedAt: new Date(),
+        requestedMergeBy: context.operation.requestedBy,
+        updatedAt: new Date(),
+      })
+      .where(eq(organizationPublications.id, context.publication.id));
     return true;
   });
 }
@@ -2028,12 +2038,20 @@ function confirmedMergeGuard(mergedSha: string | null) {
   )`;
 }
 
+/**
+ * Records a merge of the rollback PR that happened outside this member request
+ * (a different head, or an external merge). The source publication's own PR
+ * columns must never be overwritten with the rollback PR's facts, and the result
+ * is written under the worker's claim when one is supplied so a late worker cannot
+ * undo a restore another worker confirmed.
+ */
 async function recordExternalRollbackMerge(
   database: Database,
   operation: PublicationMergeOperation,
   pull: GitHubPullRequestDetail,
   publisher: GitHubPublisher | null,
   repository: Repository | null,
+  leaseToken?: string,
 ): Promise<void> {
   if (!operation.rollbackRequestId) return;
   const [existing] = await database
@@ -2049,67 +2067,219 @@ async function recordExternalRollbackMerge(
     publisher && repository
       ? await rollbackTreeVerdict(publisher, repository, existing, pull.mergeCommitSha)
       : 'unknown';
-  if (verdict === 'unknown') {
-    // Keep it pending on the real SHA so a later read can decide; a transient read
-    // failure must not be recorded as a failed rollback.
-    await database
-      .update(rollbackRequests)
-      .set({
-        state: 'open',
-        prState: 'merged',
-        prHeadSha: pull.headSha,
-        mergedSha: pull.mergeCommitSha,
-        mergedAt: pull.mergedAt ? new Date(pull.mergedAt) : new Date(),
-        message: `回滚 PR 已合入（${(pull.mergeCommitSha ?? '').slice(0, 7)}），但暂时无法核对合入提交的 Git tree；稍后重试。`,
-        leaseToken: null,
-        leaseExpiresAt: null,
-        updatedAt: new Date(),
-      })
-      .where(eq(rollbackRequests.id, operation.rollbackRequestId));
+  const merged = {
+    headSha: pull.headSha,
+    mergeCommitSha: pull.mergeCommitSha,
+    mergedAt: pull.mergedAt ? new Date(pull.mergedAt) : new Date(),
+  };
+  if (leaseToken) {
+    // Same protected write the queue paths use: locking the operation row makes the
+    // lease transfer and this result serial, and the rollback/feed change together.
+    await writeRollbackVerdict(database, { operation, leaseToken }, merged, verdict);
     return;
   }
-  if (verdict === 'mismatch') {
-    await database
+  const patch = rollbackVerdictPatch(verdict, merged);
+  await database.transaction(async (transaction) => {
+    const [updated] = await transaction
       .update(rollbackRequests)
+      .set(patch)
+      .where(
+        and(
+          eq(rollbackRequests.id, operation.rollbackRequestId!),
+          confirmedMergeGuard(pull.mergeCommitSha),
+        ),
+      )
+      .returning();
+    if (!updated || patch.state !== 'merged') return;
+    await transaction
+      .update(organizationPublications)
       .set({
-        state: 'failed',
-        prState: 'merged',
-        prHeadSha: pull.headSha,
-        mergedSha: pull.mergeCommitSha,
-        mergedAt: pull.mergedAt ? new Date(pull.mergedAt) : new Date(),
-        message: `回滚 PR 已合入（${(pull.mergeCommitSha ?? '').slice(0, 7)}），但合入提交的 Git tree 不是恢复目标；未标记已回滚，请核对后重新发起。`,
+        rollbackState: 'merged',
+        rollbackPrNumber: updated.prNumber,
+        rollbackPrUrl: updated.prUrl,
+        rollbackRequestedBy: updated.requestedBy,
+        rollbackCompleteness: null,
+        rollbackMergedSha: updated.mergedSha,
+        rollbackMergedAt: updated.mergedAt,
         updatedAt: new Date(),
       })
-      .where(eq(rollbackRequests.id, operation.rollbackRequestId));
-    return;
-  }
-  const [rollback] = await database
-    .update(rollbackRequests)
-    .set({
-      state: 'merged',
-      prState: 'merged',
-      prHeadSha: pull.headSha,
-      mergedSha: pull.mergeCommitSha,
-      mergedAt: pull.mergedAt ? new Date(pull.mergedAt) : new Date(),
-      message: '回滚 PR 已由其他操作合入；已按 GitHub 事实更新记录。',
-      updatedAt: new Date(),
-    })
-    .where(eq(rollbackRequests.id, operation.rollbackRequestId))
-    .returning();
-  if (!rollback) return;
-  await database
-    .update(organizationPublications)
-    .set({
-      rollbackState: 'merged',
-      rollbackPrNumber: rollback.prNumber,
-      rollbackPrUrl: rollback.prUrl,
-      rollbackRequestedBy: rollback.requestedBy,
-      rollbackCompleteness: null,
-      rollbackMergedSha: pull.mergeCommitSha,
-      rollbackMergedAt: rollback.mergedAt,
-      updatedAt: new Date(),
-    })
-    .where(eq(organizationPublications.id, rollback.publicationId));
+      .where(eq(organizationPublications.id, updated.publicationId));
+  });
+}
+
+/**
+ * Writes one rollback result under the worker's claim.
+ *
+ * The operation row is locked FOR UPDATE before the lease is checked, so a newer
+ * worker cannot take the claim between the check and the write: SQL statement
+ * snapshots would otherwise let the old worker wait on the rollback row and then
+ * write with a stale snapshot. The rollback row and the team-feed projection are
+ * committed in the same transaction, and a row already merged for the same commit
+ * is never regressed.
+ *
+ * Returns whether this call wrote anything and whether the claim was lost.
+ */
+/**
+ * Finalizes a confirmed rollback merge: the audit row and the rollback projection
+ * commit together, and nothing is written when the worker no longer holds the claim.
+ *
+ * The operation row is locked first for the same reason as the verdict writer: the
+ * lease transfer and this terminal write must be serial, never interleaved between
+ * a read and an update.
+ */
+async function finalizeRollbackInTransaction(
+  database: Database,
+  context: ProcessContext,
+  mergedSha: string | null,
+  mergedAt: Date,
+  execution: { login: string | null; id?: number | null },
+): Promise<boolean> {
+  const claim = { operation: context.operation, leaseToken: context.leaseToken };
+  let finalized = false;
+  await database.transaction(async (transaction) => {
+    const [held] = await transaction
+      .select({ id: publicationMergeOperations.id })
+      .from(publicationMergeOperations)
+      .where(
+        and(
+          eq(publicationMergeOperations.id, claim.operation.id),
+          eq(publicationMergeOperations.leaseToken, claim.leaseToken),
+          sql`${publicationMergeOperations.state} not in ('merged', 'failed', 'superseded', 'dequeued')`,
+        ),
+      )
+      .for('update')
+      .limit(1);
+    if (!held) return;
+    const [existing] = await transaction
+      .select()
+      .from(rollbackRequests)
+      .where(eq(rollbackRequests.id, context.operation.rollbackRequestId!))
+      .for('update')
+      .limit(1);
+    // A row that recorded another commit proves a different merge: never touch it.
+    if (!existing) return;
+    if (existing.state === 'merged' && existing.mergedSha !== mergedSha) return;
+    // The verdict pass may already have recorded this exact restore with its
+    // projection; only the audit row is still missing then. Never rewrite a row
+    // that another worker confirmed for a different commit.
+    if (existing.state !== 'merged') {
+      const [updated] = await transaction
+        .update(rollbackRequests)
+        .set({
+          state: 'merged',
+          mergedSha,
+          mergedAt,
+          message: null,
+          leaseToken: null,
+          leaseExpiresAt: null,
+          updatedAt: new Date(),
+        })
+        .where(
+          and(
+            eq(rollbackRequests.id, context.operation.rollbackRequestId!),
+            confirmedMergeGuard(mergedSha),
+          ),
+        )
+        .returning();
+      if (!updated) return;
+      await transaction
+        .update(organizationPublications)
+        .set({
+          rollbackState: 'merged',
+          rollbackPrNumber: updated.prNumber,
+          rollbackPrUrl: updated.prUrl,
+          rollbackRequestedBy: updated.requestedBy,
+          rollbackCompleteness: null,
+          rollbackMergedSha: mergedSha,
+          rollbackMergedAt: mergedAt,
+          updatedAt: new Date(),
+        })
+        .where(eq(organizationPublications.id, updated.publicationId));
+    }
+    const [audit] = await transaction
+      .update(publicationMergeOperations)
+      .set({
+        state: 'merged',
+        mergedSha,
+        mergedAt,
+        executionLogin: execution.login,
+        executionId: execution.id ?? null,
+        message: null,
+        updatedAt: new Date(),
+        lastCheckedAt: new Date(),
+      })
+      .where(
+        and(
+          eq(publicationMergeOperations.id, claim.operation.id),
+          eq(publicationMergeOperations.leaseToken, claim.leaseToken),
+          sql`${publicationMergeOperations.state} not in ('merged', 'failed', 'superseded', 'dequeued')`,
+        ),
+      )
+      .returning({ id: publicationMergeOperations.id });
+    finalized = Boolean(audit);
+  });
+  return finalized;
+}
+
+async function writeRollbackVerdict(
+  database: Database,
+  claim: { operation: PublicationMergeOperation; leaseToken: string },
+  merged: { headSha: string; mergeCommitSha: string | null; mergedAt: Date },
+  verdict: 'match' | 'mismatch' | 'unknown',
+): Promise<{ written: boolean; lost: boolean }> {
+  const patch = rollbackVerdictPatch(verdict, merged);
+  let written = false;
+  let lost = false;
+  await database.transaction(async (transaction) => {
+    // Lock the operation row before reading the claim. A plain read would let a
+    // newer worker take the lease while this statement waits on the rollback row,
+    // and the old snapshot would then still be accepted.
+    const [claimed] = await transaction
+      .select({
+        id: publicationMergeOperations.id,
+        leaseToken: publicationMergeOperations.leaseToken,
+        state: publicationMergeOperations.state,
+      })
+      .from(publicationMergeOperations)
+      .where(eq(publicationMergeOperations.id, claim.operation.id))
+      .for('update')
+      .limit(1);
+    if (
+      !claimed ||
+      claimed.leaseToken !== claim.leaseToken ||
+      ['merged', 'failed', 'superseded', 'dequeued'].includes(claimed.state)
+    ) {
+      lost = true;
+      return;
+    }
+    const [updated] = await transaction
+      .update(rollbackRequests)
+      .set(patch)
+      .where(
+        and(
+          eq(rollbackRequests.id, claim.operation.rollbackRequestId!),
+          confirmedMergeGuard(merged.mergeCommitSha),
+        ),
+      )
+      .returning();
+    if (!updated) return;
+    written = true;
+    if (patch.state !== 'merged') return;
+    await transaction
+      .update(organizationPublications)
+      .set({
+        rollbackState: 'merged',
+        rollbackPrNumber: updated.prNumber,
+        rollbackPrUrl: updated.prUrl,
+        rollbackRequestedBy: updated.requestedBy,
+        rollbackCompleteness: null,
+        rollbackMergedSha: updated.mergedSha,
+        rollbackMergedAt: updated.mergedAt,
+        updatedAt: new Date(),
+      })
+      .where(eq(organizationPublications.id, updated.publicationId));
+  });
+  return { written, lost };
 }
 
 /** The final remote facts required before a merge can become the audit base. */
@@ -2483,63 +2653,12 @@ async function recordQueueMergedRollback(
     knownVerdict ??
     recordedRollbackVerdict(rollback, merged.mergeCommitSha) ??
     (await rollbackTreeVerdict(publisher, context.repository, rollback, merged.mergeCommitSha));
-  const patch = rollbackVerdictPatch(verdict, merged);
-  // Terminal rollback state and the team-feed projection are one fact: if the
-  // projection write were separate and failed, the rollback would be terminal and
-  // the independent sync would never pick it up again, leaving the feed stale for
-  // good. Both writes therefore share a transaction.
-  //
-  // The write is guarded by the claim itself, in SQL, so the lease cannot be lost
-  // between a read and this update: a tree read can take long enough for a newer
-  // worker to take over. It also refuses to touch a row already merged for this
-  // exact commit, so a late `unknown` can never walk a verified restore back to
-  // `open` while the team feed still says restored.
-  let written = false;
-  let lost = false;
-  await database.transaction(async (transaction) => {
-    // The claim is re-checked inside the transaction: the tree read can take long
-    // enough for a newer worker to take over, and this worker must then write
-    // nothing at all.
-    const [claimed] = await transaction
-      .select({ id: publicationMergeOperations.id })
-      .from(publicationMergeOperations)
-      .where(
-        and(
-          eq(publicationMergeOperations.id, context.operation.id),
-          eq(publicationMergeOperations.leaseToken, context.leaseToken),
-          sql`${publicationMergeOperations.state} not in ('merged', 'failed', 'superseded', 'dequeued')`,
-        ),
-      )
-      .limit(1);
-    if (!claimed) {
-      lost = true;
-      return;
-    }
-    const [updated] = await transaction
-      .update(rollbackRequests)
-      .set(patch)
-      .where(and(rollbackWriteGuard(context), confirmedMergeGuard(merged.mergeCommitSha)))
-      .returning();
-    if (!updated) return;
-    written = true;
-    // The guarded update could not overwrite a row already merged for this commit,
-    // so reaching here with `merged` means this transaction is the one that recorded
-    // the restore and owns the matching team-feed projection.
-    if (patch.state !== 'merged') return;
-    await transaction
-      .update(organizationPublications)
-      .set({
-        rollbackState: 'merged',
-        rollbackPrNumber: updated.prNumber,
-        rollbackPrUrl: updated.prUrl,
-        rollbackRequestedBy: updated.requestedBy,
-        rollbackCompleteness: null,
-        rollbackMergedSha: updated.mergedSha,
-        rollbackMergedAt: updated.mergedAt,
-        updatedAt: new Date(),
-      })
-      .where(eq(organizationPublications.id, updated.publicationId));
-  });
+  const { written, lost } = await writeRollbackVerdict(
+    database,
+    { operation: context.operation, leaseToken: context.leaseToken },
+    merged,
+    verdict,
+  );
   // Report what the row now proves, so a caller holding a stale negative verdict
   // does not act on it after another worker confirmed the same merge. `written` is
   // false when the lease was lost (or the row was already confirmed elsewhere), and
@@ -2766,6 +2885,7 @@ async function verifyAndMerge(
       await recordExternalMerge(database, publication, pull, context.operation, {
         publisher,
         repository,
+        leaseToken: context.leaseToken,
       });
       await failOperation(
         database,
@@ -2969,6 +3089,7 @@ async function verifyAndMerge(
               await recordExternalMerge(database, publication, confirmedDetail, context.operation, {
                 publisher,
                 repository,
+                leaseToken: context.leaseToken,
               });
             } else {
               await database
@@ -3007,6 +3128,7 @@ async function verifyAndMerge(
               await recordExternalMerge(database, publication, final, context.operation, {
                 publisher,
                 repository,
+                leaseToken: context.leaseToken,
               });
             }
             await failOperation(
@@ -3110,6 +3232,7 @@ async function verifyAndMerge(
           await recordExternalMerge(database, publication, after, context.operation, {
             publisher,
             repository,
+            leaseToken: context.leaseToken,
           });
         }
         await failOperation(
@@ -3379,6 +3502,7 @@ async function pollEnqueued(
     await recordExternalMerge(database, publication, facts, context.operation, {
       publisher,
       repository,
+      leaseToken: context.leaseToken,
     });
     await failOperation(
       database,
@@ -3421,59 +3545,6 @@ async function pollEnqueued(
   );
 }
 
-/**
- * Records the real merge of a rollback PR inside the audit transaction. Only here
- * does the original published PR become 「已回滚」: the rollback request's state,
- * its merged SHA and the team-activity projection change together with the merge
- * audit, so a partial write can never claim a rollback that did not happen.
- */
-async function markRollbackMergedInTransaction(
-  transaction: DatabaseTransaction,
-  operation: PublicationMergeOperation,
-  mergedSha: string | null,
-  mergedAt: Date,
-): Promise<boolean> {
-  if (!operation.rollbackRequestId) return false;
-  const [rollback] = await transaction
-    .update(rollbackRequests)
-    .set({
-      state: 'merged',
-      mergedSha,
-      mergedAt,
-      message: null,
-      leaseToken: null,
-      leaseExpiresAt: null,
-      updatedAt: new Date(),
-    })
-    .where(
-      and(
-        eq(rollbackRequests.id, operation.rollbackRequestId),
-        sql`${rollbackRequests.state} <> 'merged'`,
-      ),
-    )
-    .returning();
-  if (!rollback) return false;
-  await transaction
-    .update(organizationPublications)
-    .set({
-      rollbackState: 'merged',
-      rollbackPrNumber: rollback.prNumber,
-      rollbackPrUrl: rollback.prUrl,
-      rollbackRequestedBy: rollback.requestedBy,
-      rollbackCompleteness: null,
-      rollbackMergedSha: mergedSha,
-      rollbackMergedAt: mergedAt,
-      updatedAt: new Date(),
-    })
-    .where(eq(organizationPublications.id, rollback.publicationId));
-  return true;
-}
-
-/**
- * Resolves the pull request an operation actually points at. A task PR reads the
- * published row; a rollback operation (`kind='rollback'`) reads the rollback row's
- * own PR, because that PR — not the original task PR — is what a member merges.
- */
 async function operationTarget(
   database: Database,
   operation: PublicationMergeOperation,

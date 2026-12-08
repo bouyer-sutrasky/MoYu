@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 
 import { eq } from 'drizzle-orm';
 import type { FastifyBaseLogger } from 'fastify';
+import { Client } from 'pg';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 
 import {
@@ -1121,92 +1122,6 @@ function databaseLosingClaimOnShaFill() {
             },
           });
         };
-      }
-      const value = Reflect.get(target, property, receiver);
-      return typeof value === 'function'
-        ? (value as (...args: unknown[]) => unknown).bind(target)
-        : value;
-    },
-  });
-}
-
-/**
- * Wraps the database so that while the rollback verdict transaction is running, a
- * newer worker takes the operation over and records the same merge as confirmed.
- * A late `unknown` from the old worker must not regress that result.
- */
-function databaseSupersededDuringVerdictWrite() {
-  const database = harness.database;
-  let raced = false;
-  const raceOnce = async () => {
-    if (raced) return;
-    raced = true;
-    await database
-      .update(publicationMergeOperations)
-      .set({ leaseToken: randomUUID(), updatedAt: new Date() })
-      .where(eq(publicationMergeOperations.publicationId, harness.publicationId));
-    await database
-      .update(rollbackRequests)
-      .set({
-        state: 'merged',
-        mergedSha: ROLLBACK_MERGED,
-        prState: 'merged',
-        message: null,
-        leaseToken: null,
-        leaseExpiresAt: null,
-        updatedAt: new Date(),
-      })
-      .where(eq(rollbackRequests.publicationId, harness.publicationId));
-    await database
-      .update(organizationPublications)
-      .set({ rollbackState: 'merged', rollbackMergedSha: ROLLBACK_MERGED, updatedAt: new Date() })
-      .where(eq(organizationPublications.id, harness.publicationId));
-  };
-  const defer = (builder: object, race: Promise<void>): object =>
-    new Proxy(builder, {
-      get(target, property, receiver) {
-        if (property === 'returning' || property === 'then') {
-          return (...args: unknown[]) =>
-            race.then(() => {
-              const value = Reflect.get(target, property, receiver) as (
-                ...rest: unknown[]
-              ) => unknown;
-              return value.apply(target, args);
-            });
-        }
-        const value = Reflect.get(target, property, receiver);
-        if (typeof value !== 'function') return value;
-        return (...args: unknown[]) => {
-          const next = (value as (...rest: unknown[]) => object).apply(target, args);
-          return typeof next === 'object' && next !== null ? defer(next, race) : next;
-        };
-      },
-    });
-  return new Proxy(database as object, {
-    get(target, property, receiver) {
-      if (property === 'transaction') {
-        return (callback: (tx: unknown) => Promise<unknown>) =>
-          (
-            target as { transaction: (fn: (tx: unknown) => Promise<unknown>) => Promise<unknown> }
-          ).transaction((tx) => {
-            const wrapped = new Proxy(tx as object, {
-              get(txTarget, txProperty, txReceiver) {
-                if (txProperty === 'update') {
-                  return (table: unknown) => {
-                    const chain = (txTarget as { update: (value: unknown) => unknown }).update(
-                      table,
-                    );
-                    return table === rollbackRequests ? defer(chain as object, raceOnce()) : chain;
-                  };
-                }
-                const value = Reflect.get(txTarget, txProperty, txReceiver);
-                return typeof value === 'function'
-                  ? (value as (...args: unknown[]) => unknown).bind(txTarget)
-                  : value;
-              },
-            });
-            return callback(wrapped);
-          });
       }
       const value = Reflect.get(target, property, receiver);
       return typeof value === 'function'
@@ -3094,41 +3009,9 @@ describe('member-initiated rollback', () => {
     await requestRollbackMerge(adminCookie(), row!.id, row!.prHeadSha!);
     await stageEnqueuedOperation();
 
-    // This worker starts with an unreadable tree, then loses its claim while the
-    // verdict is being written; the newer worker has already recorded the same
-    // merge as confirmed. The late `unknown` must not undo it.
-    harness.publisher.rollbackState = 'merged';
-    harness.publisher.failMergedTreeRead = true;
-    await runMergeWorker(databaseSupersededDuringVerdictWrite() as typeof harness.database);
-
-    const [rollback] = await harness.database
-      .select()
-      .from(rollbackRequests)
-      .where(eq(rollbackRequests.id, row!.id));
-    expect(rollback?.state).toBe('merged');
-    expect(rollback?.mergedSha).toBe(ROLLBACK_MERGED);
-    const [publication] = await harness.database
-      .select()
-      .from(organizationPublications)
-      .where(eq(organizationPublications.id, harness.publicationId));
-    expect(publication?.rollbackState).toBe('merged');
-    expect(publication?.rollbackMergedSha).toBe(ROLLBACK_MERGED);
-    expect(harness.publisher.enqueueCalls).toBe(0);
-    expect(harness.publisher.rollbackMergeCalls).toHaveLength(0);
-  });
-
-  it('stops the audit when the claim is lost during the tree read', async () => {
-    const cookie = harness.cookies.get('Rikkanary') ?? '';
-    await initiate(cookie);
-    await runRollbackWorker();
-    const row = await latestRollback();
-    await requestRollbackMerge(adminCookie(), row!.id, row!.prHeadSha!);
-    await stageEnqueuedOperation();
-
-    // Queue and a complete REST detail agree that the authorised head merged, but
-    // the tree read fails. While it runs, a newer worker takes the operation over and
-    // has not recorded any rollback result yet; the old round must write nothing.
-    harness.publisher.queueEnabled = true;
+    // This worker starts with an unreadable tree. While it waits, a newer worker
+    // takes the operation over and records the same merge as confirmed. The late
+    // `unknown` from the old claim must not undo it.
     harness.publisher.rollbackState = 'merged';
     harness.publisher.failMergedTreeRead = true;
     const stolenLease = randomUUID();
@@ -3143,6 +3026,26 @@ describe('member-initiated rollback', () => {
                 .update(publicationMergeOperations)
                 .set({ leaseToken: stolenLease, updatedAt: new Date() })
                 .where(eq(publicationMergeOperations.publicationId, harness.publicationId));
+              await harness.database
+                .update(rollbackRequests)
+                .set({
+                  state: 'merged',
+                  mergedSha: ROLLBACK_MERGED,
+                  prState: 'merged',
+                  message: null,
+                  leaseToken: null,
+                  leaseExpiresAt: null,
+                  updatedAt: new Date(),
+                })
+                .where(eq(rollbackRequests.id, row!.id));
+              await harness.database
+                .update(organizationPublications)
+                .set({
+                  rollbackState: 'merged',
+                  rollbackMergedSha: ROLLBACK_MERGED,
+                  updatedAt: new Date(),
+                })
+                .where(eq(organizationPublications.id, harness.publicationId));
             }
             return (
               target as { getCommit: (name: string, commit: string) => Promise<unknown> }
@@ -3167,22 +3070,14 @@ describe('member-initiated rollback', () => {
       .select()
       .from(rollbackRequests)
       .where(eq(rollbackRequests.id, row!.id));
-    expect(rollback?.state).toBe('open');
-    expect(rollback?.mergedSha).toBeNull();
+    expect(rollback?.state).toBe('merged');
+    expect(rollback?.mergedSha).toBe(ROLLBACK_MERGED);
     const [publication] = await harness.database
       .select()
       .from(organizationPublications)
       .where(eq(organizationPublications.id, harness.publicationId));
-    expect(publication?.rollbackState).not.toBe('merged');
-    const [operation] = await harness.database
-      .select()
-      .from(publicationMergeOperations)
-      .where(eq(publicationMergeOperations.publicationId, harness.publicationId));
-    expect(operation?.leaseToken).toBe(stolenLease);
-    expect(operation?.state).toBe('enqueued');
-    expect(
-      (operation?.response as { mergeCommitSha?: string | null })?.mergeCommitSha ?? null,
-    ).toBe(ROLLBACK_MERGED);
+    expect(publication?.rollbackState).toBe('merged');
+    expect(publication?.rollbackMergedSha).toBe(ROLLBACK_MERGED);
     expect(harness.publisher.enqueueCalls).toBe(0);
     expect(harness.publisher.rollbackMergeCalls).toHaveLength(0);
   });
@@ -3659,6 +3554,138 @@ describe('member-initiated rollback', () => {
     expect(merged?.state).toBe('merged');
     expect(merged?.mergedSha).toBe(ROLLBACK_MERGED);
     expect(merged?.mergedSha).toBe(ROLLBACK_MERGED);
+  });
+
+  it('does not let a late external rollback merge rewrite a confirmed restore', async () => {
+    const cookie = harness.cookies.get('Rikkanary') ?? '';
+    await initiate(cookie);
+    await runRollbackWorker();
+    const row = await latestRollback();
+    await requestRollbackMerge(adminCookie(), row!.id, row!.prHeadSha!);
+
+    // The worker hits an external merge whose tree read fails. While it waits, a
+    // newer worker confirms the same commit in the rollback row and the team feed,
+    // and takes the operation over. The late `unknown` must not walk it back.
+    harness.publisher.rollbackState = 'merged';
+    harness.publisher.failMergedTreeRead = true;
+    const stolenLease = randomUUID();
+    let raced = false;
+    const publisher = new Proxy(harness.publisher as object, {
+      get(target, property, receiver) {
+        if (property === 'getCommit') {
+          return async (fullName: string, sha: string) => {
+            if (!raced && sha === ROLLBACK_MERGED) {
+              raced = true;
+              await harness.database
+                .update(publicationMergeOperations)
+                .set({ leaseToken: stolenLease, updatedAt: new Date() })
+                .where(eq(publicationMergeOperations.publicationId, harness.publicationId));
+              await harness.database
+                .update(rollbackRequests)
+                .set({
+                  state: 'merged',
+                  mergedSha: ROLLBACK_MERGED,
+                  prState: 'merged',
+                  message: null,
+                  updatedAt: new Date(),
+                })
+                .where(eq(rollbackRequests.id, row!.id));
+              await harness.database
+                .update(organizationPublications)
+                .set({
+                  rollbackState: 'merged',
+                  rollbackMergedSha: ROLLBACK_MERGED,
+                  updatedAt: new Date(),
+                })
+                .where(eq(organizationPublications.id, harness.publicationId));
+            }
+            return (
+              target as { getCommit: (name: string, commit: string) => Promise<unknown> }
+            ).getCommit(fullName, sha);
+          };
+        }
+        const value = Reflect.get(target, property, receiver);
+        return typeof value === 'function' ? value.bind(target) : value;
+      },
+    });
+    // The queue reports the PR open for this head, so verifyAndMerge reaches the
+    // branch that records an external merge of a different head.
+    harness.publisher.queueEnabled = false;
+    harness.publisher.queueStateOverride = 'open';
+    harness.publisher.detailHeadOverride = '8'.repeat(40);
+    await processPublicationMergeOperations(
+      {
+        config: harness.config,
+        database: harness.database,
+        publisher: publisher as typeof harness.publisher,
+      },
+      logger,
+    );
+    expect(raced).toBe(true);
+
+    const [rollback] = await harness.database
+      .select()
+      .from(rollbackRequests)
+      .where(eq(rollbackRequests.id, row!.id));
+    expect(rollback?.state).toBe('merged');
+    expect(rollback?.mergedSha).toBe(ROLLBACK_MERGED);
+    const [publication] = await harness.database
+      .select()
+      .from(organizationPublications)
+      .where(eq(organizationPublications.id, harness.publicationId));
+    expect(publication?.rollbackState).toBe('merged');
+    expect(publication?.rollbackMergedSha).toBe(ROLLBACK_MERGED);
+    expect(harness.publisher.enqueueCalls).toBe(0);
+    expect(harness.publisher.rollbackMergeCalls).toHaveLength(0);
+  });
+
+  it('serializes a lease transfer with the rollback result write', async () => {
+    const cookie = harness.cookies.get('Rikkanary') ?? '';
+    await initiate(cookie);
+    await runRollbackWorker();
+    const row = await latestRollback();
+    await requestRollbackMerge(adminCookie(), row!.id, row!.prHeadSha!);
+    await stageEnqueuedOperation();
+    harness.publisher.rollbackState = 'merged';
+
+    // A second connection holds the operation row, so the worker's locked read must
+    // wait. The lease is transferred and committed while it waits; the worker then
+    // has to observe the new claim and write nothing.
+    const blocker = new Client({ connectionString: testDatabase.url });
+    await blocker.connect();
+    const [before] = await harness.database
+      .select({ id: publicationMergeOperations.id })
+      .from(publicationMergeOperations)
+      .where(eq(publicationMergeOperations.publicationId, harness.publicationId));
+    try {
+      await blocker.query('BEGIN');
+      await blocker.query('SELECT id FROM publication_merge_operations WHERE id = $1 FOR UPDATE', [
+        before!.id,
+      ]);
+      const pending = runMergeWorker();
+      await new Promise((resolve) => setTimeout(resolve, 300));
+      await blocker.query(
+        'UPDATE publication_merge_operations SET lease_token = gen_random_uuid(), last_checked_at = now(), updated_at = now() WHERE id = $1',
+        [before!.id],
+      );
+      await blocker.query('COMMIT');
+      await pending;
+    } finally {
+      await blocker.end();
+    }
+
+    const [rollback] = await harness.database
+      .select()
+      .from(rollbackRequests)
+      .where(eq(rollbackRequests.id, row!.id));
+    expect(rollback?.state).not.toBe('merged');
+    const [publication] = await harness.database
+      .select()
+      .from(organizationPublications)
+      .where(eq(organizationPublications.id, harness.publicationId));
+    expect(publication?.rollbackState).not.toBe('merged');
+    expect(harness.publisher.enqueueCalls).toBe(0);
+    expect(harness.publisher.rollbackMergeCalls).toHaveLength(0);
   });
 
   it('does not mark a rollback merged when the real merge landed another tree', async () => {
