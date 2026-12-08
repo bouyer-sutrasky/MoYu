@@ -148,14 +148,15 @@ async function approvals(taskId) {
   return response.body.data.approvals;
 }
 
-async function command(taskId, action, extra = {}) {
+async function command(taskId, action, extra = {}, clientCommandId = null) {
   const task = await taskRow(taskId);
+  const commandId = clientCommandId ?? `${action}-${randomUUID()}`;
   const response = await api('POST', `/api/v1/tasks/${taskId}/${action}`, {
     expectedVersion: Number(task.version),
-    clientCommandId: `${action}-${randomUUID()}`,
+    clientCommandId: commandId,
     ...extra,
   });
-  return { status: response.status, body: response.body, task };
+  return { status: response.status, body: response.body, task, clientCommandId: commandId };
 }
 
 async function message(conversationId, text) {
@@ -266,9 +267,14 @@ async function main() {
     status: approved.status,
     operation: approved.body?.data?.operation?.kind,
   });
-  await waitFor('the approval decision to reach the runtime', async () => {
+  // The runtime event marks the request approved; the platform's audit fields are
+  // written when the operation settles, so wait for them rather than the state alone.
+  await waitFor('the approval decision with its audit to be recorded', async () => {
     const rows = await approvals(first.taskId);
-    return rows.find((row) => row.id === pending.id && row.state === 'approved') ?? false;
+    return (
+      rows.find((row) => row.id === pending.id && row.state === 'approved' && row.decidedBy) ??
+      false
+    );
   });
   const decided = (await approvals(first.taskId)).find((row) => row.id === pending.id);
   record('approvalDecided', {
@@ -286,6 +292,27 @@ async function main() {
     );
   });
   record('runtimeAfterApproval', await ticket(firstTicket));
+  // A browser retry after settlement must replay the original operation, not 409 on the decided request.
+  const replayResponse = await api(
+    'POST',
+    `/api/v1/tasks/${first.taskId}/approvals/${pending.id}`,
+    {
+      expectedVersion: approved.task.version,
+      clientCommandId: approved.clientCommandId,
+      decision: 'approved',
+      note: 'Looks safe; merge it.',
+    },
+  );
+  record('approvalReplayAfterSettlement', {
+    status: replayResponse.status,
+    sameOperation: replayResponse.body?.data?.operation?.id === approved.body?.data?.operation?.id,
+  });
+  if (
+    replayResponse.status !== 200 ||
+    replayResponse.body?.data?.operation?.id !== approved.body?.data?.operation?.id
+  ) {
+    fail('a settled approval did not replay idempotently');
+  }
 
   // 3. A follow-up continues the same runtime Ticket.
   const followUp = await message(
@@ -315,9 +342,9 @@ async function main() {
     status: complete.status,
     operation: complete.body?.data?.operation?.kind,
   });
-  await waitFor('the task to become completed', async () => {
+  await waitFor('the task to become completed with its confirmation audit', async () => {
     const task = await taskRow(first.taskId);
-    return task.state === 'completed' ? task : false;
+    return task.state === 'completed' && task.confirmedBy ? task : false;
   });
   const completed = await taskRow(first.taskId);
   const runtimeCompleted = await ticket(firstTicket);
@@ -384,9 +411,13 @@ async function main() {
     status: rejected.status,
     operation: rejected.body?.data?.operation?.kind,
   });
-  await waitFor('the rejection to be recorded', async () => {
+  await waitFor('the rejection with its audit to be recorded', async () => {
     const rows = await approvals(second.taskId);
-    return rows.find((row) => row.id === rejectPending.id && row.state === 'rejected') ?? false;
+    return (
+      rows.find(
+        (row) => row.id === rejectPending.id && row.state === 'rejected' && row.decidedBy,
+      ) ?? false
+    );
   });
   const rejectRow = (await approvals(second.taskId)).find((row) => row.id === rejectPending.id);
   const secondTask = await taskRow(second.taskId);

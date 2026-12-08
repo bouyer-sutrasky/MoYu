@@ -650,6 +650,25 @@ describe('M4 task commands', () => {
       .update(taskApprovals)
       .set({ state: 'approved', decidedAt: new Date(), decidedBy: harness.ownerId })
       .where(eq(taskApprovals.id, approval!.id));
+
+    // After settlement, the same clientCommandId and payload still replays the
+    // original operation instead of failing on the now-decided request.
+    const replayAfterSettlement = await harness.app.inject({
+      method: 'POST',
+      url: `/api/v1/tasks/${task.id}/approvals/${approval!.id}`,
+      ...authCookie(harness),
+      payload: {
+        expectedVersion: task.version,
+        clientCommandId,
+        decision: 'approved',
+        note: 'Looks safe',
+      },
+    });
+    expect(replayAfterSettlement.statusCode).toBe(200);
+    expect(
+      taskApprovalDecisionDataSchema.parse(envelope(replayAfterSettlement.json())).operation.id,
+    ).toBe(decided.operation.id);
+
     const afterDecision = await harness.app.inject({
       method: 'POST',
       url: `/api/v1/tasks/${task.id}/approvals/${approval!.id}`,

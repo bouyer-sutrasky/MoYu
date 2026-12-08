@@ -20,8 +20,9 @@ import { createTestDatabase, type TestDatabase } from './helpers';
 const TOKEN = 'm4-test-bridge-token-0123456789';
 
 interface OperationCall {
-  kind: 'pause' | 'resume' | 'start' | 'retry';
+  kind: 'pause' | 'resume' | 'start' | 'retry' | 'complete' | 'reopen' | 'approval';
   ticketId: string;
+  approvalId?: string;
   body: Record<string, unknown>;
 }
 
@@ -80,13 +81,18 @@ async function startFakeBridge(): Promise<FakeBridge> {
       parts[2] === 'tickets'
     ) {
       const ticketId = decodeURIComponent(parts[3] ?? '');
-      const kind = parts[4] as OperationCall['kind'] | undefined;
-      if (!kind || !['pause', 'resume', 'start', 'retry'].includes(kind)) {
+      const approvalRoute = parts[4] === 'approvals';
+      const kind = (approvalRoute ? 'approval' : parts[4]) as OperationCall['kind'] | undefined;
+      if (
+        !kind ||
+        !['pause', 'resume', 'start', 'retry', 'complete', 'reopen', 'approval'].includes(kind)
+      ) {
         send(404, { error: { code: 'not_found', message: 'route not found' } });
         return;
       }
+      const approvalId = approvalRoute ? decodeURIComponent(parts[5] ?? '') : undefined;
       const body = (await readBody(request)) as Record<string, unknown>;
-      state.calls.push({ kind, ticketId, body });
+      state.calls.push({ kind, ticketId, ...(approvalId ? { approvalId } : {}), body });
       if (state.refuse?.kind === kind) {
         send(409, { error: { code: state.refuse.code, message: state.refuse.message } });
         return;
@@ -296,14 +302,38 @@ describe('M4 task operations, reconciliation and GitHub import on real PostgreSQ
 
   async function insertOperation(
     seed: Seed,
-    kind: 'start' | 'pause' | 'resume' | 'retry',
+    kind: 'start' | 'pause' | 'resume' | 'retry' | 'complete' | 'reopen' | 'approval',
     clientCommandId: string,
+    evidence: Record<string, unknown> = {},
+    requestedBy: string | null = null,
   ): Promise<string> {
     const result = await testDatabase.pool.query<{ id: string }>(
-      `insert into task_operations (task_id, repository_id, kind, client_command_id, request_fingerprint)
-       values ($1, $2, $3, $4, 'fingerprint') returning id`,
-      [seed.taskId, seed.repository.id, kind, clientCommandId],
+      `insert into task_operations
+         (task_id, repository_id, kind, client_command_id, request_fingerprint, evidence, requested_by)
+       values ($1, $2, $3, $4, 'fingerprint', $5::jsonb, $6) returning id`,
+      [
+        seed.taskId,
+        seed.repository.id,
+        kind,
+        clientCommandId,
+        JSON.stringify(evidence),
+        requestedBy,
+      ],
     );
+    return result.rows[0]!.id;
+  }
+
+  async function insertApproval(seed: Seed, runtimeApprovalId: string) {
+    const result = await testDatabase.pool.query<{ id: string }>(
+      `insert into task_approvals
+         (task_id, repository_id, approval_id, action, state, requested_at)
+       values ($1, $2, $3, 'merge pull request #7', 'pending', now())
+       returning id`,
+      [seed.taskId, seed.repository.id, runtimeApprovalId],
+    );
+    await testDatabase.pool.query(`update task_links set pending_approvals = 1 where id = $1`, [
+      seed.taskId,
+    ]);
     return result.rows[0]!.id;
   }
 
@@ -2363,5 +2393,124 @@ describe('M4 task operations, reconciliation and GitHub import on real PostgreSQ
     const task = await readTask(fixture.taskId);
     expect(task.state).toBe('blocked');
     expect(task.stopEvidence).toMatchObject({ nextStep: 'recheck-stop', launch: 'timed-out' });
+  }, 30_000);
+  it('keeps approval parameters through lease waiting and audits the decision after it runs', async () => {
+    const fixture = await seed({ state: 'awaiting_review' });
+    await insertApproval(fixture, 'runtime-approval-lease');
+    const operationId = await insertOperation(
+      fixture,
+      'approval',
+      `approval-lease-${Date.now()}`,
+      { approvalId: 'runtime-approval-lease', decision: 'approved', note: 'Looks safe' },
+      fixture.ownerId,
+    );
+    const held = await testDatabase.pool.query<{ id: string }>(
+      `insert into runtime_leases (repository_id, holder_id, expires_at)
+       values ($1, 'dispatcher:other', now() + interval '10 minutes') returning id`,
+      [fixture.repository.id],
+    );
+    const logger = createConsoleLogger('test');
+
+    // No execution slot: the operation stays queued and keeps its command evidence.
+    await operationsOnce(testDatabase.pool, config, fixture.repository, client, logger);
+    expect(fakeBridge.calls).toHaveLength(0);
+    const waiting = await testDatabase.pool.query(
+      `select evidence from task_operations where id = $1`,
+      [operationId],
+    );
+    expect(waiting.rows[0]?.evidence).toMatchObject({
+      approvalId: 'runtime-approval-lease',
+      decision: 'approved',
+      note: 'Looks safe',
+      waitingFor: 'execution_slot',
+    });
+
+    // The slot frees; the same operation is sent with its original parameters.
+    await testDatabase.pool.query(`update runtime_leases set state = 'released' where id = $1`, [
+      held.rows[0]!.id,
+    ]);
+    fakeBridge.operationState = 'succeeded';
+    fakeBridge.operationEvidence = {
+      approval: { id: 'runtime-approval-lease', state: 'approved' },
+    };
+    await makeOperationsDue();
+    await operationsOnce(testDatabase.pool, config, fixture.repository, client, logger);
+    expect(fakeBridge.calls.at(-1)).toMatchObject({
+      kind: 'approval',
+      ticketId: fixture.ticketId,
+      approvalId: 'runtime-approval-lease',
+      body: { decision: 'approved', note: 'Looks safe' },
+    });
+    await makeOperationsDue();
+    await operationsOnce(testDatabase.pool, config, fixture.repository, client, logger);
+    const approval = await testDatabase.pool.query(
+      `select state, decided_by as "decidedBy", decision_note as "decisionNote",
+              decision_operation_id as "decisionOperationId"
+         from task_approvals where task_id = $1`,
+      [fixture.taskId],
+    );
+    expect(approval.rows[0]).toMatchObject({
+      state: 'approved',
+      decidedBy: fixture.ownerId,
+      decisionNote: 'Looks safe',
+      decisionOperationId: operationId,
+    });
+    const settled = await testDatabase.pool.query(
+      `select state from task_operations where id = $1`,
+      [operationId],
+    );
+    expect(settled.rows[0]?.state).toBe('succeeded');
+    fakeBridge.operationEvidence = {};
+  }, 30_000);
+
+  it('keeps approval parameters through a non-terminal poll and then settles the audit', async () => {
+    const fixture = await seed({ state: 'awaiting_review' });
+    await insertApproval(fixture, 'runtime-approval-poll');
+    const operationId = await insertOperation(
+      fixture,
+      'approval',
+      `approval-poll-${Date.now()}`,
+      { approvalId: 'runtime-approval-poll', decision: 'rejected', note: 'Keep it' },
+      fixture.ownerId,
+    );
+    const logger = createConsoleLogger('test');
+    fakeBridge.operationState = 'running';
+    fakeBridge.operationEvidence = {};
+    await operationsOnce(testDatabase.pool, config, fixture.repository, client, logger);
+
+    await makeOperationsDue();
+    await operationsOnce(testDatabase.pool, config, fixture.repository, client, logger);
+    const polling = await testDatabase.pool.query(
+      `select state, evidence from task_operations where id = $1`,
+      [operationId],
+    );
+    expect(polling.rows[0]?.state).toBe('running');
+    expect(polling.rows[0]?.evidence).toMatchObject({
+      approvalId: 'runtime-approval-poll',
+      decision: 'rejected',
+      note: 'Keep it',
+      runtimeState: 'running',
+    });
+
+    fakeBridge.operationState = 'succeeded';
+    fakeBridge.operationEvidence = {
+      approval: { id: 'runtime-approval-poll', state: 'rejected' },
+    };
+    await makeOperationsDue();
+    await operationsOnce(testDatabase.pool, config, fixture.repository, client, logger);
+    const approval = await testDatabase.pool.query(
+      `select state, decided_by as "decidedBy", decision_note as "decisionNote",
+              decision_operation_id as "decisionOperationId"
+         from task_approvals where task_id = $1`,
+      [fixture.taskId],
+    );
+    expect(approval.rows[0]).toMatchObject({
+      state: 'rejected',
+      decidedBy: fixture.ownerId,
+      decisionNote: 'Keep it',
+      decisionOperationId: operationId,
+    });
+    fakeBridge.operationState = 'succeeded';
+    fakeBridge.operationEvidence = {};
   }, 30_000);
 });

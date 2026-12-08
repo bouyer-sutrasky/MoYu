@@ -266,7 +266,7 @@ index 67be894..fb2aced 100644
  /** One operation record as stored; every transition appends the whole record again. */
  export interface BridgeOperation {
 diff --git a/src/app/tools/executor.ts b/src/app/tools/executor.ts
-index b1a6099..2139f7e 100644
+index b1a6099..85d4c2a 100644
 --- a/src/app/tools/executor.ts
 +++ b/src/app/tools/executor.ts
 @@ -11,7 +11,7 @@ import type { Sessions } from '../sessions.ts'
@@ -278,7 +278,7 @@ index b1a6099..2139f7e 100644
    readonly store: Pick<Store, 'tickets' | 'replyStatus' | 'atomic'>
    readonly sessions: Pick<Sessions, 'relay' | 'notify'>
    readonly resources: ResourceHost
-@@ -71,6 +71,21 @@ export function executorTools(host: ExecutorToolsHost, ticket: Ticket): Tool[] {
+@@ -71,6 +71,20 @@ export function executorTools(host: ExecutorToolsHost, ticket: Ticket): Tool[] {
        }).strict(),
        execute: async args => ({ trigger_id: args.trigger_id, queued: host.engine.handback(ticketId, args.trigger_id, args.reason) }),
      }),
@@ -291,9 +291,8 @@ index b1a6099..2139f7e 100644
 +        request_id: z.string().trim().min(1).max(200).optional().describe('A stable id for this request; a retried call with the same id reuses the recorded request.'),
 +      }).strict(),
 +      execute: async args => {
-+        const updated = host.engine.requestApproval(ticketId, args.action, args.details, args.request_id)
-+        const approval = [...updated.approvals ?? []].reverse().find(item => item.state === 'pending')
-+        return { approval_id: approval?.id ?? null, state: approval?.state ?? 'pending',
++        const { approval } = host.engine.requestApproval(ticketId, args.action, args.details, args.request_id)
++        return { approval_id: approval.id, state: approval.state,
 +          instruction: 'Do not perform the action until the owner decides. Report the current state with orchestrator_report; the decision arrives as a new message.' }
 +      },
 +    }) as Tool],
@@ -360,9 +359,18 @@ index bfb76d8..6946fc9 100644
    }
    /** The ticket, while it is open and `assignmentId` runs it. */
 diff --git a/src/core/engine.ts b/src/core/engine.ts
-index fd5f184..941f573 100644
+index fd5f184..e184015 100644
 --- a/src/core/engine.ts
 +++ b/src/core/engine.ts
+@@ -1,7 +1,7 @@
+ /** The domain Engine: the single entry point of the core, and the role interfaces its callers receive. */
+ import { UserError } from './errors.ts'
+ import { isoTime, liveTicket } from './model.ts'
+-import type { ChannelRef, Decision, PolicyEffect, ThreadRef, Ticket, Trigger } from './model.ts'
++import type { ChannelRef, Decision, PolicyEffect, ThreadRef, Ticket, TicketApproval, Trigger } from './model.ts'
+ import type { Candidate, Repositories } from './ports.ts'
+ import type { EngineOptions } from './part.ts'
+ import { Assignments, type WorkerReport } from './assignments.ts'
 @@ -211,6 +211,37 @@ export class Engine {
    admitTicket(ticketId: string, admission: { leaseId: string; fencingToken: string }, assignmentId?: string): Ticket {
      return this.repo.atomic(() => this.tickets.admit(ticketId, admission, assignmentId))
@@ -386,7 +394,7 @@ index fd5f184..941f573 100644
 +   * platform; it does not execute anything by itself.
 +   * @throws UserError when the ticket is unknown or ended, or the action is empty.
 +   */
-+  requestApproval(ticketId: string, action: string, details?: string, requestId?: string): Ticket {
++  requestApproval(ticketId: string, action: string, details?: string, requestId?: string): { ticket: Ticket; approval: TicketApproval } {
 +    return this.repo.atomic(() => this.tickets.requestApproval(ticketId, action, details, requestId))
 +  }
 +  /**
@@ -536,7 +544,7 @@ index 3b1e438..993876f 100644
    'assignment.ended': { ticketId: string; assignmentId: string; reason: string }
    'thread.subscribed': { threadKey: string; ticketId: string }
 diff --git a/src/core/tickets.ts b/src/core/tickets.ts
-index b7b2b9c..6ecc37b 100644
+index b7b2b9c..9c58bcd 100644
 --- a/src/core/tickets.ts
 +++ b/src/core/tickets.ts
 @@ -2,8 +2,8 @@
@@ -580,7 +588,7 @@ index b7b2b9c..6ecc37b 100644
        ...spec ? { model: spec.model, modelSource: spec.modelSource, base: { repository: spec.repository, branch: spec.baseBranch, commit: spec.baseCommit }, mode: spec.mode } : {} }
      // A workspace Trigger carries the platform admission it was delivered under. A GitHub Trigger is created by the
      // runtime itself, so its worker must wait until the platform admits it; no assignment is created before that.
-@@ -196,6 +209,123 @@ export class Tickets extends EnginePart {
+@@ -196,6 +209,124 @@ export class Tickets extends EnginePart {
      this.end(ticketId, 'human', 'stopped', this.now(), reason)
      return this.require(ticketId)
    }
@@ -637,7 +645,7 @@ index b7b2b9c..6ecc37b 100644
 +   * request gets a new id and is shown as a second item. The request does not run anything by itself.
 +   * @throws UserError when the ticket is unknown or has ended, or the action is empty.
 +   */
-+  requestApproval(ticketId: string, action: string, details?: string, requestId?: string): Ticket {
++  requestApproval(ticketId: string, action: string, details?: string, requestId?: string): { ticket: Ticket; approval: TicketApproval } {
 +    const ticket = this.require(ticketId)
 +    if (!liveTicket(ticket)) throw new UserError('ticketEnded')
 +    const text = action.trim()
@@ -646,7 +654,8 @@ index b7b2b9c..6ecc37b 100644
 +    const existing = requestId
 +      ? (ticket.approvals ?? []).find(approval => approval.id === key('approval', ticket.id, requestId))
 +      : undefined
-+    if (existing) return ticket
++    // A retried call must return the request it made or reused, not another pending item.
++    if (existing) return { ticket, approval: existing }
 +    const approval: TicketApproval = {
 +      id: requestId ? key('approval', ticket.id, requestId) : key('approval', ticket.id, text, String(ticket.approvals?.length ?? 0), at),
 +      action: text,
@@ -659,7 +668,7 @@ index b7b2b9c..6ecc37b 100644
 +    ticket.updatedAt = at
 +    this.repo.tickets.save(ticket)
 +    this.emit('ticket.approval_requested', { ticketId, approval })
-+    return ticket
++    return { ticket, approval }
 +  }
 +  /**
 +   * Record the owner's decision on a pending approval request and hand the decision to the worker as an Input, so the action
@@ -704,7 +713,7 @@ index b7b2b9c..6ecc37b 100644
    /**
     * A person's recoverable stop: keep the ticket open with its Inputs, undelivered messages, attention, worktree, and pull
     * request, end the Assignment that runs, and ask the Executor to stop the worker and record its evidence. Idempotent while
-@@ -438,6 +568,22 @@ export class Tickets extends EnginePart {
+@@ -438,6 +569,22 @@ export class Tickets extends EnginePart {
        this.options.executor.deliver(ticket, running)
      } else if (latest?.state === 'pending' && !waitsForPerson(ticket) && admitted) this.options.executor.start(ticket, latest)
    }
@@ -727,7 +736,7 @@ index b7b2b9c..6ecc37b 100644
    /**
     * Resume an ended ticket under its unchanged Mandate when a person's message on one of its Threads waits for it: no Eval
     * and no Decision, since nothing new is authorized. One whose Mandate the current Policy no longer holds stays ended and
-@@ -455,9 +601,9 @@ export class Tickets extends EnginePart {
+@@ -455,9 +602,9 @@ export class Tickets extends EnginePart {
      if (first?.kind !== 'trigger') return
      const at = this.now()
      delete ticket.ended; ticket.updatedAt = at
@@ -949,7 +958,7 @@ index f3d4018..a84289b 100644
    expect([...toolsOf('orchestrator').keys()]).toEqual(expect.arrayContaining(['orchestrator_route', 'orchestrator_eval_decide', 'orchestrator_reply']))
    // The one routing tool takes the place of four.
 diff --git a/tests/pause.spec.ts b/tests/pause.spec.ts
-index c5cc29e..11824db 100644
+index c5cc29e..dbe4997 100644
 --- a/tests/pause.spec.ts
 +++ b/tests/pause.spec.ts
 @@ -3,6 +3,7 @@ import { Context } from '@deepseek-ai/cordis'
@@ -960,7 +969,7 @@ index c5cc29e..11824db 100644
  import { projectTicketState } from '../src/app/bridge.ts'
  import { SettingsSchema } from '../src/policy.ts'
  import { TEST_ADMISSION } from './fixtures/admission.ts'
-@@ -72,11 +73,47 @@ describe('a discussion plan', () => {
+@@ -72,11 +73,52 @@ describe('a discussion plan', () => {
      expect(started.planRevision).toBe(1)
    })
  
@@ -998,10 +1007,15 @@ index c5cc29e..11824db 100644
 +    const accepted = h.accept('execute')
 +    h.engine.report(accepted.id, { state: 'ready', summary: 'Needs permission' })
 +    const asked = h.engine.requestApproval(accepted.id, 'merge PR #7', 'Squash merge into main', 'req-1')
-+    const approval = asked.approvals?.at(-1)!
++    const approval = asked.approval
 +    expect(approval).toMatchObject({ action: 'merge PR #7', state: 'pending', details: 'Squash merge into main' })
 +    // A retried tool call with the same request id is idempotent.
-+    expect(h.engine.requestApproval(accepted.id, 'merge PR #7', 'Squash merge into main', 'req-1').approvals).toHaveLength(1)
++    expect(h.engine.requestApproval(accepted.id, 'merge PR #7', 'Squash merge into main', 'req-1').ticket.approvals).toHaveLength(1)
++    // With two pending requests, retrying the first returns the first, not the last.
++    const other = h.engine.requestApproval(accepted.id, 'delete the branch', undefined, 'req-2').approval
++    const retried = h.engine.requestApproval(accepted.id, 'merge PR #7', 'Squash merge into main', 'req-1').approval
++    expect(retried.id).toBe(approval.id)
++    expect(retried.id).not.toBe(other.id)
 +    expect(() => h.engine.completeTicket(accepted.id)).toThrow(UserError)
 +    const decided = h.engine.decideApproval(accepted.id, approval.id, 'approved', 'Looks safe', 'op-1', TEST_ADMISSION)
 +    expect(decided.approvals?.find(item => item.id === approval.id)).toMatchObject({ state: 'approved', note: 'Looks safe', operationId: 'op-1' })
@@ -1010,3 +1024,23 @@ index c5cc29e..11824db 100644
    })
  })
  
+diff --git a/tests/runtime.spec.ts b/tests/runtime.spec.ts
+index 00f7b2a..47b03d8 100644
+--- a/tests/runtime.spec.ts
++++ b/tests/runtime.spec.ts
+@@ -371,6 +371,15 @@ it('shows a message that carries JSON, with or without a label, as its label and
+   expect(readable('label: {not json}')).toBe('label: {not json}')
+ })
+ 
++it('returns the approval this call created or reused when another request is pending', async () => {
++  const { sessionId } = await acceptedTicket()
++  const first = await runTool(sessionId, 'orchestrator_request_approval', { action: 'merge pull request #7', request_id: 'req-a' })
++  const second = await runTool(sessionId, 'orchestrator_request_approval', { action: 'delete the branch', request_id: 'req-b' })
++  const retried = await runTool(sessionId, 'orchestrator_request_approval', { action: 'merge pull request #7', request_id: 'req-a' })
++  expect(retried.approval_id).toBe(first.approval_id)
++  expect(second.approval_id).not.toBe(first.approval_id)
++})
++
+ it('ends a ticket on ready when no PR is bound', async () => {
+   const { ticket, sessionId } = await acceptedTicket()
+   await runTool(sessionId, 'orchestrator_report', { state: 'ready', summary: 'done locally' })

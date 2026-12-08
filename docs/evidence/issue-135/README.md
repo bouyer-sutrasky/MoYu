@@ -9,10 +9,10 @@ API，不是 mock 页面或静态状态。
 
 ## After 运行
 
-- 证据目录：`run-20261208T090356Z/`
+- 证据目录：`run-20261208T110900Z/`
 - 平台 revision：`27343fe`（本分支）
-- 运行时：`/root/src/upstream/m5b-review-build2`，入口 `lib/index.js` SHA-256
-  `bfaf5dd344e381ac68574c4fb86b6c06a66799b2e7bd9fdba40ebbb0a5d8f88c`
+- 运行时：`/root/src/upstream/m5b-review-final3`，入口 `lib/index.js` SHA-256
+  `a3441f42437a0a1ce1403caf9c9d682a5077a8f1d830e0af7f261dee47fa6c3b`
 - 数据库：隔离 PostgreSQL 55435 的 `m5b_matrix`
 - Provider：`scripts/m5b/local-provider.mjs`，控制文件 `worker-approval.json` /
   `worker-report.json`
@@ -22,9 +22,9 @@ API，不是 mock 页面或静态状态。
 # 构建平台与补丁运行时
 pnpm install --frozen-lockfile && pnpm build
 UPSTREAM_SRC=/root/dsh-superagent bash integrations/superagent/build-patched.sh \
-  /root/dsh-superagent /root/src/upstream/m5b-review-build2
+  /root/dsh-superagent /root/src/upstream/m5b-review-final3
 # 隔离栈（不要用生产 4310/3082/55432）
-M5B_MATRIX_UPSTREAM_BUILD=/root/src/upstream/m5b-review-build2 \
+M5B_MATRIX_UPSTREAM_BUILD=/root/src/upstream/m5b-review-final3 \
 M5B_MATRIX_PG_PORT=55435 bash scripts/m5b/matrix/stack.sh up
 M5B_MATRIX_PG_PORT=55435 node scripts/e2e-issue-135.mjs
 ```
@@ -38,7 +38,8 @@ M5B_MATRIX_PG_PORT=55435 node scripts/e2e-issue-135.mjs
 | 标记完成进入终态 | `completed.state=completed`，runtime `ended={by:'human',outcome:'completed'}`，`confirmedBy/confirmedAt` 已写入 |
 | 重新打开保留历史并继续 | `reopened.sameTicket=true`、`reopenCount=1`、runtime `ended:null`、reopen 后的指令被读取 |
 | 待审批来自真实运行时 | `approvalRequested.runtimeEvidence` 是 runtime Ticket 上的真实 approval；snapshot 同时含该 pending 项 |
-| 批准/驳回留审计 | 批准行 `decidedBy=04f8…`、`decisionOperationId=3b6a…`；驳回行同样有账号、备注和 runtime `operationId` |
+| 批准/驳回留审计 | 批准行 `decidedBy=b8e9…`、`decisionOperationId=f3d2…`；驳回行同样有账号、备注和 runtime `operationId` |
+| 结算后幂等重放 | `approvalReplayAfterSettlement={status:200,sameOperation:true}`：相同 `clientCommandId` 与 payload 返回原操作 |
 | 状态流转/权限/失败/重复 | API 集成测试（owner-only 404、pending 409、merged 409、重复命令 200/409）、Bridge 契约测试（complete/reopen/approval 的 202/404/409 与幂等）、DB 迁移与回滚测试 |
 
 ## Before / After 截图
@@ -50,10 +51,10 @@ Before 来自 `main` `db558b7` 的真实构建与真实 Runtime；`before-checks
 
 | 场景 | Before | After |
 | --- | --- | --- |
-| 桌面浅色会话 | `run-20261208T090356Z/before-conversation-completed-desktop-light.png` | `run-20261208T090356Z/after-menu-reviewed-desktop-light.png` |
-| 桌面深色会话 | `run-20261208T090356Z/before-conversation-completed-desktop-dark.png` | `run-20261208T090356Z/after-menu-reviewed-desktop-dark.png` |
-| 手机浅色会话 | `run-20261208T090356Z/before-conversation-completed-mobile-light.png` | `run-20261208T090356Z/after-menu-reviewed-mobile-light.png` |
-| 手机深色会话 | `run-20261208T090356Z/before-conversation-completed-mobile-dark.png` | `run-20261208T090356Z/after-menu-reviewed-mobile-dark.png` |
+| 桌面浅色会话 | `run-20261208T110900Z/before-conversation-completed-desktop-light.png` | `run-20261208T110900Z/after-menu-reviewed-desktop-light.png` |
+| 桌面深色会话 | `run-20261208T110900Z/before-conversation-completed-desktop-dark.png` | `run-20261208T110900Z/after-menu-reviewed-desktop-dark.png` |
+| 手机浅色会话 | `run-20261208T110900Z/before-conversation-completed-mobile-light.png` | `run-20261208T110900Z/after-menu-reviewed-mobile-light.png` |
+| 手机深色会话 | `run-20261208T110900Z/before-conversation-completed-mobile-dark.png` | `run-20261208T110900Z/after-menu-reviewed-mobile-dark.png` |
 | 待审批菜单 / 对话框 | 旧版无审批入口 | `after-menu-pending-*.png`、`after-approval-dialog-*.png` |
 | 已完成菜单（重新打开） | 旧版无菜单 | `after-menu-completed-*.png` |
 
@@ -77,6 +78,7 @@ After 的 Before/After 不是同一任务实例，因为旧版在 ready 后立�
 - 模型是回环确定性 provider，不是生产 provider；本证据覆盖运行时生命周期、投递、
   审批通道、状态投影、权限与审计，不覆盖真实模型质量。
 - 未部署生产环境；生产仍由所有者审阅 PR 后发布。
+- 复审 P2 返修：dispatcher 的状态更新改为合并 `evidence`（租约等待、非终态轮询不丢审批参数），并有两条真实 PostgreSQL 回归；审批结算后原样重试返回原操作（API 与矩阵验证各一条）；`orchestrator_request_approval` 返回本次创建或复用的审批，多条待审批时不再返回最后一条。
 - 上游运行时测试中 `tests/model-surface.spec.ts` 的 `worker input recovery` 与
   `tests/runtime-concurrency.spec.ts` / `tests/runtime.spec.ts` 的若干重启/环境用例在
   `main` 基线同样失败（已用基线树复跑确认），与 #135 改动无关；本分支新增的

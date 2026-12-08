@@ -435,7 +435,12 @@ async function runApprovalDecision(
   if (!approval) {
     throw ApiProblem.notFound('Approval request not found');
   }
-  if (approval.state !== 'pending') {
+  // A settled decision must be replayable by the same clientCommandId with the
+  // same payload: the dispatcher may have completed it while the browser was
+  // retrying. Let the shared command path compare the original fingerprint
+  // first; only a genuinely new decision is limited to a pending request.
+  const existing = await findOperation(database, taskId, input.clientCommandId);
+  if (!existing && approval.state !== 'pending') {
     throw ApiProblem.conflict(
       `The approval request was already ${approval.state === 'cancelled' ? 'cancelled' : approval.state}`,
     );

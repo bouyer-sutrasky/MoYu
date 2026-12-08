@@ -145,7 +145,9 @@ async function storeOperationEvidence(
     `update task_operations
         set state = $2,
             bridge_operation_id = coalesce($3, bridge_operation_id),
-            evidence = $4::jsonb,
+            -- A state update may carry diagnostics (lease wait, non-terminal poll) beside the command's own
+            -- parameters. Merge instead of replacing so an approval id/decision/note survives every transition.
+            evidence = task_operations.evidence || $4::jsonb,
             error = $5,
             next_attempt_at = case when $6::double precision is null then now()
                                    else now() + make_interval(secs => $6::double precision) end,
@@ -1140,7 +1142,8 @@ async function pollOperations(
       } else {
         await pool.query(
           `update task_operations set next_attempt_at = now() + interval '1 second',
-                  evidence = $2::jsonb, updated_at = now()
+                  -- Keep the command's own parameters beside the runtime diagnostic.
+                  evidence = task_operations.evidence || $2::jsonb, updated_at = now()
             where id = $1`,
           [operation.id, JSON.stringify({ runtimeState: bridgeOperation.state })],
         );
