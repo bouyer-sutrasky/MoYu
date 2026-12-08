@@ -290,8 +290,10 @@ export function WorkspaceShell({
   const routeApplySeqRef = useRef(0);
   /**
    * A route the shell generated as a fallback for an unavailable target. It is
-   * not a user-opened destination and must not be persisted as the last-opened
-   * repository; the exact route object is consumed on the next apply.
+   * not a user-opened destination, so it must never be persisted as the
+   * last-opened repository. The marker stays while the address keeps resolving
+   * to that same fallback (a background repository refresh re-applies it) and is
+   * dropped only when the owner navigates to a different target.
    */
   const fallbackRouteRef = useRef<WorkspaceRoute | null>(null);
   const seenEventIdsRef = useRef<Set<string>>(new Set());
@@ -1535,12 +1537,16 @@ export function WorkspaceShell({
       desired.repositories || desired.settings || desired.organization,
     );
     if (!managementAddress && desired.repositoryId) {
-      if (fallbackRouteRef.current === desired) {
+      const fallback = fallbackRouteRef.current;
+      if (fallback && sameWorkspaceRoute(fallback, desired)) {
         // The address was invalid and the shell substituted this route; the
         // owner did not choose it, so the previous last-opened value stands.
-        fallbackRouteRef.current = null;
-      } else if (lastOpenedRepositoryId !== desired.repositoryId) {
-        rememberOpenedRepository(desired.repositoryId);
+        // Keep the marker: a repository refresh re-applies the same fallback.
+      } else {
+        if (fallback) fallbackRouteRef.current = null;
+        if (lastOpenedRepositoryId !== desired.repositoryId) {
+          rememberOpenedRepository(desired.repositoryId);
+        }
       }
     }
 
@@ -1657,10 +1663,14 @@ export function WorkspaceShell({
     const target = route.repositories ?? superagent;
     if (!target) return;
     if (target.repositoryId && repositories.some((item) => item.id === target.repositoryId)) {
-      if (fallbackRouteRef.current === route) {
-        fallbackRouteRef.current = null;
-      } else if (lastOpenedRepositoryId !== target.repositoryId) {
-        rememberOpenedRepository(target.repositoryId);
+      const fallback = fallbackRouteRef.current;
+      if (fallback && sameWorkspaceRoute(fallback, route)) {
+        // Same rule as Work: a substituted target is not an owner choice.
+      } else {
+        if (fallback) fallbackRouteRef.current = null;
+        if (lastOpenedRepositoryId !== target.repositoryId) {
+          rememberOpenedRepository(target.repositoryId);
+        }
       }
       return;
     }

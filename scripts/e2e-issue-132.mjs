@@ -184,6 +184,43 @@ async function prepareDatabase(databaseUrl, label) {
   }
 }
 
+/** Drives the shell's real runtime poll: a preparing Git copy updates repositories every 2s. */
+async function setGitPreparation(state, repositoryId, gitState) {
+  const client = new Client({ connectionString: state.databaseUrl });
+  await client.connect();
+  try {
+    const updated = await client.query(
+      `update repository_instances
+          set git_state = $2,
+              git_phase = $3,
+              git_progress = $4,
+              git_started_at = case when $2 = 'preparing' then now() else git_started_at end,
+              updated_at = now()
+        where repository_id = $1`,
+      [
+        repositoryId,
+        gitState,
+        gitState === 'preparing' ? 'receiving' : null,
+        gitState === 'preparing' ? 42 : null,
+      ],
+    );
+    if (updated.rowCount === 0) {
+      await client.query(
+        `insert into repository_instances (repository_id, git_state, git_phase, git_progress, git_started_at)
+         values ($1, $2, $3, $4, case when $2 = 'preparing' then now() else null end)`,
+        [
+          repositoryId,
+          gitState,
+          gitState === 'preparing' ? 'receiving' : null,
+          gitState === 'preparing' ? 42 : null,
+        ],
+      );
+    }
+  } finally {
+    await client.end();
+  }
+}
+
 async function insertRefreshPublication(state) {
   const client = new Client({ connectionString: state.databaseUrl });
   await client.connect();
@@ -550,8 +587,25 @@ async function directLinkMemory(state, version, browser, checks) {
     { key: lastTaskKey, repositoryId: C },
   );
   await seedRemembered(A);
-  await page.goto(`${base}/?repo=${invalidRepository}`, { waitUntil: 'domcontentloaded' });
-  await page.getByRole('heading', { name: 'moyu-ui-lab-05-long-repository' }).waitFor();
+  await setGitPreparation(state, C, 'preparing');
+  try {
+    await page.goto(`${base}/?repo=${invalidRepository}`, { waitUntil: 'domcontentloaded' });
+    await page.getByRole('heading', { name: 'moyu-ui-lab-05-long-repository' }).waitFor();
+    // The shell polls the preparing repository every 2s and re-applies the
+    // same fallback route after each repository-state update.
+    const reapplied = await page
+      .waitForResponse(
+        (response) =>
+          response.url().includes(`/api/v1/repositories/${C}/runtime`) && response.status() === 200,
+        { timeout: 10_000 },
+      )
+      .then(() => true)
+      .catch(() => false);
+    await page.waitForTimeout(reapplied ? 800 : 1500);
+    checks[`${prefix}.fallbackRouteReapplied`] = reapplied;
+  } finally {
+    await setGitPreparation(state, C, 'none');
+  }
   await page.goto(base, { waitUntil: 'domcontentloaded' });
   await page.getByRole('heading', { name: '我的任务' }).waitFor();
   await page.getByRole('button', { name: '仓库', exact: true }).click();
@@ -724,6 +778,7 @@ async function main() {
       checks['after.managementDirectLinkSurvivedLeave'] === true,
       checks['after.historyDirectLinkRemembered'] === true,
       checks['after.invalidLinkKeepsRememberedRepository'] === true,
+      checks['after.fallbackRouteReapplied'] === true,
       checks['after.refreshRaceKeptCurrentOrganization'] === true,
       checks['after.darkDesktop'] === true,
       checks['after.darkMobile'] === true,
