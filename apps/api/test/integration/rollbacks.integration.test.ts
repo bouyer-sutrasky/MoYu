@@ -3117,6 +3117,76 @@ describe('member-initiated rollback', () => {
     expect(harness.publisher.rollbackMergeCalls).toHaveLength(0);
   });
 
+  it('stops the audit when the claim is lost during the tree read', async () => {
+    const cookie = harness.cookies.get('Rikkanary') ?? '';
+    await initiate(cookie);
+    await runRollbackWorker();
+    const row = await latestRollback();
+    await requestRollbackMerge(adminCookie(), row!.id, row!.prHeadSha!);
+    await stageEnqueuedOperation();
+
+    // Queue and a complete REST detail agree that the authorised head merged, but
+    // the tree read fails. While it runs, a newer worker takes the operation over and
+    // has not recorded any rollback result yet; the old round must write nothing.
+    harness.publisher.queueEnabled = true;
+    harness.publisher.rollbackState = 'merged';
+    harness.publisher.failMergedTreeRead = true;
+    const stolenLease = randomUUID();
+    let raced = false;
+    const publisher = new Proxy(harness.publisher as object, {
+      get(target, property, receiver) {
+        if (property === 'getCommit') {
+          return async (fullName: string, sha: string) => {
+            if (!raced && sha === ROLLBACK_MERGED) {
+              raced = true;
+              await harness.database
+                .update(publicationMergeOperations)
+                .set({ leaseToken: stolenLease, updatedAt: new Date() })
+                .where(eq(publicationMergeOperations.publicationId, harness.publicationId));
+            }
+            return (
+              target as { getCommit: (name: string, commit: string) => Promise<unknown> }
+            ).getCommit(fullName, sha);
+          };
+        }
+        const value = Reflect.get(target, property, receiver);
+        return typeof value === 'function' ? value.bind(target) : value;
+      },
+    });
+    await processPublicationMergeOperations(
+      {
+        config: harness.config,
+        database: harness.database,
+        publisher: publisher as typeof harness.publisher,
+      },
+      logger,
+    );
+    expect(raced).toBe(true);
+
+    const [rollback] = await harness.database
+      .select()
+      .from(rollbackRequests)
+      .where(eq(rollbackRequests.id, row!.id));
+    expect(rollback?.state).toBe('open');
+    expect(rollback?.mergedSha).toBeNull();
+    const [publication] = await harness.database
+      .select()
+      .from(organizationPublications)
+      .where(eq(organizationPublications.id, harness.publicationId));
+    expect(publication?.rollbackState).not.toBe('merged');
+    const [operation] = await harness.database
+      .select()
+      .from(publicationMergeOperations)
+      .where(eq(publicationMergeOperations.publicationId, harness.publicationId));
+    expect(operation?.leaseToken).toBe(stolenLease);
+    expect(operation?.state).toBe('enqueued');
+    expect(
+      (operation?.response as { mergeCommitSha?: string | null })?.mergeCommitSha ?? null,
+    ).toBe(ROLLBACK_MERGED);
+    expect(harness.publisher.enqueueCalls).toBe(0);
+    expect(harness.publisher.rollbackMergeCalls).toHaveLength(0);
+  });
+
   it('keeps retrying the first queued another-head observation when REST and tree both fail', async () => {
     const cookie = harness.cookies.get('Rikkanary') ?? '';
     await initiate(cookie);

@@ -1843,7 +1843,7 @@ async function markMerged(
           leaseExpiresAt: null,
           updatedAt: new Date(),
         })
-        .where(eq(rollbackRequests.id, context.operation.rollbackRequestId!));
+        .where(and(rollbackWriteGuard(context), confirmedMergeGuard(mergedSha)));
       await failOperation(
         database,
         context,
@@ -1868,7 +1868,7 @@ async function markMerged(
           leaseExpiresAt: null,
           updatedAt: new Date(),
         })
-        .where(eq(rollbackRequests.id, context.operation.rollbackRequestId!));
+        .where(and(rollbackWriteGuard(context), confirmedMergeGuard(mergedSha)));
       await markOperation(database, context.operation.id, context.leaseToken, {
         state: 'enqueued',
         message: '回滚 PR 已合入；暂时无法核对合入提交的 Git tree，稍后重试。',
@@ -2002,6 +2002,30 @@ function recordedRollbackVerdict(
   return row && mergedSha !== null && row.state === 'merged' && row.mergedSha === mergedSha
     ? 'match'
     : null;
+}
+
+/**
+ * The claim that must still hold for a rollback verdict write: the operation is
+ * still leased to this worker and has not reached a terminal state.
+ */
+function rollbackWriteGuard(context: ProcessContext) {
+  return and(
+    eq(rollbackRequests.id, context.operation.rollbackRequestId!),
+    sql`exists (
+      select 1 from ${publicationMergeOperations}
+      where ${publicationMergeOperations.id} = ${context.operation.id}
+        and ${publicationMergeOperations.leaseToken} = ${context.leaseToken}
+        and ${publicationMergeOperations.state} not in ('merged', 'failed', 'superseded', 'dequeued')
+    )`,
+  );
+}
+
+/** Refuses to overwrite a rollback row already merged for this exact commit. */
+function confirmedMergeGuard(mergedSha: string | null) {
+  return sql`not (
+    ${rollbackRequests.state} = 'merged'
+    and ${rollbackRequests.mergedSha} is not distinct from ${mergedSha}
+  )`;
 }
 
 async function recordExternalRollbackMerge(
@@ -2448,13 +2472,13 @@ async function recordQueueMergedRollback(
   merged: { headSha: string; mergeCommitSha: string | null; mergedAt: Date },
   /** A verdict already computed for this exact merge, so it is not read twice. */
   knownVerdict?: 'match' | 'mismatch' | 'unknown',
-): Promise<'match' | 'mismatch' | 'unknown'> {
+): Promise<{ verdict: 'match' | 'mismatch' | 'unknown'; written: boolean; lost: boolean }> {
   const [rollback] = await database
     .select()
     .from(rollbackRequests)
     .where(eq(rollbackRequests.id, context.operation.rollbackRequestId!))
     .limit(1);
-  if (!rollback) return 'unknown';
+  if (!rollback) return { verdict: 'unknown', written: false, lost: false };
   const verdict =
     knownVerdict ??
     recordedRollbackVerdict(rollback, merged.mergeCommitSha) ??
@@ -2470,27 +2494,34 @@ async function recordQueueMergedRollback(
   // worker to take over. It also refuses to touch a row already merged for this
   // exact commit, so a late `unknown` can never walk a verified restore back to
   // `open` while the team feed still says restored.
+  let written = false;
+  let lost = false;
   await database.transaction(async (transaction) => {
+    // The claim is re-checked inside the transaction: the tree read can take long
+    // enough for a newer worker to take over, and this worker must then write
+    // nothing at all.
+    const [claimed] = await transaction
+      .select({ id: publicationMergeOperations.id })
+      .from(publicationMergeOperations)
+      .where(
+        and(
+          eq(publicationMergeOperations.id, context.operation.id),
+          eq(publicationMergeOperations.leaseToken, context.leaseToken),
+          sql`${publicationMergeOperations.state} not in ('merged', 'failed', 'superseded', 'dequeued')`,
+        ),
+      )
+      .limit(1);
+    if (!claimed) {
+      lost = true;
+      return;
+    }
     const [updated] = await transaction
       .update(rollbackRequests)
       .set(patch)
-      .where(
-        and(
-          eq(rollbackRequests.id, context.operation.rollbackRequestId!),
-          sql`exists (
-            select 1 from ${publicationMergeOperations}
-            where ${publicationMergeOperations.id} = ${context.operation.id}
-              and ${publicationMergeOperations.leaseToken} = ${context.leaseToken}
-              and ${publicationMergeOperations.state} not in ('merged', 'failed', 'superseded', 'dequeued')
-          )`,
-          sql`not (
-            ${rollbackRequests.state} = 'merged'
-            and ${rollbackRequests.mergedSha} is not distinct from ${merged.mergeCommitSha}
-          )`,
-        ),
-      )
+      .where(and(rollbackWriteGuard(context), confirmedMergeGuard(merged.mergeCommitSha)))
       .returning();
     if (!updated) return;
+    written = true;
     // The guarded update could not overwrite a row already merged for this commit,
     // so reaching here with `merged` means this transaction is the one that recorded
     // the restore and owns the matching team-feed projection.
@@ -2510,8 +2541,12 @@ async function recordQueueMergedRollback(
       .where(eq(organizationPublications.id, updated.publicationId));
   });
   // Report what the row now proves, so a caller holding a stale negative verdict
-  // does not act on it after another worker confirmed the same merge.
-  return verdict === 'match' ? 'match' : storedVerdictAfterWrite(database, context, merged);
+  // does not act on it after another worker confirmed the same merge. `written` is
+  // false when the lease was lost (or the row was already confirmed elsewhere), and
+  // every caller must stop before touching any other state.
+  const effective =
+    verdict === 'match' ? 'match' : await storedVerdictAfterWrite(database, context, merged);
+  return { verdict: effective, written, lost };
 }
 
 /**
@@ -2531,7 +2566,10 @@ async function settleQueuedOtherHead(
   publisher: GitHubMergePublisher,
   merged: { headSha: string; mergeCommitSha: string | null; mergedAt: Date },
 ): Promise<void> {
-  const verdict = await recordQueueMergedRollback(database, context, publisher, merged);
+  const { verdict, lost } = await recordQueueMergedRollback(database, context, publisher, merged);
+  // The claim was lost while the tree was read: a newer worker owns the operation,
+  // so this round must not write the authorisation outcome.
+  if (lost) return;
   if (verdict === 'unknown') {
     await markOperation(database, context.operation.id, context.leaseToken, {
       state: 'enqueued',
@@ -3226,11 +3264,14 @@ async function pollEnqueued(
         });
         return;
       }
-      const verdict = await recordQueueMergedRollback(database, context, publisher, {
+      const { verdict, lost } = await recordQueueMergedRollback(database, context, publisher, {
         headSha: queue.headSha,
         mergeCommitSha: queue.mergeCommitSha,
         mergedAt,
       });
+      // Lost the claim during the tree read: a newer worker owns the operation and
+      // this round must not write or complete any audit state.
+      if (lost) return;
       // The authorised head merged, but the audit may only end when the tree says
       // the restore happened. A mismatch is a failed request; an unreadable tree
       // stays retryable, so the rollback record and the audit can never disagree.
@@ -3292,7 +3333,7 @@ async function pollEnqueued(
           await rollbackForOperation(database, operation),
           queue.mergeCommitSha,
         );
-        await recordQueueMergedRollback(
+        const recorded = await recordQueueMergedRollback(
           database,
           context,
           publisher,
@@ -3303,6 +3344,9 @@ async function pollEnqueued(
           },
           verdict,
         );
+        // The verdict transaction lost the claim: stop here so markMerged cannot
+        // re-read the tree and write by rollback id under the stale lease.
+        if (recorded.lost) return;
         if (verdict === 'mismatch') {
           await failOperation(
             database,
