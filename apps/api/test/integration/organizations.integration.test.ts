@@ -328,7 +328,7 @@ describe('organisation workspace, binding and private-data isolation', () => {
       const response = await bind('sutrasky', 'acme/preflight-target');
       expect(response.statusCode).toBe(409);
       const body = response.json() as { error?: { message?: string } };
-      expect(body.error?.message).toContain('原实例继续运行');
+      expect(body.error?.message).toContain('原实例未被停止');
       expect(body.error?.message).toContain('GITHUB_APP_BROKER_UID');
       expect(body.error?.message).not.toContain('已停止旧实例');
       const [row] = await harness.database

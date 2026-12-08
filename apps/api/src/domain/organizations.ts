@@ -307,7 +307,7 @@ export async function bindOrganizationRepository(
         const detail = error instanceof Error ? error.message.slice(0, 300) : String(error);
         if (preflightRefusal) {
           throw ApiProblem.conflict(
-            `共享仓库绑定未开始：Supervisor 缺少有效的 GitHub App broker 配置，原实例继续运行。请管理员补齐 GITHUB_APP_BROKER_UID 等部署配置后重试：${detail}`,
+            `共享仓库绑定未开始：Supervisor 缺少有效的 GitHub App broker 配置，原实例未被停止。请管理员补齐 GITHUB_APP_BROKER_UID 等部署配置后重试：${detail}`,
           );
         }
         const identityHint = detail.includes('pinned low-privilege')

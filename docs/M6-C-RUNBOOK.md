@@ -95,7 +95,7 @@ Binding a shared repository performs a read-only preflight of the pinned
 identity and the broker boundary **before** stopping the existing personal
 instance. If a value is missing or the socket/helper is unavailable, the bind
 request returns 409, the organisation association is rolled back, and the old
-instance keeps running. Fix the deployment and retry the binding; only a valid
+instance is never stopped. Fix the deployment and retry the binding; only a valid
 preflight proceeds to stop, re-prepare and verify the broker handshake.
 
 ## Start and stop

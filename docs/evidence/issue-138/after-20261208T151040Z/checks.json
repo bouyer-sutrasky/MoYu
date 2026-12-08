@@ -1,0 +1,96 @@
+{
+  "phase": "after",
+  "api": "http://127.0.0.1:4510",
+  "revision": "fe7e0b7bfcb5626f3c67027d1573b1d66365b008",
+  "selectedConversationId": "54d261cb-2766-4696-bd67-08c9bffe0319",
+  "otherConversationId": "3343dc95-7f94-4fb1-ab49-5e43a496c44c",
+  "viewports": [
+    {
+      "viewport": "desktop",
+      "scheme": "light",
+      "rowMenuCount": 1,
+      "headerMenuCount": 0,
+      "triggerRightInset": 4,
+      "menuBox": {
+        "x": 27,
+        "y": 399,
+        "width": 190,
+        "height": 143
+      },
+      "menuItems": [
+        "查看任务详情",
+        "标记完成",
+        "重新打开"
+      ],
+      "detailsForOtherRow": true
+    },
+    {
+      "viewport": "mobile",
+      "scheme": "light",
+      "rowMenuCount": 1,
+      "headerMenuCount": 0,
+      "triggerRightInset": 4,
+      "menuBox": {
+        "x": 83,
+        "y": 399,
+        "width": 190,
+        "height": 143
+      },
+      "menuItems": [
+        "查看任务详情",
+        "标记完成",
+        "重新打开"
+      ]
+    },
+    {
+      "viewport": "desktop",
+      "scheme": "dark",
+      "rowMenuCount": 1,
+      "headerMenuCount": 0,
+      "triggerRightInset": 4,
+      "menuBox": {
+        "x": 27,
+        "y": 399,
+        "width": 190,
+        "height": 143
+      },
+      "menuItems": [
+        "查看任务详情",
+        "标记完成",
+        "重新打开"
+      ],
+      "detailsForOtherRow": true
+    },
+    {
+      "viewport": "mobile",
+      "scheme": "dark",
+      "rowMenuCount": 1,
+      "headerMenuCount": 0,
+      "triggerRightInset": 4,
+      "menuBox": {
+        "x": 83,
+        "y": 399,
+        "width": 190,
+        "height": 143
+      },
+      "menuItems": [
+        "查看任务详情",
+        "标记完成",
+        "重新打开"
+      ]
+    }
+  ],
+  "screenshots": [
+    "after-session-row-desktop-light.png",
+    "after-row-menu-open-desktop-light.png",
+    "after-row-menu-details-desktop-light.png",
+    "after-session-row-mobile-light.png",
+    "after-row-menu-open-mobile-light.png",
+    "after-session-row-desktop-dark.png",
+    "after-row-menu-open-desktop-dark.png",
+    "after-row-menu-details-desktop-dark.png",
+    "after-session-row-mobile-dark.png",
+    "after-row-menu-open-mobile-dark.png"
+  ],
+  "generatedAt": "2026-12-08T15:10:44.885Z"
+}
