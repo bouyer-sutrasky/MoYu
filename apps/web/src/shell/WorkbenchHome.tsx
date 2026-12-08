@@ -1,6 +1,9 @@
+import { useState } from 'react';
+
 import type { ConversationSummary, PublicationSummary, RepositorySummary } from '@moyu/contracts';
 
 import { Icon } from '../components/Icon';
+import { Modal } from '../components/Modal';
 import {
   formatElapsed,
   formatUpdatedAt,
@@ -64,6 +67,7 @@ function PendingRow({
 
 export function WorkbenchHome({
   repository,
+  repositories,
   conversations,
   conversationsLoading,
   pendingConversations,
@@ -73,6 +77,7 @@ export function WorkbenchHome({
   organization,
   publications,
   onNewTask,
+  onSwitchRepository,
   onOpenConversation,
   onOpenPublication,
   onViewAllPending,
@@ -81,6 +86,8 @@ export function WorkbenchHome({
   repositoryActionError,
 }: {
   repository: RepositorySummary;
+  /** Every repository the owner can open from this home page. */
+  repositories: RepositorySummary[];
   organization: {
     id: string;
     displayName: string;
@@ -95,6 +102,8 @@ export function WorkbenchHome({
   pendingHasMore: boolean;
   pendingLoading: boolean;
   onNewTask: (entry: 'publish' | 'discuss' | 'execute') => void;
+  /** Replaces the current Work repository without leaving Work. */
+  onSwitchRepository: (repositoryId: string) => void;
   onOpenConversation: (conversationId: string) => void;
   onOpenPublication: (publication: PublicationSummary) => void;
   onViewAllPending: () => void;
@@ -102,6 +111,7 @@ export function WorkbenchHome({
   repositoryActionBusy: boolean;
   repositoryActionError: string | null;
 }) {
+  const [switcherOpen, setSwitcherOpen] = useState(false);
   const runtime = repository.runtime ?? null;
   const attention = pendingConversations.slice(0, HOME_ROWS);
   const recent = conversations.slice(0, 4);
@@ -151,6 +161,15 @@ export function WorkbenchHome({
                 >
                   先讨论
                 </button>
+                <button
+                  type="button"
+                  className={styles.secondaryButton}
+                  data-testid="change-repository"
+                  aria-haspopup="dialog"
+                  onClick={() => setSwitcherOpen(true)}
+                >
+                  更换仓库
+                </button>
               </>
             ) : (
               <>
@@ -168,6 +187,15 @@ export function WorkbenchHome({
                   onClick={() => onNewTask('discuss')}
                 >
                   先讨论
+                </button>
+                <button
+                  type="button"
+                  className={styles.secondaryButton}
+                  data-testid="change-repository"
+                  aria-haspopup="dialog"
+                  onClick={() => setSwitcherOpen(true)}
+                >
+                  更换仓库
                 </button>
               </>
             )}
@@ -187,6 +215,35 @@ export function WorkbenchHome({
           </div>
         </div>
       </header>
+
+      {switcherOpen ? (
+        <Modal
+          title="更换仓库"
+          description="切换当前仓库实例。任务、草稿与历史仍归属各自的仓库。"
+          onClose={() => setSwitcherOpen(false)}
+        >
+          <ul className={styles.homeRepositoryList}>
+            {repositories.map((item) => (
+              <li key={item.id}>
+                <button
+                  type="button"
+                  className={styles.homeRepositoryOption}
+                  aria-current={item.id === repository.id ? 'true' : undefined}
+                  onClick={() => {
+                    setSwitcherOpen(false);
+                    if (item.id !== repository.id) onSwitchRepository(item.id);
+                  }}
+                >
+                  <span className={styles.homeRepositoryName}>{item.fullName}</span>
+                  <span className={styles.homeRepositoryMeta}>
+                    {item.id === repository.id ? '当前' : item.defaultBranch}
+                  </span>
+                </button>
+              </li>
+            ))}
+          </ul>
+        </Modal>
+      ) : null}
 
       {activationLabel ? (
         <div

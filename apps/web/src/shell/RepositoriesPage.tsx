@@ -75,6 +75,7 @@ export function RepositoriesPage({
   const dragRef = useRef<RepositoryDragState | null>(null);
   const pressTimerRef = useRef<number | null>(null);
   const suppressClickRef = useRef(false);
+  const tabsRef = useRef<HTMLElement | null>(null);
 
   useEffect(
     () => () => {
@@ -82,6 +83,24 @@ export function RepositoriesPage({
     },
     [],
   );
+
+  // A hidden scrollbar leaves a vertical wheel as the only desktop input over
+  // the strip. Translate that wheel into horizontal scrolling while the strip
+  // still has content on either side; at the edges the page keeps scrolling.
+  useEffect(() => {
+    const element = tabsRef.current;
+    if (!element) return;
+    const onWheel = (event: WheelEvent) => {
+      if (event.shiftKey || event.ctrlKey || event.metaKey) return;
+      if (Math.abs(event.deltaY) <= Math.abs(event.deltaX)) return;
+      if (element.scrollWidth <= element.clientWidth) return;
+      const before = element.scrollLeft;
+      element.scrollLeft = before + event.deltaY;
+      if (element.scrollLeft !== before) event.preventDefault();
+    };
+    element.addEventListener('wheel', onWheel, { passive: false });
+    return () => element.removeEventListener('wheel', onWheel);
+  }, []);
 
   function clearPressTimer() {
     if (pressTimerRef.current === null) return;
@@ -183,6 +202,7 @@ export function RepositoriesPage({
         </button>
       </header>
       <nav
+        ref={tabsRef}
         className={clsx(styles.pageTabs, styles.repositoryTabs)}
         aria-label="已接入仓库"
         onPointerDown={beginRepositoryDrag}

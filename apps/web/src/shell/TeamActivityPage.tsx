@@ -91,6 +91,7 @@ export function TeamActivityPage({
   const [bindError, setBindError] = useState<string | null>(null);
   const [bindNotice, setBindNotice] = useState<string | null>(null);
   const [pendingTarget, setPendingTarget] = useState<string | null>(null);
+  const [refreshing, setRefreshing] = useState(false);
 
   // Keep the pending target across a visit to repository management, so the
   // administrator can return and confirm without retyping it.
@@ -105,6 +106,8 @@ export function TeamActivityPage({
   const [unlocking, setUnlocking] = useState(false);
   const organizationsRequestRef = useRef(0);
   const activityRequestRef = useRef(0);
+  /** The organisation whose activity is currently on screen, updated on render. */
+  const organizationIdRef = useRef<string | null>(null);
 
   const loadOrganizations = useCallback(
     async (silent = false) => {
@@ -139,6 +142,10 @@ export function TeamActivityPage({
 
   const loadActivity = useCallback(
     async (organizationId: string, silent = false) => {
+      // A refresh started for organisation A must not run after the owner has
+      // switched to B: it would take the newest request token and project A's
+      // rows under B. The current organisation is the only valid target.
+      if (organizationIdRef.current !== organizationId) return;
       const token = ++activityRequestRef.current;
       if (!silent) {
         setActivityStatus('loading');
@@ -148,12 +155,16 @@ export function TeamActivityPage({
         const result = await api.organizationActivity(organizationId, {
           limit: ACTIVITY_LIMIT,
         });
-        if (token !== activityRequestRef.current) return;
+        if (token !== activityRequestRef.current || organizationIdRef.current !== organizationId) {
+          return;
+        }
         setActivity(result);
         setActivityStatus('ready');
         setActivityError(null);
       } catch (caught) {
-        if (token !== activityRequestRef.current) return;
+        if (token !== activityRequestRef.current || organizationIdRef.current !== organizationId) {
+          return;
+        }
         if (caught instanceof ApiClientError && caught.status === 401) {
           onSessionLost();
           return;
@@ -172,6 +183,27 @@ export function TeamActivityPage({
   const organization =
     organizations.find((item) => item.id === selectedId) ?? organizations[0] ?? null;
   const organizationId = organization?.id ?? null;
+  organizationIdRef.current = organizationId;
+
+  /**
+   * Reloads the organisation projection and the current organisation's team
+   * activity together. The header button used to re-read only the organisation
+   * list, so pressing it could not refresh the visible activity at all.
+   */
+  const refreshTeamActivity = useCallback(async () => {
+    if (refreshing) return;
+    setRefreshing(true);
+    try {
+      await loadOrganizations(true);
+      // The owner may have switched organisations while the list was loading;
+      // refresh whatever is selected now, never the organisation from the
+      // closure that started the click.
+      const current = organizationIdRef.current;
+      if (current) await loadActivity(current, true);
+    } finally {
+      setRefreshing(false);
+    }
+  }, [loadOrganizations, loadActivity, refreshing]);
 
   useEffect(() => {
     if (!organizationId) {
@@ -196,7 +228,13 @@ export function TeamActivityPage({
         const restored = await api.organizationActivity(organizationId, {
           activityId: targetActivityId,
         });
-        if (cancelled || restored.items.length === 0) return;
+        if (
+          cancelled ||
+          organizationIdRef.current !== organizationId ||
+          restored.items.length === 0
+        ) {
+          return;
+        }
         const item = restored.items[0]!;
         setActivity((current) =>
           current
@@ -265,7 +303,14 @@ export function TeamActivityPage({
         onSessionLost();
         return;
       }
-      setBindError(describeApiError(caught));
+      // A binding conflict carries the administrator's next action (for
+      // example a missing pinned runtime identity), so this form keeps the
+      // server text instead of the generic conflict sentence.
+      setBindError(
+        caught instanceof ApiClientError && caught.status === 409
+          ? `绑定未完成：${caught.message}`
+          : describeApiError(caught),
+      );
     } finally {
       setBinding(false);
     }
@@ -312,11 +357,12 @@ export function TeamActivityPage({
           <button
             type="button"
             className={styles.secondaryButton}
-            disabled={organizationsStatus === 'loading'}
-            onClick={() => void loadOrganizations(true)}
+            disabled={refreshing}
+            title="重新加载组织信息与团队动态"
+            onClick={() => void refreshTeamActivity()}
           >
             <Icon name="search" size={15} />
-            刷新
+            {refreshing ? '刷新中…' : '刷新'}
           </button>
         </div>
       </header>
@@ -366,16 +412,24 @@ export function TeamActivityPage({
               <div>
                 <dt>共享仓库</dt>
                 <dd>
-                  {organization.repository ? (
-                    <span className={styles.teamRepository}>
-                      <code>{organization.repository.fullName}</code>
-                      <span className={styles.teamRepositoryId}>
-                        ID {organization.repository.id}
-                      </span>
+                  <span className={styles.teamRepository}>
+                    <span
+                      className={styles.teamBindingStatus}
+                      data-state={organization.repository ? 'bound' : 'unbound'}
+                    >
+                      {organization.repository ? '已绑定' : '未绑定'}
                     </span>
-                  ) : (
-                    '等待管理员绑定仓库'
-                  )}
+                    {organization.repository ? (
+                      <>
+                        <code>{organization.repository.fullName}</code>
+                        <span className={styles.teamRepositoryId}>
+                          ID {organization.repository.id}
+                        </span>
+                      </>
+                    ) : (
+                      <span className={styles.teamRepositoryId}>等待管理员绑定仓库</span>
+                    )}
+                  </span>
                 </dd>
               </div>
             </dl>

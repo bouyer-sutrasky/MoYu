@@ -44,12 +44,18 @@ import { ChatPane } from './ChatPane';
 import { ResizableConversation } from './ResizableConversation';
 import { SettingsPage } from './SettingsDialog';
 import { AddRepositoryDialog } from './AddRepositoryDialog';
+import { Modal } from '../components/Modal';
 import { RepositoriesPage, type RepositoryAction } from './RepositoriesPage';
 import { SuperagentPage } from './SuperagentPage';
 import { Sidebar, type Mode, type SidebarPage } from './Sidebar';
 import { MyTasksPage } from './MyTasksPage';
 import { TeamActivityPage } from './TeamActivityPage';
-import { loadLastTaskRepositoryId, saveLastTaskRepositoryId } from './repositoryPreference';
+import {
+  loadLastOpenedRepositoryId,
+  loadLastTaskRepositoryId,
+  saveLastOpenedRepositoryId,
+  saveLastTaskRepositoryId,
+} from './repositoryPreference';
 import type { SettingsGroup } from '../superagent/contract';
 import {
   isBareWorkspaceRoute,
@@ -174,6 +180,9 @@ export function WorkspaceShell({
   const [lastTaskRepositoryId, setLastTaskRepositoryId] = useState<string | null>(() =>
     loadLastTaskRepositoryId(me.owner.id),
   );
+  const [lastOpenedRepositoryId, setLastOpenedRepositoryId] = useState<string | null>(() =>
+    loadLastOpenedRepositoryId(me.owner.id),
+  );
   const [recentRepositoryId, setRecentRepositoryId] = useState<string | null>(null);
   const [recentRepositoryStatus, setRecentRepositoryStatus] = useState<LoadStatus>('idle');
   const [selectedRepositoryId, setSelectedRepositoryId] = useState<string | null>(null);
@@ -228,6 +237,9 @@ export function WorkspaceShell({
   // not depend on the parent's refresh having rendered before the click ends.
   const [adminUnlocked, setAdminUnlocked] = useState(me.adminUnlocked);
   const [adminNotice, setAdminNotice] = useState<string | null>(null);
+  /** The admin-only surface the owner selected while its Passkey lock was closed. */
+  const [adminGate, setAdminGate] = useState<{ target: 'chat' | 'superagent' } | null>(null);
+  const [adminGateUnlocking, setAdminGateUnlocking] = useState(false);
   const [route, setRoute] = useState<WorkspaceRoute>(() =>
     parseWorkspaceRoute(window.location.search),
   );
@@ -276,6 +288,16 @@ export function WorkspaceShell({
   const pendingOpenRef = useRef<{ conversationId: string; repositoryId: string } | null>(null);
   const routeRef = useRef(route);
   const routeApplySeqRef = useRef(0);
+  /**
+   * Fallbacks are tracked per surface: an unavailable Work repository and an
+   * unavailable management target are independent. A repaired Work context
+   * must not stop a valid `manageRepo` in the same address from being recorded,
+   * and vice versa. Each marker stays while its surface keeps resolving to the
+   * substituted repository (a background repository refresh re-applies the same
+   * route) and is dropped only when the owner navigates that surface elsewhere.
+   */
+  const fallbackWorkRepositoryIdRef = useRef<string | null>(null);
+  const fallbackManagementRepositoryIdRef = useRef<string | null>(null);
   const seenEventIdsRef = useRef<Set<string>>(new Set());
   const pageOpenedAtRef = useRef(Date.now());
   routeRef.current = route;
@@ -383,12 +405,21 @@ export function WorkspaceShell({
     [],
   );
 
+  const rememberOpenedRepository = useCallback(
+    (repositoryId: string) => {
+      setLastOpenedRepositoryId(repositoryId);
+      saveLastOpenedRepositoryId(me.owner.id, repositoryId);
+    },
+    [me.owner.id],
+  );
+
   const rememberTaskRepository = useCallback(
     (repositoryId: string) => {
       setLastTaskRepositoryId(repositoryId);
       saveLastTaskRepositoryId(me.owner.id, repositoryId);
+      rememberOpenedRepository(repositoryId);
     },
-    [me.owner.id],
+    [me.owner.id, rememberOpenedRepository],
   );
 
   const refreshRepositoryRuntime = useCallback(
@@ -548,6 +579,16 @@ export function WorkspaceShell({
     setRouteRetryKey((current) => current + 1);
   }, []);
 
+  const preferredManagementRepositoryId = useCallback((): string | null => {
+    if (
+      lastOpenedRepositoryId &&
+      repositoriesRef.current.some((repository) => repository.id === lastOpenedRepositoryId)
+    ) {
+      return lastOpenedRepositoryId;
+    }
+    return selectedRepositoryIdRef.current;
+  }, [lastOpenedRepositoryId]);
+
   const openSettings = useCallback(
     (section: WorkspaceSettingsSection = 'appearance') => {
       const current = routeRef.current;
@@ -561,13 +602,13 @@ export function WorkspaceShell({
             ? settings
             : {
                 section,
-                repositoryId: section === 'superagent' ? selectedRepositoryIdRef.current : null,
+                repositoryId: section === 'superagent' ? preferredManagementRepositoryId() : null,
                 group: section === 'superagent' ? 'source' : null,
               },
       });
       setSidebarOpen(false);
     },
-    [commitRoute],
+    [commitRoute, preferredManagementRepositoryId],
   );
 
   const openRepositories = useCallback(() => {
@@ -577,13 +618,16 @@ export function WorkspaceShell({
       settings: null,
       organization: undefined,
       activityId: null,
-      repositories: current.repositories ?? { repositoryId: selectedRepositoryIdRef.current },
+      repositories: current.repositories ?? {
+        repositoryId: preferredManagementRepositoryId(),
+      },
     });
     setSidebarOpen(false);
-  }, [commitRoute]);
+  }, [commitRoute, preferredManagementRepositoryId]);
 
   const selectManagementRepository = useCallback(
     (repositoryId: string) => {
+      rememberOpenedRepository(repositoryId);
       commitRoute({
         ...routeRef.current,
         settings: null,
@@ -591,20 +635,21 @@ export function WorkspaceShell({
         repositories: { repositoryId },
       });
     },
-    [commitRoute],
+    [commitRoute, rememberOpenedRepository],
   );
 
   const changeSuperagentRepository = useCallback(
     (repositoryId: string) => {
       const settings = routeRef.current.settings;
       if (settings?.section !== 'superagent' || settings.repositoryId === repositoryId) return;
+      rememberOpenedRepository(repositoryId);
       commitRoute({
         ...routeRef.current,
         organization: undefined,
         settings: { section: 'superagent', repositoryId, group: 'source' },
       });
     },
-    [commitRoute],
+    [commitRoute, rememberOpenedRepository],
   );
 
   const changeSuperagentLocation = useCallback(
@@ -691,15 +736,45 @@ export function WorkspaceShell({
       setMode('work');
       return;
     }
-    const unlocked = await ensureAdminUnlocked('Chat');
-    if (!unlocked) return;
+    if (!adminUnlocked) {
+      // The orange key icon used to sit on the tab; the requirement is to
+      // explain the administrator permission when the owner actually clicks
+      // the entry, not to decorate the navigation.
+      setAdminGate({ target: 'chat' });
+      return;
+    }
     closeManagement('chat');
   }
 
   async function openSuperagent() {
     if (!isAdmin) return;
-    const unlocked = await ensureAdminUnlocked('SuperAgent 管理');
-    if (unlocked) openSettings('superagent');
+    if (!adminUnlocked) {
+      setAdminGate({ target: 'superagent' });
+      return;
+    }
+    openSettings('superagent');
+  }
+
+  /**
+   * Runs the administrator Passkey ceremony from the permission prompt and
+   * continues to the surface the owner picked. Closing the prompt leaves the
+   * current Work location untouched.
+   */
+  async function unlockAdminGate() {
+    const gate = adminGate;
+    if (!gate || adminGateUnlocking) return;
+    setAdminGateUnlocking(true);
+    try {
+      const unlocked = await ensureAdminUnlocked(
+        gate.target === 'chat' ? 'Chat' : 'SuperAgent 管理',
+      );
+      if (!unlocked) return;
+      setAdminGate(null);
+      if (gate.target === 'chat') closeManagement('chat');
+      else openSettings('superagent');
+    } finally {
+      setAdminGateUnlocking(false);
+    }
   }
 
   function switchAccount() {
@@ -1445,15 +1520,38 @@ export function WorkspaceShell({
 
     if (desired.repositoryId && !repositories.some((item) => item.id === desired.repositoryId)) {
       setRouteNotice({ text: '要恢复的仓库不存在或没有访问权限，已回到可访问的仓库。' });
-      commitRoute(
-        {
-          ...desired,
-          repositoryId: fallbackRepositoryId,
-          conversationId: null,
-        },
-        { replace: true },
-      );
+      const repaired = {
+        ...desired,
+        repositoryId: fallbackRepositoryId,
+        conversationId: null,
+      };
+      // Only the Work context was substituted; a management target in the same
+      // address is resolved separately by its own effect.
+      fallbackWorkRepositoryIdRef.current = fallbackRepositoryId;
+      commitRoute(repaired, { replace: true });
       return;
+    }
+
+    // A valid Work link (including a browser-history entry) adopts the
+    // repository named in the address; that adoption is what "last opened"
+    // means, so the 仓库 and Superagent entries must remember it too. A
+    // management address keeps the Work repository only as context: its own
+    // target (manageRepo/settingsRepo) is what those entries opened.
+    const managementAddress = Boolean(
+      desired.repositories || desired.settings || desired.organization,
+    );
+    if (!managementAddress && desired.repositoryId) {
+      const fallback = fallbackWorkRepositoryIdRef.current;
+      if (fallback === desired.repositoryId) {
+        // The Work context was invalid and the shell substituted this target;
+        // the owner did not choose it, so the previous last-opened value
+        // stands. Keep the marker: a repository refresh re-applies it.
+      } else {
+        if (fallback) fallbackWorkRepositoryIdRef.current = null;
+        if (lastOpenedRepositoryId !== desired.repositoryId) {
+          rememberOpenedRepository(desired.repositoryId);
+        }
+      }
     }
 
     // 我的任务 and the organisation page are owner-wide surfaces. Resolve a
@@ -1554,6 +1652,8 @@ export function WorkspaceShell({
     routeRetryKey,
     commitRoute,
     lastTaskRepositoryId,
+    lastOpenedRepositoryId,
+    rememberOpenedRepository,
     recentRepositoryId,
     recentRepositoryStatus,
     rememberTaskRepository,
@@ -1566,10 +1666,24 @@ export function WorkspaceShell({
     const superagent = route.settings?.section === 'superagent' ? route.settings : null;
     const target = route.repositories ?? superagent;
     if (!target) return;
-    if (repositories.some((item) => item.id === target.repositoryId)) return;
+    if (target.repositoryId && repositories.some((item) => item.id === target.repositoryId)) {
+      const fallback = fallbackManagementRepositoryIdRef.current;
+      if (fallback === target.repositoryId) {
+        // The management target was substituted, so it is not an owner choice.
+      } else {
+        if (fallback) fallbackManagementRepositoryIdRef.current = null;
+        if (lastOpenedRepositoryId !== target.repositoryId) {
+          rememberOpenedRepository(target.repositoryId);
+        }
+      }
+      return;
+    }
     const repositoryId =
-      repositories.find((item) => item.id === route.repositoryId)?.id ??
-      repositories[0]?.id ??
+      (lastOpenedRepositoryId &&
+        repositories.some((item) => item.id === lastOpenedRepositoryId) &&
+        lastOpenedRepositoryId) ||
+      repositories.find((item) => item.id === route.repositoryId)?.id ||
+      repositories[0]?.id ||
       null;
     if (target.repositoryId === repositoryId) return;
     const next = route.repositories
@@ -1580,8 +1694,18 @@ export function WorkspaceShell({
             ? { section: 'superagent' as const, repositoryId, group: superagent.group }
             : { ...superagent, repositoryId },
         };
-    if (next) commitRoute(next, { replace: true });
-  }, [route, repositories, repositoriesStatus, commitRoute]);
+    if (next) {
+      fallbackManagementRepositoryIdRef.current = repositoryId;
+      commitRoute(next, { replace: true });
+    }
+  }, [
+    route,
+    repositories,
+    repositoriesStatus,
+    commitRoute,
+    lastOpenedRepositoryId,
+    rememberOpenedRepository,
+  ]);
 
   const openConversationTarget = useCallback(
     (target: { conversationId: string; repositoryId: string }) => {
@@ -2123,6 +2247,7 @@ export function WorkspaceShell({
     setRouteNotice(null);
     setMode('work');
     setCreatingTask(false);
+    rememberOpenedRepository(id);
     setSelectedRepositoryId(id);
     setSelectedConversationId(null);
     commitRoute({ repositoryId: id, conversationId: null, settings: null, activityId: null });
@@ -2458,6 +2583,7 @@ export function WorkspaceShell({
                   pendingHasMore={pendingHasMore}
                   pendingLoading={pendingStatus === 'loading'}
                   onOpenConversation={openConversation}
+                  onSwitchRepository={selectRepository}
                   onViewAllPending={() => openSettings('activity')}
                   onOpenRepositories={openRepositories}
                   onRepositoryAction={(action) => {
@@ -2508,7 +2634,10 @@ export function WorkspaceShell({
                     isAdmin={isAdmin}
                     adminUnlocked={adminUnlocked}
                     onAdminUnlock={() => ensureAdminUnlocked('绑定共享仓库')}
-                    onRepositoryBound={() => void loadRepositories(true)}
+                    onRepositoryBound={() => {
+                      void loadRepositories(true);
+                      void loadOrganizations();
+                    }}
                     onOpenRepositories={openRepositories}
                     onOpenActivity={openOrganizationActivity}
                     targetActivityId={route.activityId ?? null}
@@ -2622,6 +2751,51 @@ export function WorkspaceShell({
           onClose={() => setDetailsOpen(false)}
         />
       </div>
+
+      {adminGate ? (
+        <Modal
+          title="需要管理员权限"
+          description={
+            adminGate.target === 'chat'
+              ? 'Chat 仅对管理员开放。打开前需要先用管理员 Passkey 解锁当前浏览器会话。'
+              : 'SuperAgent 管理仅对管理员开放。打开前需要先用管理员 Passkey 解锁当前浏览器会话。'
+          }
+          onClose={() => {
+            if (!adminGateUnlocking) setAdminGate(null);
+          }}
+        >
+          {me.adminUnlockable ? (
+            <p className={styles.detailMuted}>
+              解锁只对当前浏览器会话有效；取消不会更改 Work 的当前位置。
+            </p>
+          ) : (
+            <p className={styles.detailMuted} role="status">
+              当前会话没有可用的管理员 Passkey 解锁方式。请先在“设置 → 安全”登记管理员
+              Passkey，或在服务器生成一次性恢复码后重新登记。
+            </p>
+          )}
+          <div className={styles.formActions}>
+            <button
+              type="button"
+              className={styles.secondaryButton}
+              disabled={adminGateUnlocking}
+              onClick={() => setAdminGate(null)}
+            >
+              取消
+            </button>
+            {me.adminUnlockable ? (
+              <button
+                type="button"
+                className={styles.primaryButton}
+                disabled={adminGateUnlocking}
+                onClick={() => void unlockAdminGate()}
+              >
+                {adminGateUnlocking ? '等待认证器…' : '用管理员 Passkey 解锁'}
+              </button>
+            ) : null}
+          </div>
+        </Modal>
+      ) : null}
 
       {addRepositoryOpen ? (
         <AddRepositoryDialog
