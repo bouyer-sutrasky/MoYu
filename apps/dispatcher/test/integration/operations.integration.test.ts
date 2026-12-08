@@ -2394,6 +2394,54 @@ describe('M4 task operations, reconciliation and GitHub import on real PostgreSQ
     expect(task.state).toBe('blocked');
     expect(task.stopEvidence).toMatchObject({ nextStep: 'recheck-stop', launch: 'timed-out' });
   }, 30_000);
+  it('reopens a completed ticket and records the owner and the new count', async () => {
+    const fixture = await seed({ state: 'completed' });
+    await testDatabase.pool.query(
+      `update task_links
+          set runtime_ended = $2::jsonb, reopen_count = 2
+        where id = $1`,
+      [
+        fixture.taskId,
+        JSON.stringify({ at: '2026-11-03T12:00:00.000Z', by: 'human', outcome: 'completed' }),
+      ],
+    );
+    const operationId = await insertOperation(
+      fixture,
+      'reopen',
+      `reopen-${Date.now()}`,
+      {},
+      fixture.ownerId,
+    );
+    const logger = createConsoleLogger('test');
+    fakeBridge.operationState = 'succeeded';
+    fakeBridge.operationEvidence = {};
+
+    await operationsOnce(testDatabase.pool, config, fixture.repository, client, logger);
+    await makeOperationsDue();
+    await operationsOnce(testDatabase.pool, config, fixture.repository, client, logger);
+
+    const task = await testDatabase.pool.query(
+      `select state, reopen_count as "reopenCount", reopened_by as "reopenedBy",
+              reopened_at as "reopenedAt", runtime_ended as "runtimeEnded"
+         from task_links where id = $1`,
+      [fixture.taskId],
+    );
+    expect(fakeBridge.calls.at(-1)).toMatchObject({ kind: 'reopen', ticketId: fixture.ticketId });
+    expect(task.rows[0]).toMatchObject({
+      state: 'queued',
+      reopenCount: 3,
+      reopenedBy: fixture.ownerId,
+      runtimeEnded: {},
+    });
+    expect(task.rows[0]?.reopenedAt).toBeInstanceOf(Date);
+    const settled = await testDatabase.pool.query(
+      `select state from task_operations where id = $1`,
+      [operationId],
+    );
+    expect(settled.rows[0]?.state).toBe('succeeded');
+    fakeBridge.operationEvidence = {};
+  }, 30_000);
+
   it('keeps approval parameters through lease waiting and audits the decision after it runs', async () => {
     const fixture = await seed({ state: 'awaiting_review' });
     await insertApproval(fixture, 'runtime-approval-lease');

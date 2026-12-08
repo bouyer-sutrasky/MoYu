@@ -106,7 +106,8 @@ async function taskRow(taskId) {
     `select id, conversation_id as "conversationId", state, version, upstream_ticket_id as "ticketId",
             pending_approvals as "pendingApprovals", completed_confirmed_by as "confirmedBy",
             completed_confirmed_at as "confirmedAt", reopened_at as "reopenedAt",
-            reopen_count as "reopenCount", runtime_ended as "runtimeEnded"
+            reopened_by as "reopenedBy", reopen_count as "reopenCount",
+            runtime_ended as "runtimeEnded"
        from task_links where id = $1`,
     [taskId],
   );
@@ -363,25 +364,39 @@ async function main() {
   await capture(first, 'completed');
 
   // 5. The owner reopens the same Ticket and continues with a new instruction.
+  const beforeReopen = await taskRow(first.taskId);
   const reopen = await command(first.taskId, 'reopen');
   record('reopenResponse', {
     status: reopen.status,
     operation: reopen.body?.data?.operation?.kind,
   });
-  await waitFor('the reopened task to leave completed', async () => {
+  // The dispatcher settles the reopen and writes the audit (reopened_at/by and
+  // reopen_count+1); sampling only the projected state would record the count
+  // before that transaction committed.
+  const reopened = await waitFor('the reopen to settle with its audit', async () => {
     const task = await taskRow(first.taskId);
-    return task.state !== 'completed' ? task : false;
+    return task.state !== 'completed' &&
+      task.reopenCount === beforeReopen.reopenCount + 1 &&
+      task.reopenedAt
+      ? task
+      : false;
   });
-  const reopened = await taskRow(first.taskId);
   const runtimeReopened = await ticket(firstTicket);
   record('reopened', {
     state: reopened.state,
     sameTicket: reopened.ticketId === firstTicket,
+    reopenCountBefore: beforeReopen.reopenCount,
     reopenCount: reopened.reopenCount,
+    reopenedBy: reopened.reopenedBy,
+    reopenedAt: reopened.reopenedAt,
     runtimeEnded: runtimeReopened.ended,
     runtimeState: runtimeReopened.state,
   });
   if (reopened.ticketId !== firstTicket) fail('reopen changed the runtime ticket');
+  if (reopened.reopenCount !== beforeReopen.reopenCount + 1) {
+    fail('the reopen audit did not increment reopen_count');
+  }
+  if (!reopened.reopenedBy) fail('the reopen audit did not record the owner');
   if (runtimeReopened.ended) fail('the runtime ticket stayed ended after reopen');
   const reopenedMessage = await message(
     first.conversationId,
