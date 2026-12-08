@@ -1,7 +1,12 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { loadLastTaskRepositoryId, saveLastTaskRepositoryId } from './repositoryPreference.ts';
+import {
+  loadLastOpenedRepositoryId,
+  loadLastTaskRepositoryId,
+  saveLastOpenedRepositoryId,
+  saveLastTaskRepositoryId,
+} from './repositoryPreference.ts';
 
 function memoryStorage() {
   const values = new Map();
@@ -44,4 +49,19 @@ test('storage failures do not break task navigation', () => {
   };
   assert.doesNotThrow(() => saveLastTaskRepositoryId(OWNER, REPOSITORY, storage));
   assert.equal(loadLastTaskRepositoryId(OWNER, storage), null);
+});
+
+test('last opened repository is independent from the last task repository', () => {
+  const storage = memoryStorage();
+  saveLastTaskRepositoryId(OWNER, REPOSITORY, storage);
+  saveLastOpenedRepositoryId(OWNER, '22222222-2222-4222-8222-222222222222', storage);
+  assert.equal(loadLastOpenedRepositoryId(OWNER, storage), '22222222-2222-4222-8222-222222222222');
+  assert.equal(loadLastTaskRepositoryId(OWNER, storage), REPOSITORY);
+  assert.equal(loadLastOpenedRepositoryId('owner-b', storage), null);
+});
+
+test('an unavailable last opened repository preference falls back without throwing', () => {
+  assert.equal(loadLastOpenedRepositoryId(OWNER, null), null);
+  assert.doesNotThrow(() => saveLastOpenedRepositoryId(OWNER, REPOSITORY, null));
+  assert.doesNotThrow(() => saveLastOpenedRepositoryId('', REPOSITORY, memoryStorage()));
 });

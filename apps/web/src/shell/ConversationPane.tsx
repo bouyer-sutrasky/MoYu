@@ -70,6 +70,8 @@ interface ConversationPaneProps {
   pendingHasMore: boolean;
   pendingLoading: boolean;
   onOpenConversation: (conversationId: string) => void;
+  /** Replaces the current Work repository from the home page switcher. */
+  onSwitchRepository: (repositoryId: string) => void;
   onViewAllPending: () => void;
   onRepositoryAction: (action: 'wake' | 'sleep' | 'retry' | 'retry_stop' | 'prepare') => void;
   repositoryActionBusy: boolean;
@@ -193,6 +195,7 @@ export function ConversationPane({
   pendingHasMore,
   pendingLoading,
   onOpenConversation,
+  onSwitchRepository,
   onViewAllPending,
   onRepositoryAction,
   repositoryActionBusy,
@@ -283,6 +286,7 @@ export function ConversationPane({
     return (
       <WorkbenchHome
         repository={repository}
+        repositories={repositories}
         conversations={conversations}
         conversationsLoading={conversationsLoading}
         pendingConversations={pendingConversations}
@@ -292,6 +296,7 @@ export function ConversationPane({
         organization={organization}
         publications={publications}
         onNewTask={onNewTask}
+        onSwitchRepository={onSwitchRepository}
         onOpenConversation={onOpenConversation}
         onOpenPublication={onOpenPublication}
         onViewAllPending={onViewAllPending}
