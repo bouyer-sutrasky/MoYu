@@ -11,7 +11,7 @@
 | 阶段 | 修订 | 说明 |
 | --- | --- | --- |
 | Before | `b40bf03ffe21f5437b7c8cf05fc8b72ca516e928` | `main`，Issue #137 合并后的基线 |
-| After | `ebefefe41799625af3d692710bfbffd66a24a394` | PR #139 修订后的实现提交（随文档提交记录） |
+| After | `c5d426ad9cbacee750464ca1d6af56537130029d` | PR #139 修订后的实现提交（截图取自该树；其后的 `0ddb2b2` 只追加 API 测试断言，未改 UI） |
 
 Before 采集目录为 `before-20261208T150623Z`，After 采集目录为
 `after-20261208T173324Z`。Before 修订 `b40bf03` 未变，仍可直接对照。
@@ -36,7 +36,7 @@ cd /root/src/work-menu-git-clone-b4f8496331c3
 pnpm build
 M5B_MATRIX_UPSTREAM_BUILD=/root/src/upstream/m5b-admission-build21 \
 M5B_MATRIX_PG_PORT=55435 bash scripts/m5b/matrix/stack.sh up
-M5B_PHASE=after M5B_REVISION=ebefefe41799625af3d692710bfbffd66a24a394 \
+M5B_PHASE=after M5B_REVISION=c5d426ad9cbacee750464ca1d6af56537130029d \
   node scripts/e2e-issue-138.mjs
 bash scripts/m5b/matrix/stack.sh down
 ```
@@ -46,7 +46,7 @@ bash scripts/m5b/matrix/stack.sh down
 
 ## 结果
 
-| 检查 | Before（b40bf03） | After（ebefefe） |
+| 检查 | Before（b40bf03） | After（c5d426a） |
 | --- | --- | --- |
 | 会话行内的菜单触发按钮 | 0 | 1（每行对应一个任务） |
 | 会话标题区的菜单触发按钮 | 1 | 0 |
@@ -107,7 +107,9 @@ API 集成测试覆盖三条绑定路径：预检失败时数据库不写入 `or
 成员读取仍看不到该仓库（列表不返回、运行时接口 404），确认后才写入
 `organization_id`；握手始终不确认时绑定返回 409、两个列都为空、成员访问保持关闭。
 `0041` 迁移新增 `repositories.pending_organization_id`，成员访问只由
-`organization_id` 推导，因此切换全程（含失败回滚）都不会提前开放。
+`organization_id` 推导，因此切换全程（含失败回滚）都不会提前开放。三条路径都额外断言
+bridge 的 `/bridge/v1/mode` 从未被调用，即旧 Runtime 在拒绝、挂起和未确认三种情况下都
+保留个人模式，而不是依赖数据库回滚恢复。
 
 ## 未验证项与限制
 
