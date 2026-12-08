@@ -3648,28 +3648,75 @@ describe('member-initiated rollback', () => {
     await stageEnqueuedOperation();
     harness.publisher.rollbackState = 'merged';
 
-    // A second connection holds the operation row, so the worker's locked read must
-    // wait. The lease is transferred and committed while it waits; the worker then
-    // has to observe the new claim and write nothing.
-    const blocker = new Client({ connectionString: testDatabase.url });
-    await blocker.connect();
-    const [before] = await harness.database
-      .select({ id: publicationMergeOperations.id })
+    // Let the worker claim the operation and enter the tree read first; only then
+    // does the second connection take the operation row, so this test really
+    // exercises the result-write transaction instead of a blocked claim.
+    const [operationBefore] = await harness.database
+      .select()
       .from(publicationMergeOperations)
       .where(eq(publicationMergeOperations.publicationId, harness.publicationId));
+    let inTreeRead: () => void = () => undefined;
+    const treeReadStarted = new Promise<void>((resolve) => {
+      inTreeRead = resolve;
+    });
+    let releaseTreeRead: () => void = () => undefined;
+    const treeReadGate = new Promise<void>((resolve) => {
+      releaseTreeRead = resolve;
+    });
+    const publisher = new Proxy(harness.publisher as object, {
+      get(target, property, receiver) {
+        if (property === 'getCommit') {
+          return async (fullName: string, sha: string) => {
+            if (sha === ROLLBACK_MERGED) {
+              inTreeRead();
+              await treeReadGate;
+            }
+            return (
+              target as { getCommit: (name: string, commit: string) => Promise<unknown> }
+            ).getCommit(fullName, sha);
+          };
+        }
+        const value = Reflect.get(target, property, receiver);
+        return typeof value === 'function' ? value.bind(target) : value;
+      },
+    });
+    const workerRun = processPublicationMergeOperations(
+      {
+        config: harness.config,
+        database: harness.database,
+        publisher: publisher as typeof harness.publisher,
+      },
+      logger,
+    );
+    await treeReadStarted;
+
+    // The worker holds a live claim and is inside the tree read. A transfer that
+    // commits while the result write waits must win.
+    const [claimed] = await harness.database
+      .select()
+      .from(publicationMergeOperations)
+      .where(eq(publicationMergeOperations.publicationId, harness.publicationId));
+    expect(claimed?.leaseToken).not.toBe(operationBefore?.leaseToken);
+    expect(claimed?.leaseToken).not.toBeNull();
+
+    const blocker = new Client({ connectionString: testDatabase.url });
+    await blocker.connect();
     try {
       await blocker.query('BEGIN');
       await blocker.query('SELECT id FROM publication_merge_operations WHERE id = $1 FOR UPDATE', [
-        before!.id,
+        claimed!.id,
       ]);
-      const pending = runMergeWorker();
-      await new Promise((resolve) => setTimeout(resolve, 300));
+      // The worker now fails the tree read and proceeds to the result write, which
+      // must wait for this connection.
+      harness.publisher.failMergedTreeRead = true;
+      releaseTreeRead();
+      await new Promise((resolve) => setTimeout(resolve, 250));
       await blocker.query(
         'UPDATE publication_merge_operations SET lease_token = gen_random_uuid(), last_checked_at = now(), updated_at = now() WHERE id = $1',
-        [before!.id],
+        [claimed!.id],
       );
       await blocker.query('COMMIT');
-      await pending;
+      await workerRun;
     } finally {
       await blocker.end();
     }
@@ -3679,11 +3726,72 @@ describe('member-initiated rollback', () => {
       .from(rollbackRequests)
       .where(eq(rollbackRequests.id, row!.id));
     expect(rollback?.state).not.toBe('merged');
+    expect(rollback?.mergedSha).toBeNull();
     const [publication] = await harness.database
       .select()
       .from(organizationPublications)
       .where(eq(organizationPublications.id, harness.publicationId));
     expect(publication?.rollbackState).not.toBe('merged');
+    expect(harness.publisher.enqueueCalls).toBe(0);
+    expect(harness.publisher.rollbackMergeCalls).toHaveLength(0);
+  });
+
+  it('keeps a late pending verdict from markMerged out of the rollback record', async () => {
+    const cookie = harness.cookies.get('Rikkanary') ?? '';
+    await initiate(cookie);
+    await runRollbackWorker();
+    const row = await latestRollback();
+    await requestRollbackMerge(adminCookie(), row!.id, row!.prHeadSha!);
+    await stageEnqueuedOperation();
+
+    // The tree read for the authorised head fails. While it runs, another worker
+    // takes the operation over without recording any rollback state.
+    harness.publisher.rollbackState = 'merged';
+    harness.publisher.failMergedTreeRead = true;
+    const stolenLease = randomUUID();
+    let raced = false;
+    const publisher = new Proxy(harness.publisher as object, {
+      get(target, property, receiver) {
+        if (property === 'getCommit') {
+          return async (fullName: string, sha: string) => {
+            if (!raced && sha === ROLLBACK_MERGED) {
+              raced = true;
+              await harness.database
+                .update(publicationMergeOperations)
+                .set({ leaseToken: stolenLease, updatedAt: new Date() })
+                .where(eq(publicationMergeOperations.publicationId, harness.publicationId));
+            }
+            return (
+              target as { getCommit: (name: string, commit: string) => Promise<unknown> }
+            ).getCommit(fullName, sha);
+          };
+        }
+        const value = Reflect.get(target, property, receiver);
+        return typeof value === 'function' ? value.bind(target) : value;
+      },
+    });
+    await processPublicationMergeOperations(
+      {
+        config: harness.config,
+        database: harness.database,
+        publisher: publisher as typeof harness.publisher,
+      },
+      logger,
+    );
+    expect(raced).toBe(true);
+
+    // The pending verdict was rejected with the claim, and the audit was not moved.
+    const [rollback] = await harness.database
+      .select()
+      .from(rollbackRequests)
+      .where(eq(rollbackRequests.id, row!.id));
+    expect(rollback?.state).toBe('open');
+    expect(rollback?.mergedSha).toBeNull();
+    const [operation] = await harness.database
+      .select()
+      .from(publicationMergeOperations)
+      .where(eq(publicationMergeOperations.publicationId, harness.publicationId));
+    expect(operation?.leaseToken).toBe(stolenLease);
     expect(harness.publisher.enqueueCalls).toBe(0);
     expect(harness.publisher.rollbackMergeCalls).toHaveLength(0);
   });

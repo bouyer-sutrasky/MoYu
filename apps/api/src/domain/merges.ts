@@ -1835,46 +1835,33 @@ async function markMerged(
       : rollbackRow
         ? await rollbackTreeVerdict(publisher, context.repository, rollbackRow, mergedSha)
         : 'unknown';
-    if (verdict === 'mismatch') {
-      await database
-        .update(rollbackRequests)
-        .set({
-          state: 'failed',
-          prState: 'merged',
-          prHeadSha: pull.headSha,
-          mergedSha,
-          mergedAt,
-          message: `回滚 PR 已合入（${(mergedSha ?? '').slice(0, 7)}），但合入提交的 Git tree 不是恢复目标；未标记已回滚，请核对后重新发起。`,
-          leaseToken: null,
-          leaseExpiresAt: null,
-          updatedAt: new Date(),
-        })
-        .where(and(rollbackWriteGuard(context), confirmedMergeGuard(mergedSha)));
-      await failOperation(
+    if (verdict === 'mismatch' || verdict === 'unknown') {
+      // Both non-success outcomes go through the locked writer for the same reason
+      // as the queue paths: a waiting update could otherwise write with a snapshot
+      // taken before another worker took the claim.
+      const { lost } = await writeRollbackVerdict(
         database,
-        context,
-        '回滚 PR 已合入，但合入提交的 Git tree 不是恢复目标；未标记已回滚。',
+        { operation: context.operation, leaseToken: context.leaseToken },
+        {
+          headSha: pull.headSha,
+          mergeCommitSha: mergedSha,
+          mergedAt: pull.mergedAt ? new Date(pull.mergedAt) : new Date(),
+        },
+        verdict,
       );
-      return false;
-    }
-    if (verdict === 'unknown') {
-      // A read failure is not an outcome. Keep the rollback pending on the real
-      // SHA and put the operation back into its retryable audit state, which only
-      // re-reads remote facts and never calls the merge API again.
-      await database
-        .update(rollbackRequests)
-        .set({
-          state: 'open',
-          prState: 'merged',
-          prHeadSha: pull.headSha,
-          mergedSha,
-          mergedAt,
-          message: `回滚 PR 已合入（${(mergedSha ?? '').slice(0, 7)}），但暂时无法核对合入提交的 Git tree；稍后重试。`,
-          leaseToken: null,
-          leaseExpiresAt: null,
-          updatedAt: new Date(),
-        })
-        .where(and(rollbackWriteGuard(context), confirmedMergeGuard(mergedSha)));
+      // The claim was lost: the newer worker owns the outcome, so this round must
+      // not also write the authorisation state below.
+      if (lost) return false;
+      if (verdict === 'mismatch') {
+        await failOperation(
+          database,
+          context,
+          '回滚 PR 已合入，但合入提交的 Git tree 不是恢复目标；未标记已回滚。',
+        );
+        return false;
+      }
+      // A read failure is not an outcome. Keep the operation in its retryable audit
+      // state, which only re-reads remote facts and never calls the merge API again.
       await markOperation(database, context.operation.id, context.leaseToken, {
         state: 'enqueued',
         message: '回滚 PR 已合入；暂时无法核对合入提交的 Git tree，稍后重试。',
@@ -2012,22 +1999,6 @@ function recordedRollbackVerdict(
   return row && mergedSha !== null && row.state === 'merged' && row.mergedSha === mergedSha
     ? 'match'
     : null;
-}
-
-/**
- * The claim that must still hold for a rollback verdict write: the operation is
- * still leased to this worker and has not reached a terminal state.
- */
-function rollbackWriteGuard(context: ProcessContext) {
-  return and(
-    eq(rollbackRequests.id, context.operation.rollbackRequestId!),
-    sql`exists (
-      select 1 from ${publicationMergeOperations}
-      where ${publicationMergeOperations.id} = ${context.operation.id}
-        and ${publicationMergeOperations.leaseToken} = ${context.leaseToken}
-        and ${publicationMergeOperations.state} not in ('merged', 'failed', 'superseded', 'dequeued')
-    )`,
-  );
 }
 
 /** Refuses to overwrite a rollback row already merged for this exact commit. */
@@ -2231,9 +2202,19 @@ async function writeRollbackVerdict(
   let written = false;
   let lost = false;
   await database.transaction(async (transaction) => {
-    // Lock the operation row before reading the claim. A plain read would let a
-    // newer worker take the lease while this statement waits on the rollback row,
-    // and the old snapshot would then still be accepted.
+    // Lock the rollback row FIRST, then the operation row. Any writer that could
+    // hold the rollback row while the lease moves (another worker finishing the
+    // same rollback, or an independent sync) is thereby serialized ahead of the
+    // lease check, so the check below can never run on a snapshot that predates a
+    // transfer. Locking the operation row before the rollback row would leave that
+    // window open while this statement waits on the rollback row.
+    const [locked] = await transaction
+      .select({ id: rollbackRequests.id })
+      .from(rollbackRequests)
+      .where(eq(rollbackRequests.id, claim.operation.rollbackRequestId!))
+      .for('update')
+      .limit(1);
+    if (!locked) return;
     const [claimed] = await transaction
       .select({
         id: publicationMergeOperations.id,
