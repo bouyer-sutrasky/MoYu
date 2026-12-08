@@ -16,7 +16,7 @@
  */
 import { chmodSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
-import { dirname, join } from 'node:path';
+import { dirname, join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { chromium } from 'playwright';
@@ -448,7 +448,7 @@ async function main() {
   await capture(first, 'reviewed');
 
   checks.finishedAt = new Date().toISOString();
-  checks.screenshots = screenshots.map((path) => path.slice(ROOT.length + 1));
+  checks.screenshots = screenshots.map((path) => relative(ROOT, path));
   checks.accepted = true;
   writeFileSync(join(RUN, 'checks.json'), `${JSON.stringify(checks, null, 2)}\n`);
   console.log('accepted=true');
