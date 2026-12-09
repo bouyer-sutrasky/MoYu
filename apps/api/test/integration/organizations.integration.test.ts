@@ -4,7 +4,7 @@ import { createServer, type Server } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import { and, eq, sql } from 'drizzle-orm';
+import { and, eq, or, sql } from 'drizzle-orm';
 import type { FastifyInstance } from 'fastify';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 
@@ -78,6 +78,9 @@ case "$*" in
   *repos/acme/preflight-target*) echo '{"id":905,"full_name":"acme/preflight-target","default_branch":"main","private":true,"owner":{"id":501,"login":"acme","type":"Organization"},"permissions":{"admin":true,"push":true}}' ;;
   *repos/acme/held-binding*) echo '{"id":906,"full_name":"acme/held-binding","default_branch":"main","private":true,"owner":{"id":501,"login":"acme","type":"Organization"},"permissions":{"admin":true,"push":true}}' ;;
   *repos/acme/unconfirmed*) echo '{"id":907,"full_name":"acme/unconfirmed","default_branch":"main","private":true,"owner":{"id":501,"login":"acme","type":"Organization"},"permissions":{"admin":true,"push":true}}' ;;
+  *repos/acme/old-shared*) echo '{"id":908,"full_name":"acme/old-shared","default_branch":"main","private":true,"owner":{"id":501,"login":"acme","type":"Organization"},"permissions":{"admin":true,"push":true}}' ;;
+  *repos/acme/dup-binding*) echo '{"id":909,"full_name":"acme/dup-binding","default_branch":"main","private":true,"owner":{"id":501,"login":"acme","type":"Organization"},"permissions":{"admin":true,"push":true}}' ;;
+  *repos/acme/new-binding*) echo '{"id":910,"full_name":"acme/new-binding","default_branch":"main","private":true,"owner":{"id":501,"login":"acme","type":"Organization"},"permissions":{"admin":true,"push":true}}' ;;
   *repos/acme/second*) echo '{"id":904,"full_name":"acme/second","default_branch":"main","private":true,"owner":{"id":501,"login":"acme","type":"Organization"},"permissions":{"admin":true,"push":true}}' ;;
   *repos/acme/user-repo*) echo '{"id":901,"full_name":"acme/user-repo","default_branch":"main","private":true,"owner":{"id":777,"login":"acme","type":"User"},"permissions":{"admin":true,"push":true}}' ;;
   *repos/other/widgets*) echo '{"id":902,"full_name":"other/widgets","default_branch":"main","private":true,"owner":{"id":502,"login":"other","type":"Organization"},"permissions":{"admin":true,"push":true}}' ;;
@@ -302,6 +305,19 @@ async function bind(login: string, fullName: string) {
   });
 }
 
+/** Waits until the binding attempt for this repository has claimed its marker. */
+async function waitForPendingClaim(repositoryId: string): Promise<void> {
+  for (let attempt = 0; attempt < 200; attempt += 1) {
+    const [row] = await harness.database
+      .select({ token: repositories.pendingBindingToken })
+      .from(repositories)
+      .where(eq(repositories.id, repositoryId));
+    if (row?.token) return;
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+  throw new Error('binding attempt never claimed the pending marker');
+}
+
 /** Removes a repository row created by a binding test so later cases start clean. */
 async function removeBoundTestRepository(repositoryId: string): Promise<void> {
   await harness.database.delete(repositories).where(eq(repositories.id, repositoryId));
@@ -496,6 +512,157 @@ describe('organisation workspace, binding and private-data isolation', () => {
       expect(memberRepositories.some((item) => item.id === repository!.id)).toBe(false);
     } finally {
       supervisorStatusPending = false;
+      await removeBoundTestRepository(repository!.id);
+    }
+  });
+
+  it('refuses to restore an old shared target while a new binding is in flight', async () => {
+    process.env.TEST_BRIDGE_TOKEN = 'repository-specific-token-0123456789';
+    const liveBridge = `http://127.0.0.1:${(modeBridge.address() as { port: number }).port}`;
+    const adminId = harness.idsByLogin.get('sutrasky')!;
+    const [oldTarget] = await harness.database
+      .insert(repositories)
+      .values({
+        ownerId: adminId,
+        organizationId: harness.organizationId,
+        fullName: 'acme/old-shared',
+        githubRepositoryId: 908,
+        defaultBranch: 'main',
+        status: 'sleeping',
+        deletionState: 'removed',
+        removedAt: new Date(),
+      })
+      .returning();
+    const [newTarget] = await harness.database
+      .insert(repositories)
+      .values({
+        ownerId: adminId,
+        fullName: 'acme/new-binding',
+        githubRepositoryId: 910,
+        defaultBranch: 'main',
+        status: 'active',
+        bridgeUrl: liveBridge,
+        bridgeCredentialRef: 'TEST_BRIDGE_TOKEN',
+      })
+      .returning();
+    let releaseSwitch!: () => void;
+    supervisorSwitchHold = new Promise<void>((resolve) => {
+      releaseSwitch = resolve;
+    });
+    modeCalls = [];
+    try {
+      const pending = bind('sutrasky', 'acme/new-binding');
+      // Surface an early refusal instead of waiting out the whole timeout.
+      const early = await Promise.race([
+        waitForPendingClaim(newTarget!.id).then(() => null),
+        pending,
+      ]);
+      if (early) throw new Error(`bind returned early: ${early.statusCode} ${early.body}`);
+
+      // The old shared repository is removed, so restoring it is otherwise
+      // allowed. While the new binding only holds a pending marker, the restore
+      // must still see a target and refuse: otherwise the in-flight binding
+      // confirms later and the organisation ends up with two shared rows.
+      const restore = await harness.app.inject({
+        method: 'POST',
+        url: '/api/v1/repositories',
+        headers: { cookie: harness.cookiesByLogin.get('sutrasky')! },
+        payload: { fullName: 'acme/old-shared' },
+      });
+      expect(restore.statusCode).toBe(409);
+      expect(restore.json().error.message).toContain('第二个共享目标');
+
+      releaseSwitch();
+      const bound = await pending;
+      expect(bound.statusCode).toBe(200);
+
+      // The organisation exposes exactly one shared repository.
+      const targets = await harness.database
+        .select({ id: repositories.id, fullName: repositories.fullName })
+        .from(repositories)
+        .where(
+          and(
+            or(
+              eq(repositories.organizationId, harness.organizationId),
+              eq(repositories.pendingOrganizationId, harness.organizationId),
+            ),
+            sql`${repositories.deletionState} <> 'removed'`,
+          ),
+        );
+      expect(targets).toEqual([{ id: newTarget!.id, fullName: 'acme/new-binding' }]);
+      const [oldRow] = await harness.database
+        .select({ deletionState: repositories.deletionState })
+        .from(repositories)
+        .where(eq(repositories.id, oldTarget!.id));
+      expect(oldRow?.deletionState).toBe('removed');
+    } finally {
+      supervisorSwitchHold = null;
+      await removeBoundTestRepository(newTarget!.id);
+      await removeBoundTestRepository(oldTarget!.id);
+    }
+  }, 20_000);
+
+  it('allows one switch per repository and never undoes a confirmed binding', async () => {
+    process.env.TEST_BRIDGE_TOKEN = 'repository-specific-token-0123456789';
+    const liveBridge = `http://127.0.0.1:${(modeBridge.address() as { port: number }).port}`;
+    const adminId = harness.idsByLogin.get('sutrasky')!;
+    const [repository] = await harness.database
+      .insert(repositories)
+      .values({
+        ownerId: adminId,
+        fullName: 'acme/dup-binding',
+        githubRepositoryId: 909,
+        defaultBranch: 'main',
+        status: 'active',
+        bridgeUrl: liveBridge,
+        bridgeCredentialRef: 'TEST_BRIDGE_TOKEN',
+      })
+      .returning();
+    let releaseSwitch!: () => void;
+    supervisorSwitchHold = new Promise<void>((resolve) => {
+      releaseSwitch = resolve;
+    });
+    supervisorCalls = [];
+    const switchCalls = () =>
+      supervisorCalls.filter((call) => call.endsWith('/github/switch')).length;
+    try {
+      const first = bind('sutrasky', 'acme/dup-binding');
+      await waitForPendingClaim(repository!.id);
+
+      // A duplicate submission shares the organisation and the repository. It
+      // must not start a second switch, and its failure must not clear the
+      // pending marker the first attempt owns.
+      const duplicate = await bind('sutrasky', 'acme/dup-binding');
+      expect(duplicate.statusCode).toBe(409);
+      expect(duplicate.json().error.message).toContain('正在切换');
+      expect(switchCalls()).toBe(1);
+
+      releaseSwitch();
+      expect((await first).statusCode).toBe(200);
+      let [row] = await harness.database
+        .select()
+        .from(repositories)
+        .where(eq(repositories.id, repository!.id));
+      expect(row?.organizationId).toBe(harness.organizationId);
+      expect(row?.pendingOrganizationId).toBeNull();
+      expect(row?.pendingBindingToken).toBeNull();
+
+      // A later request that fails must not revoke the confirmed binding.
+      await harness.database
+        .update(repositories)
+        .set({ bridgeUrl: 'http://127.0.0.1:9' })
+        .where(eq(repositories.id, repository!.id));
+      const failing = await bind('sutrasky', 'acme/dup-binding');
+      expect(failing.statusCode).toBe(409);
+      [row] = await harness.database
+        .select()
+        .from(repositories)
+        .where(eq(repositories.id, repository!.id));
+      expect(row?.organizationId).toBe(harness.organizationId);
+      expect(row?.pendingOrganizationId).toBeNull();
+      expect(row?.pendingBindingToken).toBeNull();
+    } finally {
+      supervisorSwitchHold = null;
       await removeBoundTestRepository(repository!.id);
     }
   });
@@ -1037,51 +1204,77 @@ describe('organisation workspace, binding and private-data isolation', () => {
     expect(activeTargets).toEqual([{ id: second!.id, fullName: 'acme/second' }]);
   });
 
-  it('serialises a concurrent restore and bind so only one shared target survives', async () => {
+  it('serialises a concurrent restore and bind so at most one shared target survives', async () => {
+    process.env.TEST_BRIDGE_TOKEN = 'repository-specific-token-0123456789';
+    const liveBridge = `http://127.0.0.1:${(modeBridge.address() as { port: number }).port}`;
     await harness.database
       .update(repositories)
       .set({ deletionState: 'removed', removedAt: new Date() })
       .where(eq(repositories.fullName, 'acme/second'));
+    // Give the pending row a usable Runtime binding so the bind can actually
+    // complete when it wins the organisation lock.
+    await harness.database
+      .update(repositories)
+      .set({ bridgeUrl: liveBridge, bridgeCredentialRef: 'TEST_BRIDGE_TOKEN' })
+      .where(eq(repositories.fullName, 'acme/admin-new'));
     const cookie = { cookie: harness.cookiesByLogin.get('sutrasky')! };
-    const [restore, bindNew] = await Promise.all([
-      harness.app.inject({
-        method: 'POST',
-        url: '/api/v1/repositories',
-        headers: cookie,
-        payload: { fullName: 'acme/widgets' },
-      }),
-      harness.app.inject({
-        method: 'POST',
-        url: `/api/v1/organizations/${harness.organizationId}/repository`,
-        headers: cookie,
-        payload: { fullName: 'acme/admin-new' },
-      }),
-    ]);
-    const statuses = [restore.statusCode, bindNew.statusCode];
-    expect(statuses.filter((status) => status >= 200 && status < 300)).toHaveLength(1);
-    expect(statuses.filter((status) => status === 409)).toHaveLength(1);
-    const activeTargets = await harness.database
-      .select({ id: repositories.id, fullName: repositories.fullName })
-      .from(repositories)
-      .where(
-        and(
-          eq(repositories.organizationId, harness.organizationId),
-          sql`${repositories.deletionState} <> 'removed'`,
-        ),
-      );
-    expect(activeTargets).toHaveLength(1);
+    try {
+      const [restore, bindNew] = await Promise.all([
+        harness.app.inject({
+          method: 'POST',
+          url: '/api/v1/repositories',
+          headers: cookie,
+          payload: { fullName: 'acme/widgets' },
+        }),
+        harness.app.inject({
+          method: 'POST',
+          url: `/api/v1/organizations/${harness.organizationId}/repository`,
+          headers: cookie,
+          payload: { fullName: 'acme/admin-new' },
+        }),
+      ]);
+      const statuses = [restore.statusCode, bindNew.statusCode];
+      const succeeded = (status: number) => status >= 200 && status < 300;
+      if (!statuses.every((status) => succeeded(status) || status === 409)) {
+        throw new Error(
+          `unexpected statuses ${statuses.join(',')}: restore=${restore.body} bind=${bindNew.body}`,
+        );
+      }
+      // Both requests take the organisation lock, so they cannot both succeed.
+      // Both requests take the organisation lock, so exactly one wins.
+      expect(statuses.filter(succeeded)).toHaveLength(1);
+      expect(statuses.filter((status) => status === 409)).toHaveLength(1);
 
-    // Restore the deterministic state the remaining assertions expect: the
-    // original widgets target active, no second target, no admin-new row.
-    await harness.database.delete(repositories).where(eq(repositories.fullName, 'acme/admin-new'));
-    await harness.database
-      .update(repositories)
-      .set({ deletionState: 'none', removedAt: null, status: 'active' })
-      .where(eq(repositories.id, harness.repositoryId));
-    await harness.database
-      .update(repositories)
-      .set({ deletionState: 'removed', removedAt: new Date() })
-      .where(eq(repositories.fullName, 'acme/second'));
+      // The restore is refused while another repository holds a pending or
+      // confirmed target, so a losing bind can leave zero targets but never two.
+      const activeTargets = await harness.database
+        .select({ id: repositories.id, fullName: repositories.fullName })
+        .from(repositories)
+        .where(
+          and(
+            or(
+              eq(repositories.organizationId, harness.organizationId),
+              eq(repositories.pendingOrganizationId, harness.organizationId),
+            ),
+            sql`${repositories.deletionState} <> 'removed'`,
+          ),
+        );
+      expect(activeTargets.length).toBeLessThanOrEqual(1);
+    } finally {
+      // Restore the deterministic state the remaining assertions expect: the
+      // original widgets target active, no second target, no admin-new row.
+      await harness.database
+        .delete(repositories)
+        .where(eq(repositories.fullName, 'acme/admin-new'));
+      await harness.database
+        .update(repositories)
+        .set({ deletionState: 'none', removedAt: null, status: 'active' })
+        .where(eq(repositories.id, harness.repositoryId));
+      await harness.database
+        .update(repositories)
+        .set({ deletionState: 'removed', removedAt: new Date() })
+        .where(eq(repositories.fullName, 'acme/second'));
+    }
   });
 
   it('rejects every Chat and Superagent management call before the backend without admin unlock', async () => {

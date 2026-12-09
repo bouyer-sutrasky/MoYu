@@ -89,7 +89,7 @@ pnpm --filter @moyu/supervisor exec vitest run test/git-cache.test.ts test/provi
                                             通过（26 个测试）
 pnpm --filter @moyu/supervisor exec vitest run test/shared-switch.test.ts
                                             通过（真实 socket 连通性预检）
-pnpm test:integration                       通过（db 81、api 297、dispatcher 134、
+pnpm test:integration                       通过（db 81、api 299、dispatcher 134、
                                             supervisor 4；1 个既有 skip）
 ```
 
@@ -110,6 +110,20 @@ API 集成测试覆盖三条绑定路径：预检失败时数据库不写入 `or
 `organization_id` 推导，因此切换全程（含失败回滚）都不会提前开放。三条路径都额外断言
 bridge 的 `/bridge/v1/mode` 从未被调用，即旧 Runtime 在拒绝、挂起和未确认三种情况下都
 保留个人模式，而不是依赖数据库回滚恢复。
+
+`0042` 迁移新增 `pending_binding_token` / `pending_binding_started_at`，把待确认状态绑到
+一次具体的绑定尝试上：
+
+- 同一仓库同一时间只允许一次有效切换；重复提交在组织锁内看到仍在有效期的标记后返回
+  409，不会启动第二次切换（`allows one switch per repository and never undoes a confirmed
+  binding` 断言 `github/switch` 只被调用一次）。
+- 确认和回滚只在 `pending_binding_token` 仍属于本次尝试时更新；随后失败的重复请求无法
+  撤销已经确认的绑定。
+- 旧仓库恢复流程与绑定确认都在同一组织锁下同时校验 `organization_id` 与
+  `pending_organization_id`；回归用例挂起新仓库握手时恢复旧仓库会被拒绝，最终断言组织
+  最多暴露一个共享仓库（`refuses to restore an old shared target while a new binding is
+  in flight`）。标记超过 `SHARED_BINDING_CLAIM_TTL_MS`（默认 600000）后可被重试接管，避免
+  中途崩溃的进程永久占住仓库。
 
 ## 未验证项与限制
 

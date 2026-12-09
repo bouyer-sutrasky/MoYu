@@ -1,4 +1,6 @@
-import { and, eq, inArray, or, sql } from 'drizzle-orm';
+import { randomUUID } from 'node:crypto';
+
+import { and, eq, inArray, ne, or, sql } from 'drizzle-orm';
 
 import type {
   OrganizationData,
@@ -172,6 +174,12 @@ export async function bindOrganizationRepository(
   const supervisor = createSupervisorClient(config);
   let boundRepositoryId: string | null = null;
   let switchPending = false;
+  /**
+   * Identifies the single switch this request owns. Confirmation and rollback
+   * only ever touch the pending marker while it still carries this token, so a
+   * duplicate or losing request cannot clear a binding someone else confirmed.
+   */
+  let attemptToken: string | null = null;
 
   // Preflight the shared configuration before writing anything: the supervisor
   // verifies the pinned identity and a live broker for this target while the
@@ -269,14 +277,32 @@ export async function bindOrganizationRepository(
           // Keep `organizationId` null until the broker handshake is confirmed.
           // Members derive access from that column, so the switch cannot open
           // member access early even while the runtime is being replaced.
+          //
+          // The organisation row is locked for this whole read-and-claim, so a
+          // duplicate request for the same repository serialises behind it and
+          // then sees either a live attempt (refused) or the confirmed binding.
+          const now = new Date();
+          const claimStartedAt = existing.pendingBindingStartedAt;
+          const liveAttempt =
+            existing.pendingBindingToken !== null &&
+            claimStartedAt !== null &&
+            now.getTime() - claimStartedAt.getTime() < config.sharedBindingClaimTtlMs;
+          if (liveAttempt) {
+            throw ApiProblem.conflict(
+              '该仓库正在切换为共享仓库；请等待当前绑定结束后再重试，成员访问仍保持关闭',
+            );
+          }
           switchPending = true;
+          attemptToken = randomUUID();
           await transaction
             .update(repositories)
             .set({
               pendingOrganizationId: organizationId,
+              pendingBindingToken: attemptToken,
+              pendingBindingStartedAt: now,
               githubRepositoryId: binding.githubRepositoryId,
               defaultBranch: binding.defaultBranch,
-              updatedAt: new Date(),
+              updatedAt: now,
             })
             .where(eq(repositories.id, existing.id));
         } else {
@@ -288,6 +314,8 @@ export async function bindOrganizationRepository(
             .set({
               organizationId,
               pendingOrganizationId: null,
+              pendingBindingToken: null,
+              pendingBindingStartedAt: null,
               githubRepositoryId: binding.githubRepositoryId,
               defaultBranch: binding.defaultBranch,
               updatedAt: new Date(),
@@ -301,6 +329,8 @@ export async function bindOrganizationRepository(
           .update(repositories)
           .set({
             pendingOrganizationId: null,
+            pendingBindingToken: null,
+            pendingBindingStartedAt: null,
             githubRepositoryId: binding.githubRepositoryId,
             defaultBranch: binding.defaultBranch,
             updatedAt: new Date(),
@@ -315,6 +345,8 @@ export async function bindOrganizationRepository(
         ownerId: auth.owner.id,
         organizationId: null,
         pendingOrganizationId: null,
+        pendingBindingToken: null,
+        pendingBindingStartedAt: null,
         fullName: binding.fullName,
         githubRepositoryId: binding.githubRepositoryId,
         defaultBranch: binding.defaultBranch,
@@ -345,6 +377,8 @@ export async function bindOrganizationRepository(
   // both succeed; only then is the binding confirmed.
   if (switchPending && boundRepositoryId && supervisor) {
     const repositoryId = boundRepositoryId;
+    const token = attemptToken;
+    if (!token) throw new Error('Binding attempt lost its token');
     try {
       await supervisor.switchGithubCredentials(repositoryId);
       const deadline = Date.now() + config.sharedBindingConfirmTimeoutMs;
@@ -367,18 +401,74 @@ export async function bindOrganizationRepository(
         .limit(1);
       if (!current) throw new Error('Repository row disappeared during binding');
       await confirmRuntimeSharedMode(config, current);
-      await database
-        .update(repositories)
-        .set({ organizationId, pendingOrganizationId: null, updatedAt: new Date() })
-        .where(eq(repositories.id, repositoryId));
+
+      // Confirm under the same organisation lock the restore path takes. A
+      // restore that committed while this switch was in flight is visible here,
+      // so the second target is refused instead of both rows staying shared.
+      await database.transaction(async (transaction) => {
+        const [lockedOrganization] = await transaction
+          .select({ id: organizations.id })
+          .from(organizations)
+          .where(eq(organizations.id, organizationId))
+          .for('update');
+        if (!lockedOrganization) throw ApiProblem.notFound('Organisation not found');
+        const [otherTarget] = await transaction
+          .select({ fullName: repositories.fullName })
+          .from(repositories)
+          .where(
+            and(
+              or(
+                eq(repositories.organizationId, organizationId),
+                eq(repositories.pendingOrganizationId, organizationId),
+              ),
+              ne(repositories.id, repositoryId),
+              sql`${repositories.deletionState} <> 'removed'`,
+            ),
+          )
+          .limit(1);
+        if (otherTarget) {
+          throw ApiProblem.conflict(
+            `该组织已有共享仓库 ${otherTarget.fullName}，本次绑定取消；成员访问保持关闭`,
+          );
+        }
+        const [confirmed] = await transaction
+          .update(repositories)
+          .set({
+            organizationId,
+            pendingOrganizationId: null,
+            pendingBindingToken: null,
+            pendingBindingStartedAt: null,
+            updatedAt: new Date(),
+          })
+          .where(
+            and(eq(repositories.id, repositoryId), eq(repositories.pendingBindingToken, token)),
+          )
+          .returning({ id: repositories.id });
+        if (!confirmed) {
+          // Another attempt reclaimed and completed this binding; treat the
+          // same organisation as success, never as a reason to roll it back.
+          const [latest] = await transaction
+            .select({ organizationId: repositories.organizationId })
+            .from(repositories)
+            .where(eq(repositories.id, repositoryId));
+          if (latest?.organizationId !== organizationId) {
+            throw ApiProblem.conflict('该仓库的绑定已被其他请求接管或取消；成员访问保持关闭');
+          }
+        }
+      });
     } catch (error) {
-      // The binding never opened member access; drop the pending marker so a
-      // retry starts from a clean state. Roll the organisation identity back
-      // only when this attempt is the one that wrote it.
+      // Release only this attempt's marker: a binding another request confirmed
+      // in the meantime must not be undone by this failure.
       await database
         .update(repositories)
-        .set({ organizationId: null, pendingOrganizationId: null, updatedAt: new Date() })
-        .where(eq(repositories.id, repositoryId));
+        .set({
+          pendingOrganizationId: null,
+          pendingBindingToken: null,
+          pendingBindingStartedAt: null,
+          updatedAt: new Date(),
+        })
+        .where(and(eq(repositories.id, repositoryId), eq(repositories.pendingBindingToken, token)));
+      if (error instanceof ApiProblem) throw error;
       const detail = error instanceof Error ? error.message.slice(0, 300) : String(error);
       // The preflight already passed, so the old instance may have been stopped
       // and re-prepared with the broker boundary. Say that plainly instead of

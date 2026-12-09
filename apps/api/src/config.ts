@@ -60,6 +60,19 @@ const environmentSchema = z
       .max(600_000)
       .default(30_000),
     SHARED_BINDING_POLL_INTERVAL_MS: z.coerce.number().int().min(50).max(5_000).default(500),
+    /**
+     * How long a binding attempt may hold a repository's pending marker before
+     * another request may reclaim it. A process that dies mid-switch leaves the
+     * marker behind; reclaiming is safe because confirmation and rollback are
+     * scoped to the attempt token, so the stale attempt can no longer change
+     * the newer attempt's state.
+     */
+    SHARED_BINDING_CLAIM_TTL_MS: z.coerce
+      .number()
+      .int()
+      .min(60_000)
+      .max(3_600_000)
+      .default(600_000),
 
     // M5 host supervisor and per-repository credentials. The API never accepts
     // a path or command from the browser; it asks the supervisor about a
@@ -156,6 +169,7 @@ export type ApiConfig = {
   bridgeTimeoutMs: number;
   sharedBindingConfirmTimeoutMs: number;
   sharedBindingPollIntervalMs: number;
+  sharedBindingClaimTtlMs: number;
   supervisorUrl?: string;
   supervisorToken?: string;
   runtimeCredentialsDir?: string;
@@ -212,6 +226,7 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
     bridgeTimeoutMs: data.BRIDGE_TIMEOUT_MS,
     sharedBindingConfirmTimeoutMs: data.SHARED_BINDING_CONFIRM_TIMEOUT_MS,
     sharedBindingPollIntervalMs: data.SHARED_BINDING_POLL_INTERVAL_MS,
+    sharedBindingClaimTtlMs: data.SHARED_BINDING_CLAIM_TTL_MS,
     supervisorUrl: data.SUPERVISOR_URL,
     supervisorToken: data.SUPERVISOR_TOKEN,
     runtimeCredentialsDir: data.RUNTIME_CREDENTIALS_DIR,

@@ -46,6 +46,14 @@ export const repositories = pgTable(
     pendingOrganizationId: uuid('pending_organization_id').references(() => organizations.id, {
       onDelete: 'set null',
     }),
+    /**
+     * Identifies the single binding attempt that claimed the pending marker.
+     * Confirmation and rollback are scoped to it, so a duplicate or losing
+     * request can never clear the state of the attempt that owns the switch.
+     */
+    pendingBindingToken: uuid('pending_binding_token'),
+    /** When the owning attempt claimed the marker; older markers are reclaimable. */
+    pendingBindingStartedAt: timestamp('pending_binding_started_at', { withTimezone: true }),
     fullName: text('full_name').notNull(),
     githubRepositoryId: bigint('github_repository_id', { mode: 'number' }),
     defaultBranch: text('default_branch').notNull().default('main'),

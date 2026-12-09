@@ -111,6 +111,17 @@ cleared and members stay closed; retry the binding after fixing the deployment.
 `SHARED_BINDING_POLL_INTERVAL_MS` (default 500) bound how long the administrator
 waits for that confirmation.
 
+Only one binding attempt may switch a repository at a time. The attempt writes
+`repositories.pending_binding_token` and `pending_binding_started_at`; a
+duplicate submission returns 409 instead of starting a second switch, and
+confirmation or rollback only update the marker while it still carries that
+attempt's token, so a failed duplicate cannot undo a binding that another
+request confirmed. `SHARED_BINDING_CLAIM_TTL_MS` (default 600000) is how long a
+marker survives before another request may reclaim it, which keeps an API process
+that died mid-switch from blocking the repository forever. Both concurrency
+rules are also enforced for the removed-repository restore path, which checks
+confirmed and pending targets under the same organisation lock.
+
 Reverse migration `0041` drops `pending_organization_id`; a database still
 holding a pending marker has an unfinished binding, so check it before rolling
 back.

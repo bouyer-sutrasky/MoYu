@@ -1,4 +1,4 @@
-import { and, eq, ne } from 'drizzle-orm';
+import { and, eq, ne, or } from 'drizzle-orm';
 import type { FastifyInstance } from 'fastify';
 
 import {
@@ -160,14 +160,18 @@ export function registerRepositoryRoutes(
           // uses the same order so the single-target check and the restore
           // cannot interleave with a concurrent bind and create two targets.
           const [scope] = await transaction
-            .select({ organizationId: repositories.organizationId })
+            .select({
+              organizationId: repositories.organizationId,
+              pendingOrganizationId: repositories.pendingOrganizationId,
+            })
             .from(repositories)
             .where(eq(repositories.id, existing.id));
-          if (scope?.organizationId) {
+          const scopeOrganizationId = scope?.organizationId ?? scope?.pendingOrganizationId;
+          if (scopeOrganizationId) {
             await transaction
               .select({ id: organizations.id })
               .from(organizations)
-              .where(eq(organizations.id, scope.organizationId))
+              .where(eq(organizations.id, scopeOrganizationId))
               .for('update');
           }
           const [current] = await transaction
@@ -191,14 +195,20 @@ export function registerRepositoryRoutes(
             );
           }
           // Restoring a removed shared repository must not resurrect a second
-          // organisation target after another repository was bound meanwhile.
-          if (current.organizationId) {
+          // organisation target after another repository was bound — or started
+          // binding — meanwhile. Both columns are checked under the same
+          // organisation lock the binding claim and confirmation use.
+          const targetOrganizationId = current.organizationId ?? current.pendingOrganizationId;
+          if (targetOrganizationId) {
             const [otherTarget] = await transaction
               .select({ id: repositories.id, fullName: repositories.fullName })
               .from(repositories)
               .where(
                 and(
-                  eq(repositories.organizationId, current.organizationId),
+                  or(
+                    eq(repositories.organizationId, targetOrganizationId),
+                    eq(repositories.pendingOrganizationId, targetOrganizationId),
+                  ),
                   ne(repositories.id, current.id),
                   ne(repositories.deletionState, 'removed'),
                 ),
@@ -206,7 +216,7 @@ export function registerRepositoryRoutes(
               .limit(1);
             if (otherTarget) {
               throw ApiProblem.conflict(
-                `该组织当前已绑定共享仓库 ${otherTarget.fullName}；恢复 ${current.fullName} 会出现第二个共享目标，请先解绑或改为个人仓库`,
+                `该组织当前已绑定共享仓库 ${otherTarget.fullName}（或正在绑定）；恢复 ${current.fullName} 会出现第二个共享目标，请先解绑或改为个人仓库`,
               );
             }
           }
