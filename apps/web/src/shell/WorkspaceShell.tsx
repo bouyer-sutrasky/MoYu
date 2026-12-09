@@ -176,6 +176,7 @@ export function WorkspaceShell({
 }: WorkspaceShellProps) {
   const [mode, setMode] = useState<Mode>('work');
   const [repositories, setRepositories] = useState<RepositorySummary[]>([]);
+  const [organizationBindingEventId, setOrganizationBindingEventId] = useState<string | null>(null);
   const [repositoriesStatus, setRepositoriesStatus] = useState<LoadStatus>('loading');
   const [repositoriesError, setRepositoriesError] = useState<string | null>(null);
   const [lastTaskRepositoryId, setLastTaskRepositoryId] = useState<string | null>(() =>
@@ -253,6 +254,7 @@ export function WorkspaceShell({
   const [runtimeErrors, setRuntimeErrors] = useState<Record<string, string | null>>({});
   const runtimeRequestsRef = useRef(new Map<string, number>());
   const repositoriesRequestRef = useRef(0);
+  const organizationsRequestRef = useRef(0);
   const recentRepositoryRequestRef = useRef(0);
   const busyRepositoriesRef = useRef(new Set<string>());
 
@@ -340,10 +342,13 @@ export function WorkspaceShell({
   const chatAvailable = isAdmin && adminUnlocked;
 
   const loadOrganizations = useCallback(async () => {
+    const request = ++organizationsRequestRef.current;
     try {
       const result = await api.organizations();
+      if (request !== organizationsRequestRef.current) return;
       setOrganizations(result.organizations);
     } catch (caught) {
+      if (request !== organizationsRequestRef.current) return;
       if (caught instanceof ApiClientError && caught.status === 401) {
         onSessionLost();
         return;
@@ -396,6 +401,11 @@ export function WorkspaceShell({
     },
     [onSessionLost],
   );
+
+  const refreshRepositoryAccess = useCallback(() => {
+    void loadRepositories(true);
+    void loadOrganizations();
+  }, [loadRepositories, loadOrganizations]);
 
   const updateRepositoryRuntime = useCallback(
     ({ repositoryId, runtime }: RepositoryRuntimeData) => {
@@ -1772,6 +1782,11 @@ export function WorkspaceShell({
 
   const handleWorkspaceEvent = useCallback(
     (event: WorkspaceEvent) => {
+      if (event.type === 'repository.shared_bound') {
+        setOrganizationBindingEventId(event.id);
+        refreshRepositoryAccess();
+        return;
+      }
       const openConversationId = selectedConversationIdRef.current;
       const repositoryId = selectedRepositoryIdRef.current;
 
@@ -1847,6 +1862,7 @@ export function WorkspaceShell({
       mergeNewerMessages,
       openConversationTarget,
       refreshMessage,
+      refreshRepositoryAccess,
     ],
   );
 
@@ -1866,6 +1882,7 @@ export function WorkspaceShell({
     const onOpen = () => {
       if (!disposed) {
         setConnection('connected');
+        refreshRepositoryAccess();
         const repositoryId = selectedRepositoryIdRef.current;
         if (repositoryId) {
           // A reconnect may have missed events: re-read both the history page
@@ -1914,7 +1931,7 @@ export function WorkspaceShell({
       source.removeEventListener('session.revoked', onSessionRevoked);
       source.close();
     };
-  }, [loadConversations, loadPending, onSessionLost]);
+  }, [loadConversations, loadPending, onSessionLost, refreshRepositoryAccess]);
 
   const selectedRepository = useMemo(
     () => repositories.find((repository) => repository.id === selectedRepositoryId) ?? null,
@@ -2282,6 +2299,7 @@ export function WorkspaceShell({
     setSidebarOpen(false);
     commitRoute({
       ...routeRef.current,
+      repositoryId: selectedRepositoryIdRef.current ?? routeRef.current.repositoryId,
       conversationId: null,
       settings: null,
       repositories: undefined,
@@ -2406,7 +2424,7 @@ export function WorkspaceShell({
               void loadConversations(selectedRepositoryIdRef.current);
             }
           }}
-          onNewTask={startNewTask}
+          onNewTask={() => startNewTask()}
           onOpenTasks={openTasks}
           onOpenOrganization={openOrganization}
           onOpenRepositories={openRepositories}
@@ -2653,7 +2671,7 @@ export function WorkspaceShell({
                     repositories={repositories}
                     selectedRepositoryId={selectedRepositoryId}
                     onOpenConversation={openConversationTarget}
-                    onNewTask={startNewTask}
+                    onNewTask={() => startNewTask()}
                     onSessionLost={onSessionLost}
                   />
                 ) : page === 'organization' ? (
@@ -2661,11 +2679,8 @@ export function WorkspaceShell({
                     isAdmin={isAdmin}
                     adminUnlocked={adminUnlocked}
                     onAdminUnlock={() => ensureAdminUnlocked('绑定共享仓库')}
-                    onRepositoryBound={() => {
-                      void loadRepositories(true);
-                      void loadOrganizations();
-                    }}
-                    onOpenRepositories={openRepositories}
+                    onRepositoryBound={refreshRepositoryAccess}
+                    bindingEventId={organizationBindingEventId}
                     onOpenActivity={openOrganizationActivity}
                     targetActivityId={route.activityId ?? null}
                     onSessionLost={onSessionLost}
@@ -2692,6 +2707,14 @@ export function WorkspaceShell({
                     onUseInWork={selectRepository}
                     onBack={() => closeManagement('work')}
                     onAdd={() => setAddRepositoryOpen(true)}
+                    onBindShared={
+                      isAdmin &&
+                      organizations.some(
+                        (item) => item.membershipRole === 'admin' && !item.repository,
+                      )
+                        ? openOrganization
+                        : undefined
+                    }
                     canManage={chatAvailable}
                     onReload={() => loadRepositories(true)}
                     onRepositoryAction={(action) => {

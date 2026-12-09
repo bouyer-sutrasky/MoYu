@@ -57,7 +57,7 @@ export function TeamActivityPage({
   adminUnlocked,
   onAdminUnlock,
   onRepositoryBound,
-  onOpenRepositories,
+  bindingEventId,
   onOpenActivity,
   targetActivityId,
   onSessionLost,
@@ -67,8 +67,7 @@ export function TeamActivityPage({
   onAdminUnlock: () => Promise<boolean>;
   /** Refresh the shell's repository list after the shared repo is bound. */
   onRepositoryBound: () => void;
-  /** Opens the existing repository management surface to start a pending instance. */
-  onOpenRepositories: () => void;
+  bindingEventId: string | null;
   /** Writes the row's in-app location into the address. */
   onOpenActivity: (activityId: string) => void;
   /** Row to restore from the address after login or refresh. */
@@ -90,18 +89,13 @@ export function TeamActivityPage({
   const [binding, setBinding] = useState(false);
   const [bindError, setBindError] = useState<string | null>(null);
   const [bindNotice, setBindNotice] = useState<string | null>(null);
-  const [pendingTarget, setPendingTarget] = useState<string | null>(null);
   const [refreshing, setRefreshing] = useState(false);
 
-  // Keep the pending target across a visit to repository management, so the
-  // administrator can return and confirm without retyping it.
+  // Keep the submitted name available if the administrator returns after an interruption.
   useEffect(() => {
-    if (!selectedId) return;
-    const stored = sessionStorage.getItem(`moyu:pending-binding:${selectedId}`);
-    if (stored) {
-      setPendingTarget(stored);
-      setFullName(stored);
-    }
+    setFullName(
+      selectedId ? (sessionStorage.getItem(`moyu:pending-binding:${selectedId}`) ?? '') : '',
+    );
   }, [selectedId]);
   const [unlocking, setUnlocking] = useState(false);
   const organizationsRequestRef = useRef(0);
@@ -184,6 +178,10 @@ export function TeamActivityPage({
     organizations.find((item) => item.id === selectedId) ?? organizations[0] ?? null;
   const organizationId = organization?.id ?? null;
   organizationIdRef.current = organizationId;
+
+  useEffect(() => {
+    if (bindingEventId) void loadOrganizations(true);
+  }, [bindingEventId, loadOrganizations]);
 
   /**
    * Reloads the organisation projection and the current organisation's team
@@ -272,30 +270,19 @@ export function TeamActivityPage({
     setBindError(null);
     setBindNotice(null);
     try {
+      sessionStorage.setItem(`moyu:pending-binding:${target.id}`, value);
       const result = await api.bindOrganizationRepository(target.id, value);
       setOrganizations((current) =>
         current.map((item) => (item.id === result.organization.id ? result.organization : item)),
       );
       const repository = result.organization.repository;
       if (!repository) {
-        // The server registered a provisioning row; keep the target so the
-        // administrator can start it and confirm the binding afterwards.
-        setPendingTarget(value);
-        sessionStorage.setItem(`moyu:pending-binding:${target.id}`, value);
-        setBindNotice(
-          `已登记 ${value} 为待启动共享仓库。请先在“仓库管理”启动 Runtime，再回到本页再次绑定确认。`,
-        );
-        onRepositoryBound();
+        setBindError('服务端未返回已确认的共享仓库，请刷新状态后重试。');
         return;
       }
-      setPendingTarget(null);
       sessionStorage.removeItem(`moyu:pending-binding:${target.id}`);
       setFullName('');
-      setBindNotice(
-        repository.status === 'active'
-          ? `已绑定共享仓库 ${repository.fullName}。`
-          : `共享模式已确认；共享仓库 ${repository.fullName} 等待 Runtime 启动。`,
-      );
+      setBindNotice(`已绑定共享仓库 ${repository.fullName}。`);
       onRepositoryBound();
       await loadActivity(target.id, true);
     } catch (caught) {
@@ -434,14 +421,14 @@ export function TeamActivityPage({
               </div>
             </dl>
 
-            {isAdmin ? (
+            {isAdmin && organization.membershipRole === 'admin' && !organization.repository ? (
               adminUnlocked ? (
                 <form
                   className={styles.teamBindForm}
                   onSubmit={(event) => void bindRepository(event)}
                 >
                   <label className={styles.teamBindLabel} htmlFor="team-repository-fullname">
-                    共享仓库（owner/name）
+                    {organization.githubOrgLogin ? '共享仓库名称' : '共享仓库（owner/name）'}
                   </label>
                   <div className={styles.teamBindRow}>
                     <input
@@ -449,7 +436,9 @@ export function TeamActivityPage({
                       className={styles.teamInput}
                       value={fullName}
                       onChange={(event) => setFullName(event.target.value)}
-                      placeholder="bouyer-sutrasky/MoYu"
+                      placeholder={
+                        organization.githubOrgLogin ? '仓库短名或 owner/name' : 'owner/name'
+                      }
                       maxLength={200}
                       disabled={binding}
                       autoComplete="off"
@@ -461,11 +450,13 @@ export function TeamActivityPage({
                       disabled={binding || fullName.trim().length === 0}
                     >
                       <Icon name="repository" size={15} />
-                      {binding ? '正在绑定…' : '绑定仓库'}
+                      {binding ? '正在准备并确认共享模式…' : '绑定共享仓库'}
                     </button>
                   </div>
                   <p className={styles.teamHint}>
-                    网页只提交仓库名；服务端会核对 GitHub 组织、仓库与所需权限。
+                    {organization.githubOrgLogin
+                      ? `可直接填写 ${organization.githubOrgLogin} 下的仓库短名。`
+                      : '提交后，MoYu 会准备共享 Runtime 并确认机器人凭据。'}
                   </p>
                 </form>
               ) : (
@@ -490,22 +481,8 @@ export function TeamActivityPage({
               </p>
             ) : null}
             {bindNotice ? (
-              <div
-                className={styles.teamNotice}
-                role="status"
-                data-binding-state={pendingTarget ? 'pending' : 'bound'}
-              >
+              <div className={styles.teamNotice} role="status">
                 <p>{bindNotice}</p>
-                {pendingTarget ? (
-                  <button
-                    type="button"
-                    className={styles.secondaryButton}
-                    onClick={onOpenRepositories}
-                  >
-                    <Icon name="repository" size={15} />
-                    打开仓库管理
-                  </button>
-                ) : null}
               </div>
             ) : null}
           </section>

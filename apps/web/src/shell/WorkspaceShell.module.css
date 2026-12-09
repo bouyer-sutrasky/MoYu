@@ -3494,6 +3494,12 @@
   flex-wrap: wrap;
 }
 
+.repositoryHeaderActions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
 .pageHeader > * {
   min-width: 0;
 }

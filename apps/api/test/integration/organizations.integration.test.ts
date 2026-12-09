@@ -18,6 +18,7 @@ import {
   artifacts,
   conversations,
   ensureDefaultOrganization,
+  events,
   migrateAccounts,
   organizationMembers,
   organizationPublications,
@@ -223,7 +224,7 @@ beforeAll(async () => {
         } catch {
           bindingToken = undefined;
         }
-        const respond = (): void => {
+        const respond = async (): Promise<void> => {
           if (supervisorSupersededToken && bindingToken === supervisorSupersededToken) {
             response.writeHead(409, { 'content-type': 'application/json' });
             response.end(
@@ -236,16 +237,26 @@ beforeAll(async () => {
             );
             return;
           }
-          response.end(JSON.stringify({ data: { repositoryId: 'runtime', state: 'starting' } }));
+          const repositoryId = url.pathname.split('/')[4]!;
+          // Preparing a new instance supplies its repository-scoped Bridge credentials.
+          await database
+            .update(repositories)
+            .set({
+              bridgeUrl: `http://127.0.0.1:${(modeBridge.address() as { port: number }).port}`,
+              bridgeCredentialRef: 'TEST_BRIDGE_TOKEN',
+            })
+            .where(and(eq(repositories.id, repositoryId), sql`${repositories.bridgeUrl} is null`));
+          response.end(JSON.stringify({ data: { repositoryId, state: 'starting' } }));
         };
         const hold = supervisorSwitchHold;
         const holdThisCall = hold && (!supervisorSwitchHoldNextOnly || !supervisorSwitchHoldUsed);
         if (hold && holdThisCall) {
           supervisorSwitchHoldUsed = true;
-          void hold.then(respond);
-          return;
         }
-        respond();
+        void (holdThisCall ? hold : Promise.resolve()).then(respond).catch((error: unknown) => {
+          response.writeHead(500);
+          response.end(JSON.stringify({ error: { message: String(error) } }));
+        });
       });
       return;
     }
@@ -1495,6 +1506,49 @@ describe('organisation workspace, binding and private-data isolation', () => {
     }
   });
 
+  it('reuses the first binding row after a broker failure and confirms it by short name', async () => {
+    process.env.TEST_BRIDGE_TOKEN = 'repository-specific-token-0123456789';
+    supervisorStatusPending = true;
+    modeCalls = [];
+    try {
+      expect((await bind('sutrasky', 'acme/admin-new')).statusCode).toBe(409);
+      expect(modeCalls).toHaveLength(0);
+      const [failed] = await harness.database
+        .select()
+        .from(repositories)
+        .where(eq(repositories.fullName, 'acme/admin-new'));
+      expect(failed).toMatchObject({
+        organizationId: null,
+        pendingOrganizationId: null,
+        pendingBindingToken: null,
+      });
+      const repositoryId = failed!.id;
+      expect((await listRepositories('Xero-Blip')).body).not.toContain(repositoryId);
+
+      supervisorStatusPending = false;
+      const resumed = await bind('sutrasky', 'admin-new');
+      expect(resumed.statusCode).toBe(200);
+      expect(resumed.json().data.organization.repository.id).toBe(repositoryId);
+      expect((await listRepositories('Xero-Blip')).body).toContain(repositoryId);
+      expect((await bind('sutrasky', 'acme/admin-new')).statusCode).toBe(200);
+      const bindingEvents = await harness.database
+        .select()
+        .from(events)
+        .where(
+          and(eq(events.repositoryId, repositoryId), eq(events.type, 'repository.shared_bound')),
+        );
+      expect(bindingEvents).toHaveLength(1);
+      expect(bindingEvents[0]).toMatchObject({ ownerId: null, payload: {} });
+    } finally {
+      supervisorStatusPending = false;
+      const [row] = await harness.database
+        .select({ id: repositories.id })
+        .from(repositories)
+        .where(eq(repositories.fullName, 'acme/admin-new'));
+      if (row) await removeBoundTestRepository(row.id);
+    }
+  });
+
   it('requires an unlocked administrator and a GitHub organisation to bind', async () => {
     // The repository carries its own credential; the global BRIDGE_TOKEN differs.
     process.env.TEST_BRIDGE_TOKEN = 'repository-specific-token-0123456789';
@@ -1505,14 +1559,6 @@ describe('organisation workspace, binding and private-data isolation', () => {
       .where(eq(repositories.id, harness.repositoryId));
     // Unconfirmed Runtime mode keeps member access closed.
     expect((await bind('sutrasky', 'acme/widgets')).statusCode).toBe(409);
-    // A repository without a Runtime row stays pending and unbound.
-    expect((await bind('sutrasky', 'acme/admin-new')).statusCode).toBe(200);
-    const [pending] = await harness.database
-      .select()
-      .from(repositories)
-      .where(eq(repositories.fullName, 'acme/admin-new'));
-    expect(pending?.organizationId).toBeNull();
-    expect(pending?.status).toBe('provisioning');
     await harness.database
       .update(repositories)
       .set({ bridgeUrl: liveBridge })
@@ -1985,31 +2031,20 @@ describe('organisation workspace, binding and private-data isolation', () => {
   }, 20_000);
 
   it('does not let restoring a removed repository recreate a second shared target', async () => {
-    const liveBridge = `http://127.0.0.1:${(modeBridge.address() as { port: number }).port}`;
     await harness.database
       .update(repositories)
       .set({ deletionState: 'removed', removedAt: new Date() })
       .where(eq(repositories.id, harness.repositoryId));
     const rebound = await bind('sutrasky', 'acme/second');
     expect(rebound.statusCode).toBe(200);
-    let [second] = await harness.database
-      .select()
-      .from(repositories)
-      .where(eq(repositories.fullName, 'acme/second'));
-    // No Runtime row existed, so the binding stays pending and members cannot
-    // use it yet.
-    expect(second?.organizationId).toBeNull();
-    expect(second?.status).toBe('provisioning');
-    await harness.database
-      .update(repositories)
-      .set({ bridgeUrl: liveBridge, bridgeCredentialRef: 'TEST_BRIDGE_TOKEN' })
-      .where(eq(repositories.fullName, 'acme/second'));
-    expect((await bind('sutrasky', 'acme/second')).statusCode).toBe(200);
-    [second] = await harness.database
+    const [second] = await harness.database
       .select()
       .from(repositories)
       .where(eq(repositories.fullName, 'acme/second'));
     expect(second?.organizationId).toBe(harness.organizationId);
+    expect(second?.pendingBindingToken).toBeNull();
+    expect(rebound.json().data.organization.repository.id).toBe(second!.id);
+    expect((await listRepositories('Xero-Blip')).body).toContain(second!.id);
 
     const restore = await harness.app.inject({
       method: 'POST',

@@ -2785,10 +2785,10 @@ async function functional(browser, api, seeded) {
   // 9. Copy and M4 regression checks.
   const bodyText = await page.locator('body').innerText();
   assert(!bodyText.includes('M4 接入'), 'after: no stale M4 repository copy');
-  assert(bodyText.includes('添加仓库'), 'after: add-repository entry remains visible');
-  const addButton = sidebar(page).locator('button', { hasText: '添加仓库' }).first();
+  assert(bodyText.includes('添加个人仓库'), 'after: add-repository entry remains visible');
+  const addButton = sidebar(page).locator('button', { hasText: '添加个人仓库' }).first();
   await addButton.click();
-  const addRepositoryDialog = page.getByRole('dialog', { name: '添加仓库' });
+  const addRepositoryDialog = page.getByRole('dialog', { name: '添加个人仓库' });
   await addRepositoryDialog.getByRole('button', { name: '关闭' }).click();
   await addRepositoryDialog.waitFor({ state: 'hidden' });
 

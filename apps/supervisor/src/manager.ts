@@ -815,6 +815,11 @@ export class InstanceManager {
         });
       }
       const instance = await this.store.getInstance(repositoryId);
+      if (this.gitCache.isPreparing(repositoryId)) {
+        throw Object.assign(new Error('仓库副本正在准备；完成后再重试共享绑定'), {
+          statusCode: 409,
+        });
+      }
       // Validate the whole broker boundary before touching the live instance.
       // A deployment missing GITHUB_APP_BROKER_UID (or a reachable socket and
       // helper) must leave the existing personal runtime running.
@@ -832,6 +837,7 @@ export class InstanceManager {
         }
       }
       await prepareInstance(this.config, this.store, repositoryId);
+      await this.gitCache.begin(repositoryId);
       const now = new Date();
       await this.store.updateInstance(repositoryId, {
         desiredState: 'online',

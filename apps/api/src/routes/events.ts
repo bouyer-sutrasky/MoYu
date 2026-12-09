@@ -152,7 +152,7 @@ export function registerEventRoutes(
                   or (
                     ${events.ownerId} is null
                     and ${events.repositoryId} is not null
-                    and ${events.type} = 'runtime.state_changed'
+                    and ${events.type} in ('runtime.state_changed', 'repository.shared_bound')
                     and exists (
                       select 1 from repositories r
                        where r.id = ${events.repositoryId}

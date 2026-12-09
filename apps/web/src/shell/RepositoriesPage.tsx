@@ -47,6 +47,7 @@ export function RepositoriesPage({
   onUseInWork,
   onBack,
   onAdd,
+  onBindShared,
   onReload,
   onRepositoryAction,
   onSaved,
@@ -65,6 +66,7 @@ export function RepositoriesPage({
   onUseInWork: (id: string) => void;
   onBack: () => void;
   onAdd: () => void;
+  onBindShared?: (() => void) | undefined;
   onReload: () => Promise<void>;
   onRepositoryAction: (action: RepositoryAction) => void;
   onSaved: (repository: RepositorySummary) => void;
@@ -196,10 +198,18 @@ export function RepositoriesPage({
     <>
       <header className={styles.pageHeader}>
         <h1>仓库</h1>
-        <button type="button" className={styles.secondaryButton} onClick={onAdd}>
-          <Icon name="plus" size={16} />
-          添加仓库
-        </button>
+        <div className={styles.repositoryHeaderActions}>
+          <button type="button" className={styles.secondaryButton} onClick={onAdd}>
+            <Icon name="plus" size={16} />
+            添加个人仓库
+          </button>
+          {onBindShared ? (
+            <button type="button" className={styles.secondaryButton} onClick={onBindShared}>
+              <Icon name="repository" size={16} />
+              绑定共享仓库
+            </button>
+          ) : null}
+        </div>
       </header>
       <nav
         ref={tabsRef}
