@@ -139,9 +139,12 @@ Renewal and cleanup are mutually exclusive per row. A renewal first takes the
 repository row lock and only then evaluates the deadline with the database's
 statement time, so a renewal that queued past the TTL cannot succeed using a
 timestamp from before the wait. The cleanup re-reads the row with `FOR UPDATE`
-and clears it with a predicate on the observed token and start timestamp; a row
-that changed in between is re-evaluated instead of cleared. A cleanup that finds
-a live claim refuses the restore/bind instead of releasing it.
+and clears it while that lock is held, matching only the repository id and the
+organisation marker. It deliberately does not compare the observed start
+timestamp: the column keeps PostgreSQL microseconds while a JavaScript `Date`
+truncates to milliseconds, so an equality predicate would never match a value
+written with `statement_timestamp()`. A cleanup that finds a live claim refuses
+the restore/bind instead of releasing it.
 
 Rows upgraded from `0041` can carry `pending_organization_id` without a token or
 start time (the columns `0042` added). Such an incomplete marker cannot be a live

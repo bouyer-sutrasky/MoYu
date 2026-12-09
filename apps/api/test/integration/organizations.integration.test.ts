@@ -1390,6 +1390,111 @@ describe('organisation workspace, binding and private-data isolation', () => {
     }
   });
 
+  it('releases an expired occupancy whose timestamp has PostgreSQL microseconds', async () => {
+    const adminId = harness.idsByLogin.get('sutrasky')!;
+    const token = randomUUID();
+    // Written by SQL so the column keeps a sub-millisecond component that a
+    // JavaScript Date cannot represent; the clear must not compare that value.
+    const inserted = await harness.database.execute(sql`
+      insert into repositories (
+        owner_id, pending_organization_id, pending_binding_token,
+        pending_binding_started_at, full_name, github_repository_id,
+        default_branch, status
+      ) values (
+        ${adminId}, ${harness.organizationId}, ${token},
+        statement_timestamp() - interval '1 hour' + interval '123 microseconds',
+        'acme/claim-probe', 912, 'main', 'active'
+      )
+      returning id
+    `);
+    const repositoryId = (inserted.rows[0] as { id: string }).id;
+    try {
+      const released = await harness.database.transaction((transaction) =>
+        releaseExpiredBindingClaim(
+          transaction,
+          repositoryId,
+          harness.organizationId,
+          harness.claimTtlMs,
+        ),
+      );
+      expect(released).toEqual({ released: true });
+      const [row] = await harness.database
+        .select()
+        .from(repositories)
+        .where(eq(repositories.id, repositoryId));
+      expect(row?.pendingOrganizationId).toBeNull();
+      expect(row?.pendingBindingToken).toBeNull();
+      expect(row?.pendingBindingStartedAt).toBeNull();
+    } finally {
+      await removeBoundTestRepository(repositoryId);
+    }
+  });
+
+  it('binds a replacement over a microsecond-precision expired occupancy', async () => {
+    process.env.TEST_BRIDGE_TOKEN = 'repository-specific-token-0123456789';
+    const liveBridge = `http://127.0.0.1:${(modeBridge.address() as { port: number }).port}`;
+    const adminId = harness.idsByLogin.get('sutrasky')!;
+    const token = randomUUID();
+    const inserted = await harness.database.execute(sql`
+      insert into repositories (
+        owner_id, pending_organization_id, pending_binding_token,
+        pending_binding_started_at, full_name, github_repository_id,
+        default_branch, status
+      ) values (
+        ${adminId}, ${harness.organizationId}, ${token},
+        statement_timestamp() - interval '1 hour' + interval '123 microseconds',
+        'acme/stuck-binding', 911, 'main', 'active'
+      )
+      returning id
+    `);
+    const legacyId = (inserted.rows[0] as { id: string }).id;
+    const [replacement] = await harness.database
+      .insert(repositories)
+      .values({
+        ownerId: adminId,
+        fullName: 'acme/dup-binding',
+        githubRepositoryId: 909,
+        defaultBranch: 'main',
+        status: 'active',
+        bridgeUrl: liveBridge,
+        bridgeCredentialRef: 'TEST_BRIDGE_TOKEN',
+      })
+      .returning();
+    supervisorCalls = [];
+    try {
+      const bound = await bind('sutrasky', 'acme/dup-binding');
+      expect(bound.statusCode).toBe(200);
+      const [legacyRow] = await harness.database
+        .select()
+        .from(repositories)
+        .where(eq(repositories.id, legacyId));
+      expect(legacyRow?.pendingOrganizationId).toBeNull();
+      expect(legacyRow?.pendingBindingToken).toBeNull();
+      expect(legacyRow?.pendingBindingStartedAt).toBeNull();
+      const [replacementRow] = await harness.database
+        .select()
+        .from(repositories)
+        .where(eq(repositories.id, replacement!.id));
+      expect(replacementRow?.organizationId).toBe(harness.organizationId);
+      const targets = await harness.database
+        .select({ id: repositories.id, fullName: repositories.fullName })
+        .from(repositories)
+        .where(
+          and(
+            or(
+              eq(repositories.organizationId, harness.organizationId),
+              eq(repositories.pendingOrganizationId, harness.organizationId),
+            ),
+            sql`${repositories.deletionState} <> 'removed'`,
+          ),
+        );
+      expect(targets).toEqual([{ id: replacement!.id, fullName: 'acme/dup-binding' }]);
+    } finally {
+      await removeBoundTestRepository(legacyId);
+      await removeBoundTestRepository(replacement!.id);
+    }
+  });
+
   it('requires an unlocked administrator and a GitHub organisation to bind', async () => {
     // The repository carries its own credential; the global BRIDGE_TOKEN differs.
     process.env.TEST_BRIDGE_TOKEN = 'repository-specific-token-0123456789';

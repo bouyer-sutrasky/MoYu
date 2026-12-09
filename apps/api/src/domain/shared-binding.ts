@@ -1,4 +1,4 @@
-import { and, eq, isNull, sql } from 'drizzle-orm';
+import { and, eq, sql } from 'drizzle-orm';
 
 import { repositories, type Database, type DatabaseTransaction } from '@moyu/db';
 
@@ -111,9 +111,10 @@ export async function releaseExpiredBindingClaim(
     if (complete && pendingBindingIsLive(observed, ttlMs)) {
       return { released: false, occupiedBy: observed.fullName };
     }
-    // The `FOR UPDATE` above already excludes a concurrent renewal, but keep the
-    // observed values in the predicate: if anything still changed the row, the
-    // update affects nothing and the condition is re-evaluated from fresh data.
+    // The `FOR UPDATE` above holds this row for the whole transaction, so no
+    // concurrent renewal can interleave and the clear needs no value predicate.
+    // Comparing the observed millisecond timestamp would not work: the column
+    // keeps PostgreSQL microseconds, which a JavaScript `Date` truncates.
     const [cleared] = await transaction
       .update(repositories)
       .set({
@@ -126,12 +127,6 @@ export async function releaseExpiredBindingClaim(
         and(
           eq(repositories.id, repositoryId),
           eq(repositories.pendingOrganizationId, organizationId),
-          observed.pendingBindingToken === null
-            ? isNull(repositories.pendingBindingToken)
-            : eq(repositories.pendingBindingToken, observed.pendingBindingToken),
-          observed.pendingBindingStartedAt === null
-            ? isNull(repositories.pendingBindingStartedAt)
-            : eq(repositories.pendingBindingStartedAt, observed.pendingBindingStartedAt),
         ),
       )
       .returning({ id: repositories.id });

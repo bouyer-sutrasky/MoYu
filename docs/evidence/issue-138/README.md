@@ -89,7 +89,7 @@ pnpm --filter @moyu/supervisor exec vitest run test/git-cache.test.ts test/provi
                                             通过（26 个测试）
 pnpm --filter @moyu/supervisor exec vitest run test/shared-switch.test.ts
                                             通过（真实 socket 连通性预检）
-pnpm test:integration                       通过（db 81、api 309、dispatcher 134、
+pnpm test:integration                       通过（db 81、api 311、dispatcher 134、
                                             supervisor 4；1 个既有 skip）
 ```
 
@@ -136,8 +136,8 @@ bridge 的 `/bridge/v1/mode` 从未被调用，即旧 Runtime 在拒绝、挂起
   （`stops a superseded attempt from writing shared mode after its switch`），并断言接管者
   的 `organization_id` 未被改动。
 - 续期与清理对同一条记录互斥：续期先取仓库行锁、再用数据库语句时间判断 TTL，因此排队等锁
-  期间过期的续期不会用等待前的时间成功；清理在 `FOR UPDATE` 下重读记录，并用读到的 token
-  与时间戳作为清除条件。确定性用例
+  期间过期的续期不会用等待前的时间成功；清理在 `FOR UPDATE` 行锁内按仓库与组织标记直接清空，
+  不再用毫秒截断的时间戳做等值比较（PostgreSQL 保留微秒）。确定性用例
   `cannot renew an expired claim and never clears a renewed one`（过期续期失败、清理与
   等待中的续期互斥、活跃占用拒绝清理）、
   `fails a renewal that waited past the claim deadline`（显式行锁屏障：有效期内发起续期，
