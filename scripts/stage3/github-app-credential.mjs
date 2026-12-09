@@ -19,14 +19,34 @@
  * `--check` asks the broker for a token and verifies it against the repository.
  */
 import { spawn } from 'node:child_process';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { request } from 'node:http';
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 
-const socketPath = process.env.MOYU_GITHUB_BROKER_SOCKET;
-const clientToken = process.env.MOYU_GITHUB_BROKER_TOKEN;
-const repository = process.env.MOYU_GITHUB_REPOSITORY;
+function loadClientConfig() {
+  const home = process.env.HOME;
+  if (!home) return {};
+  const path = join(home, '.config', 'moyu-broker', 'client.json');
+  if (!existsSync(path)) return {};
+  try {
+    const parsed = JSON.parse(readFileSync(path, 'utf8'));
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+    return {
+      socket: typeof parsed.socket === 'string' && parsed.socket ? parsed.socket : undefined,
+      token: typeof parsed.token === 'string' && parsed.token ? parsed.token : undefined,
+      repository:
+        typeof parsed.repository === 'string' && parsed.repository ? parsed.repository : undefined,
+    };
+  } catch {
+    return {};
+  }
+}
+
+const fallbackConfig = loadClientConfig();
+const socketPath = process.env.MOYU_GITHUB_BROKER_SOCKET || fallbackConfig.socket;
+const clientToken = process.env.MOYU_GITHUB_BROKER_TOKEN || fallbackConfig.token;
+const repository = process.env.MOYU_GITHUB_REPOSITORY || fallbackConfig.repository;
 const apiBase = (process.env.MOYU_GITHUB_API_BASE_URL ?? 'https://api.github.com').replace(
   /\/$/,
   '',
@@ -40,7 +60,7 @@ function required(name, value) {
   return value;
 }
 
-function brokerToken(repo) {
+function brokerGrant(repo) {
   return new Promise((resolve, reject) => {
     const body = JSON.stringify({ repository: repo });
     const req = request(
@@ -70,7 +90,21 @@ function brokerToken(repo) {
               reject(new Error('broker returned no token'));
               return;
             }
-            resolve(parsed.token);
+            resolve({
+              token: parsed.token,
+              permissions:
+                parsed.permissions &&
+                typeof parsed.permissions === 'object' &&
+                !Array.isArray(parsed.permissions)
+                  ? parsed.permissions
+                  : undefined,
+              identity:
+                parsed.identity &&
+                typeof parsed.identity.login === 'string' &&
+                typeof parsed.identity.id === 'number'
+                  ? { login: parsed.identity.login, id: parsed.identity.id }
+                  : undefined,
+            });
           } catch (error) {
             reject(error);
           }
@@ -81,6 +115,10 @@ function brokerToken(repo) {
     req.on('error', reject);
     req.end(body);
   });
+}
+
+async function brokerToken(repo) {
+  return (await brokerGrant(repo)).token;
 }
 
 function credentialMode() {
@@ -136,13 +174,15 @@ async function main() {
   const mode = basename(process.argv[1] ?? '');
   if (process.argv.includes('--check')) {
     const repo = required('MOYU_GITHUB_REPOSITORY', repository);
-    const token = await brokerToken(repo);
-    const data = await githubRepository(token, repo);
+    const grant = await brokerGrant(repo);
+    const data = await githubRepository(grant.token, repo);
     console.log(
       JSON.stringify({
         ok: true,
         repository: data.full_name,
         scopedTokenIssued: true,
+        push: grant.permissions?.contents === 'write',
+        ...(grant.identity ? { account: grant.identity } : {}),
       }),
     );
     return;

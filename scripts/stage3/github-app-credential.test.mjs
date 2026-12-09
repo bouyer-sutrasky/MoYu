@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFile, spawn } from 'node:child_process';
 import { generateKeyPairSync } from 'node:crypto';
-import { existsSync, mkdtempSync, rmSync, writeFileSync, chmodSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync, chmodSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -29,7 +29,11 @@ let scopedBody = null;
 const api = createServer((request, response) => {
   response.setHeader('content-type', 'application/json');
   if (request.url === '/repos/acme/widgets/installation') {
-    response.end(JSON.stringify({ id: 77 }));
+    response.end(JSON.stringify({ id: 77, app_slug: 'moyu-test' }));
+    return;
+  }
+  if (request.url === '/users/moyu-test%5Bbot%5D') {
+    response.end(JSON.stringify({ login: 'moyu-test[bot]', id: 9001 }));
     return;
   }
   if (request.url === '/app/installations/77/access_tokens') {
@@ -41,6 +45,7 @@ const api = createServer((request, response) => {
         JSON.stringify({
           token: 'installation-token',
           expires_at: new Date(Date.now() + 3_600_000).toISOString(),
+          permissions: scopedBody.permissions,
         }),
       );
     });
@@ -162,10 +167,41 @@ test('helper cannot sign locally even when the key path is visible', async () =>
   );
 });
 
-test('--check reports the repository resolved through the broker', async () => {
+test('--check reports the repository, bot identity, and push access resolved through the broker', async () => {
   const { stdout } = await execFileAsync(helper, ['--check'], { env, encoding: 'utf8' });
   const parsed = JSON.parse(stdout);
   assert.equal(parsed.ok, true);
   assert.equal(parsed.repository, 'acme/widgets');
   assert.equal(parsed.scopedTokenIssued, true);
+  assert.equal(parsed.push, true);
+  assert.deepEqual(parsed.account, { login: 'moyu-test[bot]', id: 9001 });
+});
+
+test('helper falls back to $HOME/.config/moyu-broker/client.json when subprocess strips token env', async () => {
+  const runtimeHome = join(temp, 'runtime-home');
+  const clientDir = join(runtimeHome, '.config', 'moyu-broker');
+  mkdirSync(clientDir, { recursive: true, mode: 0o700 });
+  writeFileSync(
+    join(clientDir, 'client.json'),
+    JSON.stringify({
+      socket: socketPath,
+      token: 'client-token',
+      repository: 'acme/widgets',
+    }),
+    { mode: 0o600 },
+  );
+  const strippedEnv = {
+    PATH: process.env.PATH,
+    HOME: runtimeHome,
+    MOYU_GITHUB_API_BASE_URL: base,
+  };
+  const { stdout } = await execFileAsync(helper, ['--check'], {
+    env: strippedEnv,
+    encoding: 'utf8',
+  });
+  const parsed = JSON.parse(stdout);
+  assert.equal(parsed.ok, true);
+  assert.equal(parsed.repository, 'acme/widgets');
+  assert.equal(parsed.push, true);
+  assert.deepEqual(parsed.account, { login: 'moyu-test[bot]', id: 9001 });
 });

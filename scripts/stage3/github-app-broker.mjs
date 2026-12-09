@@ -70,6 +70,48 @@ async function request(path, init = {}) {
 }
 
 const cache = new Map();
+const identityCache = new Map();
+const requestedPermissions = {
+  metadata: 'read',
+  issues: 'write',
+  contents: 'write',
+  pull_requests: 'write',
+};
+
+async function resolveBotIdentity(jwt, token, installationSlug) {
+  let slug = typeof installationSlug === 'string' && installationSlug ? installationSlug : null;
+  if (!slug) {
+    try {
+      const app = await request('/app', { headers: { authorization: `Bearer ${jwt}` } });
+      if (typeof app?.slug === 'string' && app.slug) slug = app.slug;
+    } catch {
+      return null;
+    }
+  }
+  if (!slug) return null;
+  const cached = identityCache.get(slug);
+  if (cached) return cached;
+  const botLogin = `${slug}[bot]`;
+  try {
+    const user = await request(`/users/${encodeURIComponent(botLogin)}`, {
+      headers: { authorization: `Bearer ${token}` },
+    });
+    if (
+      typeof user?.login === 'string' &&
+      user.login &&
+      typeof user?.id === 'number' &&
+      Number.isInteger(user.id) &&
+      user.id > 0
+    ) {
+      const identity = { login: user.login, id: user.id };
+      identityCache.set(slug, identity);
+      return identity;
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
 
 function allowedTokens() {
   const parsed = JSON.parse(
@@ -107,17 +149,21 @@ async function scopedToken(repository) {
     headers: { authorization: `Bearer ${jwt}` },
     body: JSON.stringify({
       repositories: [name],
-      permissions: {
-        metadata: 'read',
-        issues: 'write',
-        contents: 'write',
-        pull_requests: 'write',
-      },
+      permissions: requestedPermissions,
     }),
   });
+  const permissions =
+    result.permissions &&
+    typeof result.permissions === 'object' &&
+    !Array.isArray(result.permissions)
+      ? result.permissions
+      : requestedPermissions;
+  const identity = await resolveBotIdentity(jwt, result.token, installation.app_slug);
   const token = {
     token: result.token,
     expiresAt: Date.parse(result.expires_at) || Date.now() + 3_600_000,
+    permissions,
+    ...(identity ? { identity } : {}),
   };
   cache.set(repository, token);
   return token;

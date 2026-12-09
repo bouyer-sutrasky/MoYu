@@ -205,11 +205,14 @@ function prepareRuntimeIdentity(
   chmodSync(configDir, 0o700);
   if (privileged) chownSync(configDir, uid, gid);
   const ghTarget = join(configDir, 'gh-agent');
+  const brokerClientDir = join(configDir, 'moyu-broker');
   if (shared) {
     // A shared repository must never inherit the personal gh-agent store, even
     // when it still exists in the supervisor home or a previous runtime home.
     rmSync(ghTarget, { recursive: true, force: true });
   } else {
+    // Remove any previous shared broker client file when preparing a personal repo.
+    rmSync(brokerClientDir, { recursive: true, force: true });
     // `gh-agent` resolves its credentials from `$HOME/.config/gh-agent` (or an
     // explicit GH_CONFIG_DIR). Personal repositories keep their own copy so the
     // managed GitHub account check works there.
@@ -890,6 +893,26 @@ async function prepareSharedGithubAccess(
 
   // Do not expose the repository to the broker until a real request works.
   await requestBrokerToken(socket, token, repository.fullName);
+
+  // DSH's worker subprocess runtime strips credential-shaped env vars such as
+  // MOYU_GITHUB_BROKER_TOKEN when spawning CLIs/probes. Persist the per-instance
+  // broker client config in a 0600 runtime-owned file (never the App signing key)
+  // so `gh` and `git` inside workers still reach the broker while `/proc/<pid>/environ`
+  // keeps the same values for Supervisor's runtime probe.
+  const brokerClientDir = join(home, '.config', 'moyu-broker');
+  mkdirSync(brokerClientDir, { recursive: true, mode: 0o700 });
+  chmodSync(brokerClientDir, 0o700);
+  const clientFile = join(brokerClientDir, 'client.json');
+  const clientTmp = `${clientFile}.${process.pid}.tmp`;
+  writeFileSync(
+    clientTmp,
+    `${JSON.stringify({ socket, token, repository: repository.fullName }, null, 2)}\n`,
+    { mode: 0o600 },
+  );
+  if (privileged) chownSync(clientTmp, uid!, gid!);
+  renameSync(clientTmp, clientFile);
+  chmodSync(clientFile, 0o600);
+  if (privileged) chownTree(brokerClientDir, uid!, gid!);
 
   return {
     githubCli: join(binDir, 'gh'),
