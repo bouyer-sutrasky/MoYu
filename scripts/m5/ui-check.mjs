@@ -46,7 +46,7 @@ async function pageFor(base, theme = 'light') {
   checks.push({ name: 'after-listener-paused', ok: body.includes('GitHub 监听暂停') });
   checks.push({ name: 'after-wake-action', ok: body.includes('唤醒实例') });
   checks.push({ name: 'after-no-fake-eta', ok: !/预计|剩余 \d+ 分钟|完成时间/.test(body) });
-  await page.getByRole('button', { name: '添加仓库' }).click();
+  await page.getByRole('button', { name: '添加个人仓库' }).click();
   await page.getByRole('dialog').waitFor();
   await page.waitForTimeout(1200);
   const dialog = await page.getByRole('dialog').innerText();

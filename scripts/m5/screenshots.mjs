@@ -52,7 +52,7 @@ async function shot(name, base, theme, viewport, options = {}) {
     await page.waitForTimeout(300);
   }
   if (options.openAddDialog) {
-    await page.getByRole('button', { name: '添加仓库' }).click();
+    await page.getByRole('button', { name: '添加个人仓库' }).click();
     await page.waitForTimeout(500);
   }
   const file = resolve(OUT, `${name}.png`);

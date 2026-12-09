@@ -24,6 +24,7 @@ import {
 
 import type { AuthContext } from '../auth/sessions';
 import type { ApiConfig } from '../config';
+import { appendEvent } from '../events/append';
 import { readOrganizationRepositoryBinding } from '../github/repositories';
 import { decodeCursorValue, encodeCursorValue } from '../lib/cursor';
 import { ApiProblem } from '../lib/errors';
@@ -175,10 +176,17 @@ export async function bindOrganizationRepository(
     throw ApiProblem.forbidden('Administrator access is required');
   }
 
-  const binding = await readOrganizationRepositoryBinding(config, fullName);
+  const repositoryName = fullName.includes('/')
+    ? fullName
+    : access.organization.githubOrgLogin
+      ? `${access.organization.githubOrgLogin}/${fullName}`
+      : null;
+  if (!repositoryName) {
+    throw ApiProblem.invalid('首次绑定请填写 owner/name；已识别 GitHub 组织后可使用仓库短名');
+  }
+  const binding = await readOrganizationRepositoryBinding(config, repositoryName);
   const supervisor = createSupervisorClient(config);
   let boundRepositoryId: string | null = null;
-  let switchPending = false;
   /**
    * Identifies the single switch this request owns. Confirmation and rollback
    * only ever touch the pending marker while it still carries this token, so a
@@ -315,7 +323,6 @@ export async function bindOrganizationRepository(
               '该仓库正在切换为共享仓库；请等待当前绑定结束后再重试，成员访问仍保持关闭',
             );
           }
-          switchPending = true;
           attemptToken = randomUUID();
           await transaction
             .update(repositories)
@@ -344,6 +351,11 @@ export async function bindOrganizationRepository(
               updatedAt: new Date(),
             })
             .where(eq(repositories.id, existing.id));
+          await appendEvent(transaction, {
+            type: 'repository.shared_bound',
+            repositoryId: existing.id,
+            payload: {},
+          });
         }
       } else {
         // Already shared: keep member access, refresh the GitHub identity.
@@ -361,20 +373,33 @@ export async function bindOrganizationRepository(
           .where(eq(repositories.id, existing.id));
       }
     } else {
-      // No Runtime row exists yet, so shared mode cannot be confirmed. Create a
-      // provisioning row without the organisation binding; a later bind after
-      // the instance confirms shared mode opens member access.
-      await transaction.insert(repositories).values({
-        ownerId: auth.owner.id,
-        organizationId: null,
-        pendingOrganizationId: null,
-        pendingBindingToken: null,
-        pendingBindingStartedAt: null,
-        fullName: binding.fullName,
-        githubRepositoryId: binding.githubRepositoryId,
-        defaultBranch: binding.defaultBranch,
-        status: 'provisioning',
-      });
+      if (!supervisor) {
+        throw ApiProblem.conflict(
+          '首次绑定需要 Supervisor 自动准备共享 Runtime；请检查部署配置后重试',
+        );
+      }
+      const now = new Date();
+      attemptToken = randomUUID();
+      // The first prepare sees a shared claim from the moment the row is
+      // visible to the supervisor. Members still have no access.
+      const [created] = await transaction
+        .insert(repositories)
+        .values({
+          ownerId: auth.owner.id,
+          pendingOrganizationId: organizationId,
+          pendingBindingToken: attemptToken,
+          pendingBindingStartedAt: now,
+          fullName: binding.fullName,
+          githubRepositoryId: binding.githubRepositoryId,
+          defaultBranch: binding.defaultBranch,
+          status: 'provisioning',
+        })
+        .onConflictDoNothing({ target: repositories.fullName })
+        .returning({ id: repositories.id });
+      if (!created) {
+        throw ApiProblem.conflict('该仓库刚被另一个请求添加，请重试共享绑定');
+      }
+      boundRepositoryId = created.id;
     }
 
     await transaction
@@ -387,21 +412,17 @@ export async function bindOrganizationRepository(
       .where(eq(organizations.id, organizationId));
   });
 
-  // Reuse the deployment's existing repository row and runtime instance when the
-  // bound repository is the one configured for this host; otherwise the row is
-  // ready for the later publishing stage without inventing a second instance.
-  if (config.bridgeRepository?.toLowerCase() === binding.fullName.toLowerCase()) {
+  // Only the legacy path uses the environment's global Bridge binding. The
+  // supervisor writes repository-specific credentials during preparation.
+  if (!supervisor && config.bridgeRepository?.toLowerCase() === binding.fullName.toLowerCase()) {
     await ensureConfiguredRepository(database, config);
   }
 
-  // A live personal instance must stop and re-provision before the first shared
-  // task is allowed to run. Member access stays closed (`organizationId` null)
-  // until the broker handshake and the Runtime's own shared-mode acknowledgement
-  // both succeed; only then is the binding confirmed.
-  if (switchPending && boundRepositoryId && supervisor) {
+  // Provision a new shared Runtime or replace an existing personal Runtime.
+  // The pending claim keeps member access closed until both live confirmations.
+  if (attemptToken && boundRepositoryId && supervisor) {
     const repositoryId = boundRepositoryId;
     const token = attemptToken;
-    if (!token) throw new Error('Binding attempt lost its token');
     try {
       // Renew immediately before the switch: combined with the claim TTL being
       // longer than a full attempt, a takeover cannot happen while this request
@@ -502,7 +523,11 @@ export async function bindOrganizationRepository(
             updatedAt: new Date(),
           })
           .where(
-            and(eq(repositories.id, repositoryId), eq(repositories.pendingBindingToken, token)),
+            and(
+              eq(repositories.id, repositoryId),
+              eq(repositories.pendingBindingToken, token),
+              eq(repositories.deletionState, 'none'),
+            ),
           )
           .returning({ id: repositories.id });
         if (!confirmed) {
@@ -515,7 +540,13 @@ export async function bindOrganizationRepository(
           if (latest?.organizationId !== organizationId) {
             throw ApiProblem.conflict('该仓库的绑定已被其他请求接管或取消；成员访问保持关闭');
           }
+          return;
         }
+        await appendEvent(transaction, {
+          type: 'repository.shared_bound',
+          repositoryId,
+          payload: {},
+        });
       });
     } catch (error) {
       // Release only this attempt's marker: a binding another request confirmed
@@ -531,11 +562,8 @@ export async function bindOrganizationRepository(
         .where(and(eq(repositories.id, repositoryId), eq(repositories.pendingBindingToken, token)));
       if (error instanceof ApiProblem) throw error;
       const detail = error instanceof Error ? error.message.slice(0, 300) : String(error);
-      // The preflight already passed, so the old instance may have been stopped
-      // and re-prepared with the broker boundary. Say that plainly instead of
-      // implying it is still running, and keep member access closed.
       throw ApiProblem.conflict(
-        `共享仓库切换未完成：实例已按共享凭据重新准备，但机器人凭据未确认，成员访问保持关闭。修复后可重试绑定：${detail}`,
+        `共享仓库绑定未完成，成员访问保持关闭。修复后可重试绑定：${detail}`,
       );
     }
   }

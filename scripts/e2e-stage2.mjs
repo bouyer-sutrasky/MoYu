@@ -281,9 +281,9 @@ async function seedPublication(databaseUrl) {
 }
 
 /**
- * A minimal machine runtime for the binding path: the supervisor wakes the
- * pending repository row and the Bridge confirms shared mode. It deliberately
- * does not execute tasks; the stage-2 checks stop at the shared repository.
+ * A minimal machine runtime for the binding path: switching a pending
+ * repository starts its Runtime, and the Bridge confirms shared mode.
+ * It does not execute tasks.
  */
 async function startFakeRuntime(databaseUrl) {
   const bridgeToken = 'stage2-repository-bridge-token-0123456789';
@@ -307,40 +307,61 @@ async function startFakeRuntime(databaseUrl) {
   await once(bridge, 'listening');
   const bridgePort = bridge.address().port;
 
+  let completeSharedSwitch;
+  const switchBarrier = new Promise((resolve) => {
+    completeSharedSwitch = resolve;
+  });
+  const online = new Set();
   const supervisor = createServer((request, response) => {
     if (request.headers.authorization !== `Bearer ${supervisorToken}`) {
       response.writeHead(401).end();
       return;
     }
-    const match = request.url?.match(/^\/control\/v1\/instances\/([^/]+)\/wake$/);
-    if (request.method === 'POST' && match) {
-      const repositoryId = decodeURIComponent(match[1]);
-      void (async () => {
-        await db.query(
-          `update repositories set bridge_url = $2, bridge_credential_ref = $3, status = 'active', updated_at = now()
-             where id = $1`,
-          [repositoryId, `http://127.0.0.1:${bridgePort}`, 'STAGE2_REPO_BRIDGE_TOKEN'],
-        );
-        await db.query(
-          `insert into repository_instances (repository_id, state, desired_state, reason_code, last_health_at, last_started_at)
-           values ($1, 'online', 'online', 'listening', now(), now())
-           on conflict (repository_id) do update set state = 'online', desired_state = 'online',
-             reason_code = 'listening', last_health_at = now(), last_started_at = now(), updated_at = now()`,
-          [repositoryId],
-        );
-      })()
-        .catch(() => {})
-        .finally(() => {
-          response.setHeader('content-type', 'application/json');
-          response.end(
-            JSON.stringify({
-              data: { accepted: true, duplicate: false, instance: { state: 'online' } },
-            }),
-          );
-        });
-      return;
-    }
     response.setHeader('content-type', 'application/json');
+    const match = request.url?.match(
+      /^\/control\/v1\/instances\/([^/]+)\/github\/(switch|status)$/,
+    );
+    if (match) {
+      const repositoryId = decodeURIComponent(match[1]);
+      if (request.method === 'GET' && match[2] === 'status') {
+        const current = online.has(repositoryId);
+        response.end(
+          JSON.stringify({
+            data: {
+              mode: 'broker',
+              prepared: current,
+              current,
+              brokerReady: current,
+              online: current,
+            },
+          }),
+        );
+        return;
+      }
+      if (request.method === 'POST' && match[2] === 'switch') {
+        void (async () => {
+          await switchBarrier;
+          const updated = await db.query(
+            `update repositories set bridge_url = $2, bridge_credential_ref = $3, status = 'active', updated_at = now()
+               where id = $1 and pending_organization_id is not null`,
+            [repositoryId, `http://127.0.0.1:${bridgePort}`, 'STAGE2_REPO_BRIDGE_TOKEN'],
+          );
+          assert(updated.rowCount === 1, 'GitHub switch had no pending shared binding');
+          await db.query(
+            `insert into repository_instances (repository_id, state, desired_state, reason_code, last_health_at, last_started_at)
+             values ($1, 'online', 'online', 'listening', now(), now())
+             on conflict (repository_id) do update set state = 'online', desired_state = 'online',
+               reason_code = 'listening', last_health_at = now(), last_started_at = now(), updated_at = now()`,
+            [repositoryId],
+          );
+          online.add(repositoryId);
+          response.end(JSON.stringify({ data: { repositoryId, state: 'online' } }));
+        })().catch((error) => {
+          response.writeHead(500).end(JSON.stringify({ error: { message: error.message } }));
+        });
+        return;
+      }
+    }
     response.end(JSON.stringify({ data: { accepted: true, duplicate: false } }));
   });
   supervisor.listen(0, '127.0.0.1');
@@ -350,7 +371,9 @@ async function startFakeRuntime(databaseUrl) {
     supervisorUrl: `http://127.0.0.1:${supervisor.address().port}`,
     bridgeToken,
     supervisorToken,
+    completeSharedSwitch,
     close: async () => {
+      completeSharedSwitch();
       await db.end();
       await new Promise((resolve) => bridge.close(resolve));
       await new Promise((resolve) => supervisor.close(resolve));
@@ -494,24 +517,20 @@ async function main() {
     await adminPage.getByRole('button', { name: '需要管理员 Passkey 解锁' }).click();
     await adminPage.locator('#team-repository-fullname').waitFor({ timeout: 25_000 });
     checks.adminUnlock = true;
-    await adminPage.locator('#team-repository-fullname').fill('acme/widgets');
-    await adminPage.getByRole('button', { name: '绑定仓库' }).click();
-    // First binding only registers a provisioning target; members must not see
-    // it until the instance starts and the administrator confirms again.
-    await adminPage.getByText('待启动共享仓库').waitFor({ timeout: 15_000 });
-    checks.repositoryBindingPending = true;
-    assert(
-      (await adminPage.locator('#team-repository-fullname').inputValue()) === 'acme/widgets',
-      'pending binding cleared the target repository name',
-    );
-    await screenshot(adminPage, 'after-team-binding-pending-desktop-light.png');
-
     const pendingMemberContext = await browser.newContext({
       viewport: { width: 1200, height: 820 },
       locale: 'zh-CN',
     });
     const pendingMemberPage = await pendingMemberContext.newPage();
     await login(pendingMemberPage, afterBase, 'Xero-Blip');
+    await pendingMemberPage.getByRole('button', { name: '团队动态' }).click();
+    await pendingMemberPage.getByText('等待管理员绑定仓库').waitFor();
+
+    await adminPage.locator('#team-repository-fullname').fill('acme/widgets');
+    await adminPage.getByRole('button', { name: '绑定共享仓库' }).click();
+    await adminPage.getByRole('button', { name: '正在准备并确认共享模式…' }).waitFor();
+    checks.repositoryBindingPending = true;
+    await screenshot(adminPage, 'after-team-binding-pending-desktop-light.png');
     const pendingMemberRepos = await json(pendingMemberPage, '/api/v1/repositories');
     assert(
       !pendingMemberRepos.body.data.repositories.some(
@@ -520,31 +539,21 @@ async function main() {
       'member saw the shared repository before Runtime confirmation',
     );
     checks.pendingMemberInvisible = true;
-    await pendingMemberContext.close();
 
-    // Start the pending runtime through the normal repository management entry.
-    await adminPage.getByRole('button', { name: '打开仓库管理' }).click();
-    await adminPage.getByRole('heading', { name: '仓库', exact: true }).waitFor();
-    const wakeResponse = adminPage.waitForResponse(
-      (response) =>
-        response.url().includes('/wake') && response.request().method() === 'POST' && response.ok(),
-      { timeout: 15_000 },
-    );
-    await adminPage.getByRole('button', { name: '唤醒实例' }).first().click();
-    await wakeResponse;
-    checks.pendingRuntimeStarted = true;
-
-    // Return to Team: the pending target is retained and the second bind now
-    // confirms shared mode before members see the repository.
-    await adminPage.getByRole('button', { name: '团队动态' }).click();
-    await adminPage.getByRole('heading', { name: '团队动态' }).waitFor();
-    await adminPage.locator('#team-repository-fullname').waitFor();
-    assert(
-      (await adminPage.locator('#team-repository-fullname').inputValue()) === 'acme/widgets',
-      'pending target was not retained across repository management',
-    );
-    await adminPage.getByRole('button', { name: '绑定仓库' }).click();
+    fakeRuntime.completeSharedSwitch();
     await adminPage.getByText('已绑定共享仓库 acme/widgets').waitFor({ timeout: 15_000 });
+    await pendingMemberPage
+      .getByLabel('back in panheadGG')
+      .getByText('acme/widgets', { exact: true })
+      .waitFor({ timeout: 15_000 });
+    checks.memberBindingRefreshed = true;
+    await pendingMemberPage.getByRole('button', { name: '新建会话', exact: true }).click();
+    await pendingMemberPage.getByRole('tab', { name: '提 Issue 并开始', exact: true }).waitFor();
+    await pendingMemberPage
+      .getByText('等待管理员配置机器人安装身份后才能发布；不会改用个人账号。', { exact: true })
+      .waitFor();
+    checks.memberPublishEntryRefreshed = true;
+    await pendingMemberContext.close();
     checks.repositoryBinding = true;
     process.stdout.write('step: repository bound\n');
     await screenshot(adminPage, 'after-team-bound-desktop-light.png');

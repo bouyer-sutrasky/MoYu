@@ -458,6 +458,14 @@ describe('runtime home provisioning', () => {
       )![0];
       expect(env).toContain(`MOYU_GITHUB_BROKER_TOKEN=${token}`);
       expect(env).toContain(`GIT_CONFIG_VALUE_1=${join(home, 'bin', 'git-credential-moyu-app')}`);
+      const clientConfigPath = join(home, '.config', 'moyu-broker', 'client.json');
+      expect(existsSync(clientConfigPath)).toBe(true);
+      expect(lstatSync(clientConfigPath).mode & 0o777).toBe(0o600);
+      expect(JSON.parse(readFileSync(clientConfigPath, 'utf8'))).toEqual({
+        socket: configBroker.socket,
+        token,
+        repository: 'bouyer-sutrasky/shared-one',
+      });
       expect(handshakes).toBeGreaterThan(0);
       const refreshed = await requestBrokerToken(
         configBroker.socket,

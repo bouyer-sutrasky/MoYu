@@ -1,0 +1,115 @@
+diff --git a/src/deployment.ts b/src/deployment.ts
+index 76340cb..b8ae5b2 100644
+--- a/src/deployment.ts
++++ b/src/deployment.ts
+@@ -75,7 +75,14 @@ export function workerProbe(subprocess: SubprocessRuntime, stateDir: string, cwd
+   return argv => runAsWorker(subprocess, ['env', `PATH=${path}`, ...argv], cwd, AbortSignal.any([signal, AbortSignal.timeout(60_000)]))
+ }
+ 
+-const GithubUser = z.object({ login: z.string().regex(/^[A-Za-z0-9-]+$/), id: z.number().int().positive() })
++const GithubUser = z.object({ login: z.string().regex(/^[A-Za-z0-9-]+(\[bot\])?$/), id: z.number().int().positive() })
++const BrokerCheck = z.object({
++  ok: z.literal(true),
++  repository: z.string().regex(/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/),
++  scopedTokenIssued: z.literal(true),
++  account: GithubUser,
++  push: z.boolean(),
++})
+ const RepositoryAccess = z.object({ name: z.string().regex(/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/), push: z.boolean().nullable() })
+ function parsed<T>(schema: z.ZodType<T>, text: string): T | undefined {
+   let value: unknown
+@@ -92,7 +99,39 @@ export async function resolveDeployment(machine: Machine, github: unknown, probe
+   if (!accounts.cli) throw new SetupError('agentCliUnset')
+   let cli: string
+   try { cli = executable(accounts.cli, path, workerBin(stateDir)) } catch (error) { throw new SetupError('agentCliMissing', { output: reason(error) }) }
+-  const text = await probe([cli, 'api', 'user']).catch((error: unknown) => { throw new SetupError('agentCliSignedOut', { output: reason(error) }) })
++  let text: string
++  try {
++    text = await probe([cli, 'api', 'user'])
++  } catch (error: unknown) {
++    const detail = reason(error)
++    // GitHub App installation tokens cannot call GET /user (HTTP 403 "Resource not accessible by integration")
++    // and report permissions.push=false on GET /repos/{owner}/{repo}. Fall back to the broker wrapper's
++    // live `--check` handshake, which verifies the repository through GitHub and reports the bot identity
++    // and installation write permission.
++    if (/Resource not accessible by integration/i.test(detail)) {
++      const checked = await probe([cli, '--check']).catch((checkError: unknown) => {
++        throw new SetupError('agentCliSignedOut', { output: reason(checkError) })
++      })
++      const broker = parsed(BrokerCheck, checked)
++      if (!broker) throw new SetupError('agentCliNoAccount')
++      if (broker.repository.toLowerCase() !== remote.toLowerCase()) {
++        throw new SetupError('repositoryUnreported', { repository: remote })
++      }
++      if (broker.push !== true) {
++        throw new SetupError('repositoryReadOnly', { account: broker.account.login, repository: broker.repository })
++      }
++      return {
++        ...machine,
++        repository: broker.repository,
++        github: {
++          cli,
++          login: broker.account.login,
++          noreply: `${broker.account.id}+${broker.account.login}@users.noreply.github.com`,
++        },
++      }
++    }
++    throw new SetupError('agentCliSignedOut', { output: detail })
++  }
+   const agent = parsed(GithubUser, text)
+   if (!agent) throw new SetupError('agentCliNoAccount')
+   // Use the canonical repository name returned by GitHub so renamed repositories match incoming notifications.
+diff --git a/src/sources/github.ts b/src/sources/github.ts
+index b4dfa96..5969874 100644
+--- a/src/sources/github.ts
++++ b/src/sources/github.ts
+@@ -296,6 +296,8 @@ export async function pollRound(ctx: SourceContext, signal?: AbortSignal): Promi
+ }
+ /** Reads notifications since the cursor and each Issue or PR they name, advancing the cursor atomically with the retry map for failed reads; deleted (410) Issues are dropped once their error is recorded. */
+ async function pollNotifications(ctx: SourceContext, round: Round): Promise<{ count: number; interval: number }> {
++  // GitHub App installation tokens do not have a user /notifications inbox (HTTP 403).
++  if (ctx.deployment.github.login.endsWith('[bot]')) return { count: 0, interval: 60 }
+   const { state } = ctx
+   const commands = ctx.commands.withSignal(round.signal)
+   const since = state.get(KV.github.since) ?? round.started
+diff --git a/tests/deployment.spec.ts b/tests/deployment.spec.ts
+index 532b40b..33661be 100644
+--- a/tests/deployment.spec.ts
++++ b/tests/deployment.spec.ts
+@@ -83,6 +83,36 @@ describe('setup', () => {
+     await needs('github', 'agentCliNoAccount', {}, { repository, cli: program(join(dir, 'bin', 'gh-anonymous'), `echo '{}'`) })
+     expect(() => executable('nothing-here', join(dir, 'bin'))).toThrow('nothing-here is not an executable file on PATH')
+   })
++  it('resolves a GitHub App broker CLI when GET /user returns integration 403', async () => {
++    const appCli = program(
++      join(dir, 'bin', 'gh-app'),
++      `case "$*" in
++  "api user") echo 'gh: Resource not accessible by integration (HTTP 403)' >&2; exit 1 ;;
++  "--check") echo '{"ok":true,"repository":"acme/widgets","scopedTokenIssued":true,"push":true,"account":{"login":"moyu-bot[bot]","id":42}}' ;;
++  *) exit 1 ;;
++esac`,
++    )
++    const deployment = await resolveDeployment(machine(), { repository: 'acme/widgets', cli: appCli }, probe, path)
++    expect(deployment).toMatchObject({
++      repository: 'acme/widgets',
++      github: {
++        cli: appCli,
++        login: 'moyu-bot[bot]',
++        noreply: '42+moyu-bot[bot]@users.noreply.github.com',
++      },
++    })
++    const readonlyAppCli = program(
++      join(dir, 'bin', 'gh-app-ro'),
++      `case "$*" in
++  "api user") echo 'gh: Resource not accessible by integration (HTTP 403)' >&2; exit 1 ;;
++  "--check") echo '{"ok":true,"repository":"acme/widgets","scopedTokenIssued":true,"push":false,"account":{"login":"moyu-bot[bot]","id":42}}' ;;
++  *) exit 1 ;;
++esac`,
++    )
++    await expect(resolveDeployment(machine(), { repository: 'acme/widgets', cli: readonlyAppCli }, probe, path)).rejects.toEqual(
++      setupError('github', 'repositoryReadOnly', { account: 'moyu-bot[bot]', repository: 'acme/widgets' }),
++    )
++  })
+   it('reads the Feishu bot from a bot-only lark-cli, or finds none when the Feishu Source names no CLI', async () => {
+     expect(await resolveFeishuBot(machine(), {}, probe, path)).toBeUndefined()
+     expect(await resolveFeishuBot(machine(), { cli: 'lark-cli' }, probe, path)).toEqual({ cli: join(dir, 'bin', 'lark-cli'), appId: 'cli_bot', brand: 'lark', botId: 'ou_bot', name: 'Widgets Bot' })

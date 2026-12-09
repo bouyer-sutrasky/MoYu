@@ -12,6 +12,7 @@ export const workspaceEventTypeSchema = z.enum([
   'task.question',
   'artifact.created',
   'runtime.state_changed',
+  'repository.shared_bound',
 ]);
 
 export type WorkspaceEventType = z.infer<typeof workspaceEventTypeSchema>;
@@ -34,6 +35,7 @@ export const workspaceEventDataSchemas = {
     at: isoTimestampSchema,
   }),
   'artifact.created': z.object({ artifact: artifactSummarySchema }),
+  'repository.shared_bound': z.strictObject({}),
   'runtime.state_changed': z.object({
     status: z.enum(['online', 'offline', 'degraded']),
     detail: z.string().optional(),
@@ -88,6 +90,12 @@ export const workspaceEventSchema = z.discriminatedUnion('type', [
     ...base,
     type: z.literal('artifact.created'),
     data: workspaceEventDataSchemas['artifact.created'],
+  }),
+  z.object({
+    ...base,
+    type: z.literal('repository.shared_bound'),
+    repositoryId: uuidSchema,
+    data: workspaceEventDataSchemas['repository.shared_bound'],
   }),
   z.object({
     ...base,

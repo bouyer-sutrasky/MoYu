@@ -78,9 +78,9 @@ export const bindOrganizationRepositoryInputSchema = z
     fullName: z
       .string()
       .trim()
-      .min(3)
+      .min(1)
       .max(200)
-      .regex(/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/, 'must be owner/name'),
+      .regex(/^[A-Za-z0-9_.-]+(?:\/[A-Za-z0-9_.-]+)?$/, 'must be name or owner/name'),
   })
   .strict();
 
