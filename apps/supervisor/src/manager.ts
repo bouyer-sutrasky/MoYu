@@ -42,6 +42,7 @@ import {
 import { githubCloneUrl, githubHttpsUrl, gitCachePath, RepositoryGitCache } from './git-cache';
 import { removeRepositoryPaths, repositoryRemovalPaths } from './removal';
 import {
+  assertSharedSwitchPreflight,
   instanceLogPath,
   instanceProcessEnvironment,
   parseEnvFile,
@@ -61,7 +62,12 @@ import {
   selfCgroupPath,
   type AdmissionDecision,
 } from './resources';
-import type { InstanceRow, RepositoryRow, SupervisorStore } from './store';
+import {
+  needsSharedRuntime,
+  type InstanceRow,
+  type RepositoryRow,
+  type SupervisorStore,
+} from './store';
 
 /**
  * The exact prepare command the supervisor writes into a new instance. It is
@@ -309,7 +315,7 @@ export class InstanceManager {
   ) {
     this.gitCache = new RepositoryGitCache(config, store, logger, {
       remoteUrl: (repository) =>
-        repository.organizationId !== null
+        needsSharedRuntime(repository)
           ? githubHttpsUrl(repository.fullName)
           : githubCloneUrl(repository.fullName),
     });
@@ -764,19 +770,59 @@ export class InstanceManager {
   }
 
   /**
-   * Reconciles an online personal instance with a repository that just became
-   * shared. The process is stopped, the runtime home is re-provisioned with the
-   * broker CLI/env, and a fresh start is queued. Publishing stays closed until
-   * githubCredentialStatus confirms the broker handshake.
+   * Read-only check the platform runs before it records a shared binding. It
+   * validates the target identity and a live broker for a repository that is
+   * still personal, so the platform can fail before writing anything.
    */
-  async switchGithubCredentials(repositoryId: string): Promise<InstanceRow> {
+  async sharedSwitchPreflight(repositoryId: string): Promise<void> {
     return this.withLock(async () => {
       const repository = await this.store.getRepository(repositoryId);
       if (!repository) throw Object.assign(new Error('Repository not found'), { statusCode: 404 });
-      if (repository.organizationId === null) {
-        throw Object.assign(new Error('该仓库不是组织共享仓库'), { statusCode: 409 });
+      await assertSharedSwitchPreflight(
+        this.config,
+        repository,
+        this.config.pinned?.get(repository.fullName),
+        { assumeShared: true },
+      );
+    });
+  }
+
+  /**
+   * Reconciles an online personal instance with a repository that is being
+   * bound to an organisation. The process is stopped, the runtime home is
+   * re-provisioned with the broker CLI/env, and a fresh start is queued.
+   *
+   * The caller has already written `pendingOrganizationId`; `organizationId`
+   * stays null until it calls `github/confirm` after the handshake, so members
+   * cannot use the repository during this switch.
+   */
+  async switchGithubCredentials(
+    repositoryId: string,
+    options: { bindingToken?: string } = {},
+  ): Promise<InstanceRow> {
+    return this.withLock(async () => {
+      const repository = await this.store.getRepository(repositoryId);
+      if (!repository) throw Object.assign(new Error('Repository not found'), { statusCode: 404 });
+      if (!needsSharedRuntime(repository)) {
+        throw Object.assign(new Error('该仓库不是组织共享仓库或绑定尚未开始'), { statusCode: 409 });
+      }
+      // Checked inside the lock: a request that queued behind another switch or
+      // was superseded by a newer attempt must not touch the instance.
+      if (options.bindingToken && repository.pendingBindingToken !== options.bindingToken) {
+        throw Object.assign(new Error('该仓库的绑定已被另一次尝试接管；未停止或重新准备实例'), {
+          statusCode: 409,
+          code: 'binding_token_superseded',
+        });
       }
       const instance = await this.store.getInstance(repositoryId);
+      // Validate the whole broker boundary before touching the live instance.
+      // A deployment missing GITHUB_APP_BROKER_UID (or a reachable socket and
+      // helper) must leave the existing personal runtime running.
+      await assertSharedSwitchPreflight(
+        this.config,
+        repository,
+        this.config.pinned?.get(repository.fullName),
+      );
       if (instance && ['online', 'starting', 'stopping'].includes(instance.state)) {
         const stopped = await this.stopInstance(instance, 'github_credentials_changed', null);
         if (!stopped) {
@@ -921,7 +967,7 @@ req.end(body);
     if (!repository) throw Object.assign(new Error('Repository not found'), { statusCode: 404 });
     const instance = await this.store.getInstance(repositoryId);
     const online = instance?.state === 'online';
-    if (repository.organizationId === null) {
+    if (!needsSharedRuntime(repository)) {
       return { mode: 'personal', prepared: false, current: false, brokerReady: false, online };
     }
     const envFile = join(this.config.instanceEnvDir, `${repositoryId}.env`);
@@ -2203,7 +2249,7 @@ req.end(body);
       githubAccount: this.config.githubAccount,
       githubCommitEmail: this.config.githubCommitEmail,
       cacheDir: gitCachePath(this.config.worktreeRoot, prepared.profile),
-      ...(prepared.repository.organizationId !== null
+      ...(needsSharedRuntime(prepared.repository)
         ? { remoteUrl: githubHttpsUrl(prepared.repository.fullName) }
         : {}),
     });

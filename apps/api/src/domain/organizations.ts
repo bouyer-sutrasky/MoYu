@@ -1,4 +1,6 @@
-import { and, eq, inArray, sql } from 'drizzle-orm';
+import { randomUUID } from 'node:crypto';
+
+import { and, eq, inArray, ne, or, sql } from 'drizzle-orm';
 
 import type {
   OrganizationData,
@@ -28,6 +30,11 @@ import { ApiProblem } from '../lib/errors';
 import { resolveBridgeCredentials } from '../runtime/bridge';
 import { createSupervisorClient } from '../runtime/supervisor';
 import { ensureConfiguredRepository } from './repositories';
+import {
+  pendingBindingIsLive,
+  releaseExpiredBindingClaim,
+  renewBindingClaim,
+} from './shared-binding';
 
 const ACTIVITY_PAGE_DEFAULT = 30;
 const ACTIVITY_PAGE_MAX = 100;
@@ -169,8 +176,42 @@ export async function bindOrganizationRepository(
   }
 
   const binding = await readOrganizationRepositoryBinding(config, fullName);
+  const supervisor = createSupervisorClient(config);
   let boundRepositoryId: string | null = null;
-  let switchedFromPersonal = false;
+  let switchPending = false;
+  /**
+   * Identifies the single switch this request owns. Confirmation and rollback
+   * only ever touch the pending marker while it still carries this token, so a
+   * duplicate or losing request cannot clear a binding someone else confirmed.
+   */
+  let attemptToken: string | null = null;
+
+  // Preflight the shared configuration before writing anything: the supervisor
+  // verifies the pinned identity and a live broker for this target while the
+  // repository is still personal. A refusal therefore leaves the row, member
+  // access and the running personal instance untouched.
+  const preflightTarget = await database
+    .select()
+    .from(repositories)
+    .where(eq(repositories.fullName, binding.fullName))
+    .limit(1);
+  const preflightRow = preflightTarget[0];
+  if (
+    supervisor &&
+    preflightRow &&
+    preflightRow.organizationId === null &&
+    preflightRow.ownerId === auth.owner.id &&
+    preflightRow.deletionState === 'none'
+  ) {
+    try {
+      await supervisor.sharedSwitchPreflight(preflightRow.id);
+    } catch (error) {
+      const detail = error instanceof Error ? error.message.slice(0, 300) : String(error);
+      throw ApiProblem.conflict(
+        `共享仓库绑定未开始：Supervisor 未通过 GitHub App broker 预检，原实例未被停止，成员访问保持关闭。请管理员补齐部署配置后重试：${detail}`,
+      );
+    }
+  }
 
   await database.transaction(async (transaction) => {
     const [locked] = await transaction
@@ -187,24 +228,49 @@ export async function bindOrganizationRepository(
       );
     }
 
-    // One organisation has exactly one shared target. Reject a second row
-    // instead of silently leaving the organisation page pointing at the oldest
-    // binding while members can see both.
-    const [otherBinding] = await transaction
-      .select({ id: repositories.id, fullName: repositories.fullName })
+    // One organisation has exactly one shared target. A confirmed target always
+    // blocks; a pending marker blocks only while its attempt can still run, so a
+    // dead attempt can be released by retrying another repository instead of
+    // locking the organisation forever.
+    const bindingCandidates = await transaction
+      .select({
+        id: repositories.id,
+        fullName: repositories.fullName,
+        organizationId: repositories.organizationId,
+        pendingOrganizationId: repositories.pendingOrganizationId,
+        pendingBindingToken: repositories.pendingBindingToken,
+        pendingBindingStartedAt: repositories.pendingBindingStartedAt,
+      })
       .from(repositories)
       .where(
         and(
-          eq(repositories.organizationId, organizationId),
+          or(
+            eq(repositories.organizationId, organizationId),
+            eq(repositories.pendingOrganizationId, organizationId),
+          ),
           sql`${repositories.fullName} <> ${binding.fullName}`,
           sql`${repositories.deletionState} <> 'removed'`,
         ),
-      )
-      .limit(1);
-    if (otherBinding) {
-      throw ApiProblem.conflict(
-        `该组织已绑定共享仓库 ${otherBinding.fullName}；一个组织只能有一个共享目标`,
       );
+    for (const candidate of bindingCandidates) {
+      if (candidate.organizationId === organizationId) {
+        throw ApiProblem.conflict(
+          `该组织已绑定共享仓库 ${candidate.fullName}；一个组织只能有一个共享目标`,
+        );
+      }
+      // Re-reads and locks this row: an expired marker is released here, a live
+      // one (including one renewed after the query above) refuses the bind.
+      const release = await releaseExpiredBindingClaim(
+        transaction,
+        candidate.id,
+        organizationId,
+        config.sharedBindingClaimTtlMs,
+      );
+      if (!release.released) {
+        throw ApiProblem.conflict(
+          `该组织已绑定共享仓库 ${release.occupiedBy}（或正在绑定）；一个组织只能有一个共享目标`,
+        );
+      }
     }
 
     const [existing] = await transaction
@@ -220,6 +286,9 @@ export async function bindOrganizationRepository(
       if (existing.organizationId && existing.organizationId !== organizationId) {
         throw ApiProblem.conflict('该仓库已绑定到另一个组织');
       }
+      if (existing.pendingOrganizationId && existing.pendingOrganizationId !== organizationId) {
+        throw ApiProblem.conflict('该仓库正在绑定到另一个组织');
+      }
       if (existing.organizationId === null && existing.ownerId !== auth.owner.id) {
         throw ApiProblem.conflict('该仓库已属于另一个个人账号，不能直接改为组织仓库');
       }
@@ -229,18 +298,68 @@ export async function bindOrganizationRepository(
       ) {
         throw ApiProblem.conflict('仓库名对应的 GitHub 数字 ID 与本地记录不一致');
       }
-      await confirmRuntimeSharedMode(config, existing);
       boundRepositoryId = existing.id;
-      switchedFromPersonal = existing.organizationId === null;
-      await transaction
-        .update(repositories)
-        .set({
-          organizationId,
-          githubRepositoryId: binding.githubRepositoryId,
-          defaultBranch: binding.defaultBranch,
-          updatedAt: new Date(),
-        })
-        .where(eq(repositories.id, existing.id));
+      if (existing.organizationId === null) {
+        if (supervisor) {
+          // Keep `organizationId` null until the broker handshake is confirmed.
+          // Members derive access from that column, so the switch cannot open
+          // member access early even while the runtime is being replaced.
+          //
+          // The organisation row is locked for this whole read-and-claim, so a
+          // duplicate request for the same repository serialises behind it and
+          // then sees either a live attempt (refused) or the confirmed binding.
+          const now = new Date();
+          const liveAttempt = pendingBindingIsLive(existing, config.sharedBindingClaimTtlMs, now);
+          if (liveAttempt) {
+            throw ApiProblem.conflict(
+              '该仓库正在切换为共享仓库；请等待当前绑定结束后再重试，成员访问仍保持关闭',
+            );
+          }
+          switchPending = true;
+          attemptToken = randomUUID();
+          await transaction
+            .update(repositories)
+            .set({
+              pendingOrganizationId: organizationId,
+              pendingBindingToken: attemptToken,
+              pendingBindingStartedAt: now,
+              githubRepositoryId: binding.githubRepositoryId,
+              defaultBranch: binding.defaultBranch,
+              updatedAt: now,
+            })
+            .where(eq(repositories.id, existing.id));
+        } else {
+          // The bounded single-runtime path has no supervisor to switch; latch
+          // the runtime's shared mode, and only then open member access.
+          await confirmRuntimeSharedMode(config, existing);
+          await transaction
+            .update(repositories)
+            .set({
+              organizationId,
+              pendingOrganizationId: null,
+              pendingBindingToken: null,
+              pendingBindingStartedAt: null,
+              githubRepositoryId: binding.githubRepositoryId,
+              defaultBranch: binding.defaultBranch,
+              updatedAt: new Date(),
+            })
+            .where(eq(repositories.id, existing.id));
+        }
+      } else {
+        // Already shared: keep member access, refresh the GitHub identity.
+        await confirmRuntimeSharedMode(config, existing);
+        await transaction
+          .update(repositories)
+          .set({
+            pendingOrganizationId: null,
+            pendingBindingToken: null,
+            pendingBindingStartedAt: null,
+            githubRepositoryId: binding.githubRepositoryId,
+            defaultBranch: binding.defaultBranch,
+            updatedAt: new Date(),
+          })
+          .where(eq(repositories.id, existing.id));
+      }
     } else {
       // No Runtime row exists yet, so shared mode cannot be confirmed. Create a
       // provisioning row without the organisation binding; a later bind after
@@ -248,6 +367,9 @@ export async function bindOrganizationRepository(
       await transaction.insert(repositories).values({
         ownerId: auth.owner.id,
         organizationId: null,
+        pendingOrganizationId: null,
+        pendingBindingToken: null,
+        pendingBindingStartedAt: null,
         fullName: binding.fullName,
         githubRepositoryId: binding.githubRepositoryId,
         defaultBranch: binding.defaultBranch,
@@ -273,38 +395,148 @@ export async function bindOrganizationRepository(
   }
 
   // A live personal instance must stop and re-provision before the first shared
-  // task is allowed to run; publishing stays closed until the broker handshake
-  // succeeds. Without a supervisor the bounded single-runtime path is unchanged.
-  if (switchedFromPersonal && boundRepositoryId) {
-    const supervisor = createSupervisorClient(config);
-    if (supervisor) {
-      try {
-        await supervisor.switchGithubCredentials(boundRepositoryId);
-        let ready = false;
-        for (let attempt = 0; attempt < 60; attempt += 1) {
-          const status = await supervisor.githubCredentialStatus(boundRepositoryId);
-          if (status.current) {
-            ready = true;
-            break;
-          }
-          await new Promise((resolve) => setTimeout(resolve, 500));
+  // task is allowed to run. Member access stays closed (`organizationId` null)
+  // until the broker handshake and the Runtime's own shared-mode acknowledgement
+  // both succeed; only then is the binding confirmed.
+  if (switchPending && boundRepositoryId && supervisor) {
+    const repositoryId = boundRepositoryId;
+    const token = attemptToken;
+    if (!token) throw new Error('Binding attempt lost its token');
+    try {
+      // Renew immediately before the switch: combined with the claim TTL being
+      // longer than a full attempt, a takeover cannot happen while this request
+      // is allowed to run. The token also travels with the call so the
+      // supervisor refuses a request that queued behind a newer attempt.
+      if (
+        !(await renewBindingClaim(database, repositoryId, token, config.sharedBindingClaimTtlMs))
+      ) {
+        throw ApiProblem.conflict('该仓库的绑定已被另一次尝试接管；本次请求未切换实例');
+      }
+      await supervisor.switchGithubCredentials(repositoryId, { bindingToken: token });
+      const deadline = Date.now() + config.sharedBindingConfirmTimeoutMs;
+      let ready = false;
+      while (Date.now() < deadline) {
+        const status = await supervisor.githubCredentialStatus(repositoryId);
+        if (status.current) {
+          ready = true;
+          break;
         }
-        if (!ready) {
-          throw new Error('Runtime 在等待时间内未确认机器人凭据');
-        }
-      } catch (error) {
-        await database
-          .update(repositories)
-          .set({ organizationId: null, updatedAt: new Date() })
-          .where(eq(repositories.id, boundRepositoryId));
-        const detail = error instanceof Error ? error.message.slice(0, 300) : String(error);
-        const identityHint = detail.includes('pinned low-privilege')
-          ? '（部署实例清单缺少该仓库固定的低权 runtimeUid/runtimeGid）'
-          : '';
+        await new Promise((resolve) => setTimeout(resolve, config.sharedBindingPollIntervalMs));
+      }
+      if (!ready) {
+        throw new Error('Runtime 在等待时间内未确认机器人凭据');
+      }
+      // The handshake may have outlived this attempt's window; a newer attempt
+      // could have taken over and switched the instance again. Never write the
+      // shared mode for a superseded request.
+      if (
+        !(await renewBindingClaim(database, repositoryId, token, config.sharedBindingClaimTtlMs))
+      ) {
         throw ApiProblem.conflict(
-          `共享仓库已停止旧实例，但无法确认机器人凭据，成员访问保持关闭${identityHint}：${detail}`,
+          '该仓库的绑定已被另一次尝试接管；本次请求未写入共享模式，成员访问保持关闭',
         );
       }
+      const [current] = await database
+        .select()
+        .from(repositories)
+        .where(eq(repositories.id, repositoryId))
+        .limit(1);
+      if (!current) throw new Error('Repository row disappeared during binding');
+      await confirmRuntimeSharedMode(config, current);
+
+      // Confirm under the same organisation lock the restore path takes. A
+      // restore that committed while this switch was in flight is visible here,
+      // so the second target is refused instead of both rows staying shared.
+      await database.transaction(async (transaction) => {
+        const [lockedOrganization] = await transaction
+          .select({ id: organizations.id })
+          .from(organizations)
+          .where(eq(organizations.id, organizationId))
+          .for('update');
+        if (!lockedOrganization) throw ApiProblem.notFound('Organisation not found');
+        const otherTargets = await transaction
+          .select({
+            id: repositories.id,
+            fullName: repositories.fullName,
+            organizationId: repositories.organizationId,
+          })
+          .from(repositories)
+          .where(
+            and(
+              or(
+                eq(repositories.organizationId, organizationId),
+                eq(repositories.pendingOrganizationId, organizationId),
+              ),
+              ne(repositories.id, repositoryId),
+              sql`${repositories.deletionState} <> 'removed'`,
+            ),
+          );
+        for (const otherTarget of otherTargets) {
+          if (otherTarget.organizationId === organizationId) {
+            throw ApiProblem.conflict(
+              `该组织已有共享仓库 ${otherTarget.fullName}，本次绑定取消；成员访问保持关闭`,
+            );
+          }
+          // A stale or incomplete marker (for example one upgraded from 0041
+          // without a token) is released here instead of blocking the
+          // confirmation of the binding that already switched the instance.
+          const release = await releaseExpiredBindingClaim(
+            transaction,
+            otherTarget.id,
+            organizationId,
+            config.sharedBindingClaimTtlMs,
+          );
+          if (!release.released) {
+            throw ApiProblem.conflict(
+              `该组织已有进行中的共享仓库绑定 ${release.occupiedBy}，本次绑定取消；成员访问保持关闭`,
+            );
+          }
+        }
+        const [confirmed] = await transaction
+          .update(repositories)
+          .set({
+            organizationId,
+            pendingOrganizationId: null,
+            pendingBindingToken: null,
+            pendingBindingStartedAt: null,
+            updatedAt: new Date(),
+          })
+          .where(
+            and(eq(repositories.id, repositoryId), eq(repositories.pendingBindingToken, token)),
+          )
+          .returning({ id: repositories.id });
+        if (!confirmed) {
+          // Another attempt reclaimed and completed this binding; treat the
+          // same organisation as success, never as a reason to roll it back.
+          const [latest] = await transaction
+            .select({ organizationId: repositories.organizationId })
+            .from(repositories)
+            .where(eq(repositories.id, repositoryId));
+          if (latest?.organizationId !== organizationId) {
+            throw ApiProblem.conflict('该仓库的绑定已被其他请求接管或取消；成员访问保持关闭');
+          }
+        }
+      });
+    } catch (error) {
+      // Release only this attempt's marker: a binding another request confirmed
+      // in the meantime must not be undone by this failure.
+      await database
+        .update(repositories)
+        .set({
+          pendingOrganizationId: null,
+          pendingBindingToken: null,
+          pendingBindingStartedAt: null,
+          updatedAt: new Date(),
+        })
+        .where(and(eq(repositories.id, repositoryId), eq(repositories.pendingBindingToken, token)));
+      if (error instanceof ApiProblem) throw error;
+      const detail = error instanceof Error ? error.message.slice(0, 300) : String(error);
+      // The preflight already passed, so the old instance may have been stopped
+      // and re-prepared with the broker boundary. Say that plainly instead of
+      // implying it is still running, and keep member access closed.
+      throw ApiProblem.conflict(
+        `共享仓库切换未完成：实例已按共享凭据重新准备，但机器人凭据未确认，成员访问保持关闭。修复后可重试绑定：${detail}`,
+      );
     }
   }
 

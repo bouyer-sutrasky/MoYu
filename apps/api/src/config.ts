@@ -48,6 +48,31 @@ const environmentSchema = z
       .optional(),
     BRIDGE_DEFAULT_BRANCH: z.string().trim().min(1).max(255).default('main'),
     BRIDGE_TIMEOUT_MS: z.coerce.number().int().min(1000).max(60_000).default(15_000),
+    /**
+     * How long a shared-repository binding waits for the supervisor to report
+     * the broker handshake as current. Member access stays closed the whole
+     * time, so this only bounds how long the administrator waits for a 409.
+     */
+    SHARED_BINDING_CONFIRM_TIMEOUT_MS: z.coerce
+      .number()
+      .int()
+      .min(500)
+      .max(600_000)
+      .default(30_000),
+    SHARED_BINDING_POLL_INTERVAL_MS: z.coerce.number().int().min(50).max(5_000).default(500),
+    /**
+     * How long a binding attempt may hold a repository's pending marker before
+     * another request may reclaim it. A process that dies mid-switch leaves the
+     * marker behind; reclaiming is safe because confirmation and rollback are
+     * scoped to the attempt token, so the stale attempt can no longer change
+     * the newer attempt's state.
+     */
+    SHARED_BINDING_CLAIM_TTL_MS: z.coerce
+      .number()
+      .int()
+      .min(60_000)
+      .max(3_600_000)
+      .default(600_000),
 
     // M5 host supervisor and per-repository credentials. The API never accepts
     // a path or command from the browser; it asks the supervisor about a
@@ -142,6 +167,9 @@ export type ApiConfig = {
   bridgeCredentialRef?: string;
   bridgeDefaultBranch: string;
   bridgeTimeoutMs: number;
+  sharedBindingConfirmTimeoutMs: number;
+  sharedBindingPollIntervalMs: number;
+  sharedBindingClaimTtlMs: number;
   supervisorUrl?: string;
   supervisorToken?: string;
   runtimeCredentialsDir?: string;
@@ -171,6 +199,16 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
   }
 
   const data = parsed.data;
+  // A takeover must never happen while the owning attempt is still allowed to
+  // run: the switch request may take up to 120s and the handshake another
+  // SHARED_BINDING_CONFIRM_TIMEOUT_MS. The claim survives at least that long, so
+  // an attempt that renews its marker cannot be superseded mid-flight.
+  const minimumClaimTtlMs = data.SHARED_BINDING_CONFIRM_TIMEOUT_MS + 180_000;
+  if (data.SHARED_BINDING_CLAIM_TTL_MS < minimumClaimTtlMs) {
+    throw new Error(
+      `Invalid API configuration: SHARED_BINDING_CLAIM_TTL_MS (${data.SHARED_BINDING_CLAIM_TTL_MS}) must be at least SHARED_BINDING_CONFIRM_TIMEOUT_MS + 180000 (${minimumClaimTtlMs}) so a live binding attempt cannot be taken over before it can finish`,
+    );
+  }
   const originIsHttps = new URL(data.WEBAUTHN_ORIGIN).protocol === 'https:';
 
   return {
@@ -196,6 +234,9 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
     bridgeCredentialRef: data.BRIDGE_CREDENTIAL_REF,
     bridgeDefaultBranch: data.BRIDGE_DEFAULT_BRANCH,
     bridgeTimeoutMs: data.BRIDGE_TIMEOUT_MS,
+    sharedBindingConfirmTimeoutMs: data.SHARED_BINDING_CONFIRM_TIMEOUT_MS,
+    sharedBindingPollIntervalMs: data.SHARED_BINDING_POLL_INTERVAL_MS,
+    sharedBindingClaimTtlMs: data.SHARED_BINDING_CLAIM_TTL_MS,
     supervisorUrl: data.SUPERVISOR_URL,
     supervisorToken: data.SUPERVISOR_TOKEN,
     runtimeCredentialsDir: data.RUNTIME_CREDENTIALS_DIR,

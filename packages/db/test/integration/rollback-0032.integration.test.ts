@@ -56,6 +56,16 @@ const ROLLBACK_0040 = path.join(
   'packages/db/migrations/rollback/0040_giant_omega_sentinel.down.sql',
 );
 const FORWARD_0040 = path.join(ROOT, 'packages/db/migrations/0040_giant_omega_sentinel.sql');
+const ROLLBACK_0041 = path.join(
+  ROOT,
+  'packages/db/migrations/rollback/0041_pending_organization.down.sql',
+);
+const FORWARD_0041 = path.join(ROOT, 'packages/db/migrations/0041_lazy_kingpin.sql');
+const ROLLBACK_0042 = path.join(
+  ROOT,
+  'packages/db/migrations/rollback/0042_pending_binding_token.down.sql',
+);
+const FORWARD_0042 = path.join(ROOT, 'packages/db/migrations/0042_unique_master_chief.sql');
 const FORWARD_0035 = path.join(ROOT, 'packages/db/migrations/0035_rollback_completeness_head.sql');
 const FORWARD_0036 = path.join(ROOT, 'packages/db/migrations/0036_rollback_conflict_head.sql');
 const FORWARD_0037 = path.join(
@@ -78,6 +88,8 @@ let hash0037 = '';
 let hash0038 = '';
 let hash0039 = '';
 let hash0040 = '';
+let hash0041 = '';
+let hash0042 = '';
 const databases: TestDatabase[] = [];
 
 function runScript(database: TestDatabase, file: string, hash: string) {
@@ -97,6 +109,10 @@ function runScript(database: TestDatabase, file: string, hash: string) {
  * row, while a terminal one lets the reverse proceed.
  */
 function reverseAll(database: TestDatabase) {
+  const attempt = runScript(database, ROLLBACK_0042, hash0042);
+  if (attempt.status !== 0) return attempt;
+  const pending = runScript(database, ROLLBACK_0041, hash0041);
+  if (pending.status !== 0) return pending;
   const current = runScript(database, ROLLBACK_0040, hash0040);
   if (current.status !== 0) return current;
   const restore = runScript(database, ROLLBACK_0039, hash0039);
@@ -246,6 +262,12 @@ describe('0032–0035 rollback guards the rollback history', () => {
       .digest('hex');
     hash0039 = createHash('sha256')
       .update(await readFile(FORWARD_0039))
+      .digest('hex');
+    hash0042 = createHash('sha256')
+      .update(await readFile(FORWARD_0042))
+      .digest('hex');
+    hash0041 = createHash('sha256')
+      .update(await readFile(FORWARD_0041))
       .digest('hex');
     hash0040 = createHash('sha256')
       .update(await readFile(FORWARD_0040))

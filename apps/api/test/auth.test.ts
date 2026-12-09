@@ -87,6 +87,26 @@ describe('authentication configuration', () => {
     ).toThrow(/WEBAUTHN_RP_ID/);
   });
 
+  it('refuses a claim TTL shorter than a full binding attempt', () => {
+    expect(() =>
+      loadConfig({
+        NODE_ENV: 'test',
+        WEBAUTHN_ORIGIN: 'http://localhost:5173',
+        WEBAUTHN_RP_ID: 'localhost',
+        SHARED_BINDING_CONFIRM_TIMEOUT_MS: '600000',
+        SHARED_BINDING_CLAIM_TTL_MS: '600000',
+      }),
+    ).toThrow(/SHARED_BINDING_CLAIM_TTL_MS/);
+    const config = loadConfig({
+      NODE_ENV: 'test',
+      WEBAUTHN_ORIGIN: 'http://localhost:5173',
+      WEBAUTHN_RP_ID: 'localhost',
+      SHARED_BINDING_CONFIRM_TIMEOUT_MS: '600000',
+      SHARED_BINDING_CLAIM_TTL_MS: '900000',
+    });
+    expect(config.sharedBindingClaimTtlMs).toBe(900_000);
+  });
+
   it('rejects malformed origins and non-positive TTLs', () => {
     expect(() => loadConfig({ NODE_ENV: 'test', WEBAUTHN_ORIGIN: 'not-a-url' })).toThrow(
       /Invalid API configuration/,

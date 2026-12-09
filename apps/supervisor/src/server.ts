@@ -48,6 +48,7 @@ const wakeSchema = z
   .strict();
 
 const sleepSchema = z.object({ manual: z.boolean().optional() }).strict();
+const switchSchema = z.object({ bindingToken: z.string().uuid().optional() }).strict();
 
 const reviewTicketSchema = z.object({ ticketId: z.string().min(1).max(200) }).strict();
 
@@ -100,9 +101,22 @@ export function buildSupervisorServer(options: {
    * Repository-level retry of the reusable Git copy. It only names a repository;
    * the supervisor owns the path, remote, credential identity and timeout.
    */
+  /**
+   * Read-only validation of the target shared configuration for a repository
+   * that is still personal. The platform calls it before recording a binding.
+   */
+  app.post('/control/v1/instances/:repositoryId/github/preflight', async (request) => {
+    const repositoryId = repositoryIdOf(request);
+    await manager.sharedSwitchPreflight(repositoryId);
+    return { data: { ok: true } };
+  });
+
   app.post('/control/v1/instances/:repositoryId/github/switch', async (request) => {
     const repositoryId = repositoryIdOf(request);
-    const instance = await manager.switchGithubCredentials(repositoryId);
+    const body = switchSchema.parse(request.body ?? {});
+    const instance = await manager.switchGithubCredentials(repositoryId, {
+      ...(body.bindingToken ? { bindingToken: body.bindingToken } : {}),
+    });
     return { data: instance };
   });
 
@@ -841,14 +855,20 @@ export function buildSupervisorServer(options: {
       );
     }
     const issues = (error as { issues?: unknown }).issues;
+    const explicitCode = (error as { code?: unknown }).code;
     void reply.code(statusCode).send({
       error: {
+        // A structured refusal (for example a shared-switch preflight failure)
+        // carries its own code so the platform can tell it from a post-stop
+        // failure without parsing the message.
         code:
-          statusCode === 422
-            ? 'invalid_request'
-            : statusCode === 404
-              ? 'not_found'
-              : 'internal_error',
+          statusCode >= 400 && statusCode < 500 && typeof explicitCode === 'string'
+            ? explicitCode
+            : statusCode === 422
+              ? 'invalid_request'
+              : statusCode === 404
+                ? 'not_found'
+                : 'internal_error',
         message: statusCode >= 500 ? 'supervisor request failed' : message,
       },
       ...(Array.isArray(issues) ? { issues } : {}),

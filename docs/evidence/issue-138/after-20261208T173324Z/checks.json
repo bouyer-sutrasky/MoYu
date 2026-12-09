@@ -1,0 +1,156 @@
+{
+  "phase": "after",
+  "api": "http://127.0.0.1:4510",
+  "revision": "ebefefe41799625af3d692710bfbffd66a24a394",
+  "selectedConversationId": "c1287043-005c-447e-a8fc-b9523398b31e",
+  "otherConversationId": "bdde5e32-2aa7-4ae7-8afb-a1ff9e850de7",
+  "viewports": [
+    {
+      "viewport": "desktop",
+      "scheme": "light",
+      "rowMenuCount": 1,
+      "headerMenuCount": 0,
+      "triggerRightInset": 4,
+      "menuBox": {
+        "x": 27,
+        "y": 399,
+        "width": 190,
+        "height": 143
+      },
+      "menuItems": [
+        "查看任务详情",
+        "标记完成",
+        "重新打开"
+      ],
+      "menuHitTest": {
+        "insideMenu": true,
+        "targetTag": "BUTTON",
+        "targetClass": "_item_1xqzg_66"
+      },
+      "focusAfterOpen": {
+        "role": "menuitem",
+        "testId": null
+      },
+      "focusAfterEscape": {
+        "testId": "task-actions-menu",
+        "expanded": "false"
+      },
+      "otherMenuHitTest": true,
+      "detailsForOtherRow": true
+    },
+    {
+      "viewport": "mobile",
+      "scheme": "light",
+      "rowMenuCount": 1,
+      "headerMenuCount": 0,
+      "triggerRightInset": 4,
+      "menuBox": {
+        "x": 83,
+        "y": 399,
+        "width": 190,
+        "height": 143
+      },
+      "menuItems": [
+        "查看任务详情",
+        "标记完成",
+        "重新打开"
+      ],
+      "menuHitTest": {
+        "insideMenu": true,
+        "targetTag": "BUTTON",
+        "targetClass": "_item_1xqzg_66"
+      },
+      "focusAfterOpen": {
+        "role": "menuitem",
+        "testId": null
+      },
+      "focusAfterEscape": {
+        "testId": "task-actions-menu",
+        "expanded": "false"
+      },
+      "otherMenuHitTest": true,
+      "detailsForOtherRow": true
+    },
+    {
+      "viewport": "desktop",
+      "scheme": "dark",
+      "rowMenuCount": 1,
+      "headerMenuCount": 0,
+      "triggerRightInset": 4,
+      "menuBox": {
+        "x": 27,
+        "y": 399,
+        "width": 190,
+        "height": 143
+      },
+      "menuItems": [
+        "查看任务详情",
+        "标记完成",
+        "重新打开"
+      ],
+      "menuHitTest": {
+        "insideMenu": true,
+        "targetTag": "BUTTON",
+        "targetClass": "_item_1xqzg_66"
+      },
+      "focusAfterOpen": {
+        "role": "menuitem",
+        "testId": null
+      },
+      "focusAfterEscape": {
+        "testId": "task-actions-menu",
+        "expanded": "false"
+      },
+      "otherMenuHitTest": true,
+      "detailsForOtherRow": true
+    },
+    {
+      "viewport": "mobile",
+      "scheme": "dark",
+      "rowMenuCount": 1,
+      "headerMenuCount": 0,
+      "triggerRightInset": 4,
+      "menuBox": {
+        "x": 83,
+        "y": 399,
+        "width": 190,
+        "height": 143
+      },
+      "menuItems": [
+        "查看任务详情",
+        "标记完成",
+        "重新打开"
+      ],
+      "menuHitTest": {
+        "insideMenu": true,
+        "targetTag": "BUTTON",
+        "targetClass": "_item_1xqzg_66"
+      },
+      "focusAfterOpen": {
+        "role": "menuitem",
+        "testId": null
+      },
+      "focusAfterEscape": {
+        "testId": "task-actions-menu",
+        "expanded": "false"
+      },
+      "otherMenuHitTest": true,
+      "detailsForOtherRow": true
+    }
+  ],
+  "screenshots": [
+    "after-session-row-desktop-light.png",
+    "after-row-menu-open-desktop-light.png",
+    "after-row-menu-details-desktop-light.png",
+    "after-session-row-mobile-light.png",
+    "after-row-menu-open-mobile-light.png",
+    "after-row-menu-details-mobile-light.png",
+    "after-session-row-desktop-dark.png",
+    "after-row-menu-open-desktop-dark.png",
+    "after-row-menu-details-desktop-dark.png",
+    "after-session-row-mobile-dark.png",
+    "after-row-menu-open-mobile-dark.png",
+    "after-row-menu-details-mobile-dark.png"
+  ],
+  "generatedAt": "2026-12-08T17:33:26.608Z"
+}

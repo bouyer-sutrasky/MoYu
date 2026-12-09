@@ -1,7 +1,8 @@
-import type { ConversationSummary, TaskState } from '@moyu/contracts';
+import type { ConversationSummary, TaskState, TaskSummary } from '@moyu/contracts';
 
 import { formatUpdatedAt, taskStateLabel } from '../lib/format';
 import styles from './SidebarConversations.module.css';
+import { TaskActionsMenu } from './TaskActionsMenu';
 
 interface SidebarConversationsProps {
   repositoryId: string | null;
@@ -12,9 +13,15 @@ interface SidebarConversationsProps {
   hasMore: boolean;
   moreStatus: 'idle' | 'loading' | 'error';
   moreError: string | null;
+  taskCommandBusy: boolean;
   onSelect: (id: string) => void;
   onRetry: () => void;
   onLoadMore: () => void;
+  /** Select the row's conversation and open its task details. */
+  onOpenDetails: (id: string) => void;
+  onTaskCommand: (task: TaskSummary, action: 'complete' | 'reopen') => void;
+  onTaskRefresh: () => void;
+  onSessionLost: () => void;
 }
 
 const STATE_INDICATORS: Partial<Record<TaskState, 'active' | 'attention' | 'error'>> = {
@@ -39,9 +46,14 @@ export function SidebarConversations({
   hasMore,
   moreStatus,
   moreError,
+  taskCommandBusy,
   onSelect,
   onRetry,
   onLoadMore,
+  onOpenDetails,
+  onTaskCommand,
+  onTaskRefresh,
+  onSessionLost,
 }: SidebarConversationsProps) {
   return (
     <section className={styles.region} aria-labelledby="conversation-heading">
@@ -72,7 +84,12 @@ export function SidebarConversations({
                 const indicator = task ? STATE_INDICATORS[task.state] : undefined;
 
                 return (
-                  <li key={id}>
+                  <li
+                    key={id}
+                    className={styles.rowWrap}
+                    data-active={id === selectedId ? 'true' : undefined}
+                    data-conversation-id={id}
+                  >
                     <button
                       type="button"
                       className={styles.row}
@@ -81,7 +98,6 @@ export function SidebarConversations({
                       title={
                         taskStatus ? `${label} · ${taskStatus} · ${time}` : `${label} · ${time}`
                       }
-                      data-conversation-id={id}
                       onClick={() => onSelect(id)}
                     >
                       {indicator ? (
@@ -92,10 +108,24 @@ export function SidebarConversations({
                         />
                       ) : null}
                       <span className={styles.title}>{label}</span>
+                    </button>
+                    <span className={styles.rowTail}>
                       <time className={styles.time} dateTime={updatedAt} aria-hidden="true">
                         {formatUpdatedAt(updatedAt, true)}
                       </time>
-                    </button>
+                      {task ? (
+                        <TaskActionsMenu
+                          task={task}
+                          variant="row"
+                          disabled={taskCommandBusy}
+                          triggerLabel={`会话操作：${label}`}
+                          onOpenDetails={() => onOpenDetails(id)}
+                          onTaskCommand={(action) => onTaskCommand(task, action)}
+                          onRefresh={onTaskRefresh}
+                          onSessionLost={onSessionLost}
+                        />
+                      ) : null}
+                    </span>
                   </li>
                 );
               })}

@@ -74,10 +74,87 @@ The published artifact and its `node_modules` must be readable and traversable
 by that uid. `build-patched.sh` normalizes the artifact to `a+rX`; a mode-0700
 `node_modules` makes the runtime fail to import `dsh-superagent` with `EACCES`.
 
-A shared repository also requires the GitHub App broker
-(`GITHUB_APP_BROKER_UID/GID`, `GITHUB_APP_BROKER_SOCKET`,
-`GITHUB_APP_BROKER_TOKENS_FILE`, `GITHUB_APP_RUNTIME_HELPER`). Without it the
-supervisor rejects the shared switch even when the runtime identity is pinned.
+A shared repository also requires the GitHub App broker. Add all of these to
+`/etc/moyu-m6c/supervisor.env` (the broker owns the App signing key; the
+supervisor only asks it for per-repository tokens):
+
+```dotenv
+GITHUB_APP_BROKER_UID=<id -u moyu-broker>
+GITHUB_APP_BROKER_GID=<id -g moyu-broker>
+GITHUB_APP_BROKER_SOCKET=/run/moyu-broker/broker.sock
+GITHUB_APP_BROKER_TOKENS_FILE=/var/lib/moyu-broker/tokens.json
+GITHUB_APP_RUNTIME_HELPER=/opt/moyu/github-app-credential.mjs
+```
+
+`GITHUB_APP_BROKER_UID/GID` own the token mapping file; the uid must differ
+from the supervisor uid and from the pinned runtime uid. The socket must exist
+as a Unix socket and the helper must be executable. Restart the supervisor after
+changing these values.
+
+Binding a shared repository runs a read-only preflight of the pinned identity,
+the broker paths **and a real connection to the broker socket** before the
+platform writes anything. A stale socket file left by a crashed broker fails
+here because the preflight dials it. If the preflight fails, the bind request
+returns 409, `repositories.organization_id` is never set, member access stays
+closed, and the running personal instance is not stopped.
+
+A successful preflight records `repositories.pending_organization_id` and then
+stops and re-provisions the instance. Members derive access from
+`organization_id`, which stays null for the whole switch, so a pending or failed
+binding never exposes the repository. Only after the supervisor reports the
+broker handshake as current and the runtime acknowledges shared mode with
+`POST /bridge/v1/mode` does the platform move the pending marker into
+`organization_id` and open member access. On any failure the pending marker is
+cleared and members stay closed; retry the binding after fixing the deployment.
+
+`SHARED_BINDING_CONFIRM_TIMEOUT_MS` (default 30000) and
+`SHARED_BINDING_POLL_INTERVAL_MS` (default 500) bound how long the administrator
+waits for that confirmation.
+
+Only one binding attempt may switch a repository at a time. The attempt writes
+`repositories.pending_binding_token` and `pending_binding_started_at`; a
+duplicate submission returns 409 instead of starting a second switch, and
+confirmation or rollback only update the marker while it still carries that
+attempt's token, so a failed duplicate cannot undo a binding that another
+request confirmed.
+
+`SHARED_BINDING_CLAIM_TTL_MS` (default 600000) is how long a marker survives
+before another request may reclaim it. The API refuses to start if it is shorter
+than `SHARED_BINDING_CONFIRM_TIMEOUT_MS + 180000`, so a live attempt always
+finishes before another request can take over. The attempt renews its marker
+immediately before the supervisor switch and again before the Runtime
+shared-mode acknowledgement, and the supervisor refuses a switch whose
+`bindingToken` no longer matches the repository row. A superseded request
+therefore cannot stop or re-provision the instance, cannot write shared mode and
+cannot clear the new attempt's state.
+
+A claim left behind by a process that died mid-switch is released the same way:
+an expired `pendingOrganizationId` no longer counts as the organisation's shared
+target, so an administrator can restore the removed repository or bind a
+replacement; the stale marker is cleared under the organisation lock. An
+unexpired marker still blocks a second target. The same liveness rule is applied
+by the removed-repository restore path.
+
+Renewal and cleanup are mutually exclusive per row. A renewal first takes the
+repository row lock and only then evaluates the deadline with the database's
+statement time, so a renewal that queued past the TTL cannot succeed using a
+timestamp from before the wait. The cleanup re-reads the row with `FOR UPDATE`
+and clears it while that lock is held, matching only the repository id and the
+organisation marker. It deliberately does not compare the observed start
+timestamp: the column keeps PostgreSQL microseconds while a JavaScript `Date`
+truncates to milliseconds, so an equality predicate would never match a value
+written with `statement_timestamp()`. A cleanup that finds a live claim refuses
+the restore/bind instead of releasing it.
+
+Rows upgraded from `0041` can carry `pending_organization_id` without a token or
+start time (the columns `0042` added). Such an incomplete marker cannot be a live
+attempt, so the cleanup clears it instead of reporting it released while leaving
+it in place; the binding confirmation applies the same rule, which lets a
+replacement repository finish binding after the upgrade.
+
+Reverse migration `0041` drops `pending_organization_id`; a database still
+holding a pending marker has an unfinished binding, so check it before rolling
+back.
 
 ## Start and stop
 

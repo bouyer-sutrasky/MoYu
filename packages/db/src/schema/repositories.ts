@@ -30,11 +30,30 @@ export const repositories = pgTable(
     /**
      * When set, every active member of that organisation may use this same
      * repository row and its one runtime instance. Null keeps the original
-     * personal-repository scope.
+     * personal-repository scope. It is only written once the supervisor has
+     * confirmed the App broker handshake, so member access never opens early.
      */
     organizationId: uuid('organization_id').references(() => organizations.id, {
       onDelete: 'set null',
     }),
+    /**
+     * An organisation binding in progress: the runtime is being re-provisioned
+     * as shared and the broker handshake is not confirmed yet. Member access is
+     * derived from `organizationId`, which stays null while this is set, so a
+     * pending or failed binding never exposes the repository. The supervisor
+     * reads this column only to prepare the shared credential boundary.
+     */
+    pendingOrganizationId: uuid('pending_organization_id').references(() => organizations.id, {
+      onDelete: 'set null',
+    }),
+    /**
+     * Identifies the single binding attempt that claimed the pending marker.
+     * Confirmation and rollback are scoped to it, so a duplicate or losing
+     * request can never clear the state of the attempt that owns the switch.
+     */
+    pendingBindingToken: uuid('pending_binding_token'),
+    /** When the owning attempt claimed the marker; older markers are reclaimable. */
+    pendingBindingStartedAt: timestamp('pending_binding_started_at', { withTimezone: true }),
     fullName: text('full_name').notNull(),
     githubRepositoryId: bigint('github_repository_id', { mode: 'number' }),
     defaultBranch: text('default_branch').notNull().default('main'),

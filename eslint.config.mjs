@@ -53,13 +53,19 @@ export default tseslint.config(
     },
   },
   {
-    files: ['scripts/e2e-issue-135.mjs', 'scripts/e2e-issue-135-before.mjs'],
+    files: [
+      'scripts/e2e-issue-135.mjs',
+      'scripts/e2e-issue-135-before.mjs',
+      'scripts/e2e-issue-138.mjs',
+    ],
     languageOptions: {
       globals: {
         fetch: 'readonly',
         setTimeout: 'readonly',
         URL: 'readonly',
         Buffer: 'readonly',
+        // Inside page.evaluate() callbacks the browser globals are in scope.
+        document: 'readonly',
       },
     },
   },

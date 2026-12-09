@@ -5,7 +5,15 @@ import {
   type ChildProcess,
   type SpawnOptions,
 } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import {
+  chmodSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -97,7 +105,10 @@ function instanceRow(repositoryId: string): InstanceRow {
   };
 }
 
-function harness(remote: string, options: { timeoutMs?: number } = {}) {
+function harness(
+  remote: string,
+  options: { timeoutMs?: number; identity?: { uid: number; gid: number } } = {},
+) {
   const root = mkdtempSync(join(tmpdir(), 'moyu-git-cache-'));
   roots.push(root);
   const worktreeRoot = join(root, 'worktrees');
@@ -108,6 +119,9 @@ function harness(remote: string, options: { timeoutMs?: number } = {}) {
     id: repositoryId,
     ownerId: '22222222-2222-4222-8222-222222222222',
     organizationId: null,
+    pendingOrganizationId: null,
+    pendingBindingToken: null,
+    pendingBindingStartedAt: null,
     fullName: 'acme/widgets',
     defaultBranch: 'main',
     bridgeUrl: null,
@@ -132,6 +146,24 @@ function harness(remote: string, options: { timeoutMs?: number } = {}) {
     pinned: new Map(),
     reviewCheckSetpriv: '/usr/bin/setpriv',
   } as unknown as SupervisorConfig;
+  let setpriv = config.reviewCheckSetpriv;
+  if (options.identity) {
+    // The unit test host may not hold CAP_SETUID, so stand in for setpriv with a
+    // script that drops the option list and executes exactly what follows `--`.
+    setpriv = join(root, 'fake-setpriv');
+    writeFileSync(setpriv, '#!/bin/sh\nwhile [ "$1" != "--" ]; do shift; done\nshift\nexec "$@"\n');
+    chmodSync(setpriv, 0o755);
+    config.reviewCheckSetpriv = setpriv;
+    config.pinned.set('acme/widgets', {
+      repository: 'acme/widgets',
+      profile: 'p1',
+      dshPort: 0,
+      bridgePort: 0,
+      runtimeUid: options.identity.uid,
+      runtimeGid: options.identity.gid,
+      runtimeHome: join(root, 'identity-home'),
+    });
+  }
   const logger = { info: () => {}, warn: () => {}, error: () => {}, debug: () => {} };
   const cacheFor = (url: string) =>
     new RepositoryGitCache(config, store, logger as never, {
@@ -147,6 +179,7 @@ function harness(remote: string, options: { timeoutMs?: number } = {}) {
     store,
     config,
     logger,
+    setpriv,
     cacheFor,
     cache: cacheFor(remote),
   };
@@ -181,6 +214,50 @@ describe('repository Git copy preparation', () => {
     expect(git(directory, ['config', '--get', 'remote.origin.url'])).toBe(origin);
     expect(git(directory, ['rev-parse', 'refs/heads/main'])).toBe(commit);
     expect(h.updates.some((update) => update.gitPhase === 'verifying')).toBe(true);
+  });
+
+  it('clones and updates the mirror through setpriv with git named after --', async () => {
+    const uid = process.getuid?.() ?? 0;
+    const gid = process.getgid?.() ?? 0;
+    const h = harness('', { identity: { uid, gid } });
+    const { origin, work } = originRepository(h.root);
+    const calls: { command: string; args: string[] }[] = [];
+    const recordingSpawn = (
+      command: string,
+      args: readonly string[],
+      options: SpawnOptions,
+    ): ChildProcess => {
+      calls.push({ command, args: [...args] });
+      return spawn(command, args, options);
+    };
+    const cache = new RepositoryGitCache(h.config, h.store, h.logger as never, {
+      remoteUrl: () => origin,
+      spawn: recordingSpawn,
+      env: { GIT_ALLOW_PROTOCOL: 'file:ext' },
+    });
+
+    await cache.begin(h.repositoryId);
+    await waitForRow(h.row, 'ready');
+    expect(calls.some((call) => call.args.includes('clone'))).toBe(true);
+
+    writeFileSync(join(work, 'next.txt'), 'next\n');
+    git(work, ['add', '.']);
+    git(work, ['commit', '-m', 'next']);
+    git(work, ['push', '-q', 'origin', 'main']);
+    const next = git(work, ['rev-parse', 'HEAD']);
+    await cache.begin(h.repositoryId);
+    await waitForRow(h.row, 'ready');
+    expect(h.row.gitHead).toBe(next);
+    expect(calls.some((call) => call.args.includes('fetch'))).toBe(true);
+
+    for (const call of calls) {
+      expect(call.command).toBe(h.setpriv);
+      const separator = call.args.indexOf('--');
+      expect(separator).toBeGreaterThanOrEqual(0);
+      // Regression: without this literal `git`, setpriv executes `clone` and
+      // reports "failed to execute clone: No such file or directory".
+      expect(call.args[separator + 1]).toBe('git');
+    }
   });
 
   it('joins two concurrent preparations instead of starting a second clone', async () => {

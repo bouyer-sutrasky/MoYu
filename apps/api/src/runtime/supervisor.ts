@@ -11,6 +11,8 @@ export class SupervisorRequestError extends Error {
   constructor(
     readonly statusCode: number,
     message: string,
+    /** Structured refusal code from the supervisor, when it sent one. */
+    readonly code?: string,
   ) {
     super(message);
     this.name = 'SupervisorRequestError';
@@ -68,7 +70,21 @@ export interface SupervisorRepositoryRemoval {
 
 export interface SupervisorClient {
   prepare(repositoryId: string): Promise<SupervisorInstance>;
-  switchGithubCredentials(repositoryId: string): Promise<SupervisorInstance>;
+  /**
+   * Read-only validation of the target shared configuration. It runs while the
+   * repository is still personal, so the platform can refuse a binding before
+   * it writes anything or lets the supervisor stop the old instance.
+   */
+  sharedSwitchPreflight(repositoryId: string): Promise<void>;
+  /**
+   * Reconciles the instance with a pending shared binding. `bindingToken` makes
+   * the supervisor refuse a request whose attempt already lost ownership, so a
+   * superseded request cannot stop or re-provision the instance.
+   */
+  switchGithubCredentials(
+    repositoryId: string,
+    options?: { bindingToken?: string },
+  ): Promise<SupervisorInstance>;
   githubCredentialStatus(repositoryId: string): Promise<SupervisorGithubCredentialStatus>;
   /** Repository-level retry/refresh of the reusable Git copy. */
   prepareGit(repositoryId: string): Promise<SupervisorInstance>;
@@ -218,12 +234,13 @@ export function createSupervisorClient(config: ApiConfig): SupervisorClient | nu
       });
       const payload = (await response.json().catch(() => ({}))) as {
         data?: T;
-        error?: { message?: string };
+        error?: { message?: string; code?: string };
       };
       if ((!response.ok && !acceptStatuses.includes(response.status)) || !payload.data) {
         throw new SupervisorRequestError(
           response.ok ? 502 : response.status,
           payload.error?.message ?? `supervisor request failed (${response.status})`,
+          payload.error?.code,
         );
       }
       return payload.data;
@@ -350,8 +367,16 @@ export function createSupervisorClient(config: ApiConfig): SupervisorClient | nu
       }
     },
     prepare: (repositoryId) => request(`/control/v1/instances/${repositoryId}/prepare`, 'POST', {}),
-    switchGithubCredentials: (repositoryId) =>
-      request(`/control/v1/instances/${repositoryId}/github/switch`, 'POST', {}, 120_000),
+    sharedSwitchPreflight: async (repositoryId) => {
+      await request(`/control/v1/instances/${repositoryId}/github/preflight`, 'POST', {}, 30_000);
+    },
+    switchGithubCredentials: (repositoryId, options = {}) =>
+      request(
+        `/control/v1/instances/${repositoryId}/github/switch`,
+        'POST',
+        options.bindingToken ? { bindingToken: options.bindingToken } : {},
+        120_000,
+      ),
     githubCredentialStatus: (repositoryId) =>
       request(`/control/v1/instances/${repositoryId}/github/status`, 'GET', undefined, 15_000),
     prepareGit: (repositoryId) =>

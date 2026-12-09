@@ -1,0 +1,84 @@
+{
+  "phase": "before",
+  "api": "http://127.0.0.1:4510",
+  "revision": "b40bf03ffe21f5437b7c8cf05fc8b72ca516e928",
+  "selectedConversationId": "e9404f8c-c9c6-460a-a44f-c69e564deebc",
+  "otherConversationId": "1f949da5-7703-463d-9569-c1f2fa66369a",
+  "viewports": [
+    {
+      "viewport": "desktop",
+      "scheme": "light",
+      "rowMenuCount": 0,
+      "headerMenuCount": 1,
+      "menuBox": {
+        "x": 912.71875,
+        "y": 122,
+        "width": 190,
+        "height": 143
+      },
+      "headerMenuBox": {
+        "x": 1060.71875,
+        "y": 92
+      }
+    },
+    {
+      "viewport": "mobile",
+      "scheme": "light",
+      "rowMenuCount": 0,
+      "headerMenuCount": 1,
+      "menuBox": {
+        "x": 74,
+        "y": 191.6875,
+        "width": 190,
+        "height": 143
+      },
+      "headerMenuBox": {
+        "x": 222,
+        "y": 161.6875
+      }
+    },
+    {
+      "viewport": "desktop",
+      "scheme": "dark",
+      "rowMenuCount": 0,
+      "headerMenuCount": 1,
+      "menuBox": {
+        "x": 912.71875,
+        "y": 122,
+        "width": 190,
+        "height": 143
+      },
+      "headerMenuBox": {
+        "x": 1060.71875,
+        "y": 92
+      }
+    },
+    {
+      "viewport": "mobile",
+      "scheme": "dark",
+      "rowMenuCount": 0,
+      "headerMenuCount": 1,
+      "menuBox": {
+        "x": 74,
+        "y": 191.6875,
+        "width": 190,
+        "height": 143
+      },
+      "headerMenuBox": {
+        "x": 222,
+        "y": 161.6875
+      }
+    }
+  ],
+  "screenshots": [
+    "before-session-row-desktop-light.png",
+    "before-header-menu-open-desktop-light.png",
+    "before-session-row-mobile-light.png",
+    "before-header-menu-open-mobile-light.png",
+    "before-session-row-desktop-dark.png",
+    "before-header-menu-open-desktop-dark.png",
+    "before-session-row-mobile-dark.png",
+    "before-header-menu-open-mobile-dark.png"
+  ],
+  "generatedAt": "2026-12-08T15:06:25.674Z"
+}
