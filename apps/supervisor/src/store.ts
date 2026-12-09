@@ -15,6 +15,9 @@ export interface RepositoryRow {
    * credential boundary, but no member may use the repository yet.
    */
   pendingOrganizationId: string | null;
+  /** Attempt token for a pending binding; a superseded switch must not run. */
+  pendingBindingToken: string | null;
+  pendingBindingStartedAt: Date | null;
   fullName: string;
   defaultBranch: string;
   bridgeUrl: string | null;
@@ -136,6 +139,8 @@ export class SupervisorStore {
       owner_id: string;
       organization_id: string | null;
       pending_organization_id: string | null;
+      pending_binding_token: string | null;
+      pending_binding_started_at: Date | null;
       full_name: string;
       default_branch: string;
       bridge_url: string | null;
@@ -144,8 +149,9 @@ export class SupervisorStore {
       status: RepositoryRow['status'];
       deletion_state: string;
     }>(
-      `select id, owner_id, organization_id, pending_organization_id, full_name, default_branch,
-              bridge_url, bridge_credential_ref, check_commands, status, deletion_state
+      `select id, owner_id, organization_id, pending_organization_id, pending_binding_token,
+              pending_binding_started_at, full_name, default_branch, bridge_url,
+              bridge_credential_ref, check_commands, status, deletion_state
          from repositories where id = $1 limit 1`,
       [repositoryId],
     );
@@ -156,6 +162,8 @@ export class SupervisorStore {
           ownerId: row.owner_id,
           organizationId: row.organization_id,
           pendingOrganizationId: row.pending_organization_id,
+          pendingBindingToken: row.pending_binding_token,
+          pendingBindingStartedAt: row.pending_binding_started_at,
           fullName: row.full_name,
           defaultBranch: row.default_branch,
           bridgeUrl: row.bridge_url,

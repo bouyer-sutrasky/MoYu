@@ -120,6 +120,8 @@ function harness(
     ownerId: '22222222-2222-4222-8222-222222222222',
     organizationId: null,
     pendingOrganizationId: null,
+    pendingBindingToken: null,
+    pendingBindingStartedAt: null,
     fullName: 'acme/widgets',
     defaultBranch: 'main',
     bridgeUrl: null,

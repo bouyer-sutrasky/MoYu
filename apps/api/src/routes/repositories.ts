@@ -197,11 +197,19 @@ export function registerRepositoryRoutes(
           // Restoring a removed shared repository must not resurrect a second
           // organisation target after another repository was bound — or started
           // binding — meanwhile. Both columns are checked under the same
-          // organisation lock the binding claim and confirmation use.
+          // organisation lock the binding claim and confirmation use, and a
+          // marker whose attempt can no longer run is released instead of
+          // blocking the restore forever.
           const targetOrganizationId = current.organizationId ?? current.pendingOrganizationId;
           if (targetOrganizationId) {
-            const [otherTarget] = await transaction
-              .select({ id: repositories.id, fullName: repositories.fullName })
+            const candidates = await transaction
+              .select({
+                id: repositories.id,
+                fullName: repositories.fullName,
+                organizationId: repositories.organizationId,
+                pendingBindingToken: repositories.pendingBindingToken,
+                pendingBindingStartedAt: repositories.pendingBindingStartedAt,
+              })
               .from(repositories)
               .where(
                 and(
@@ -212,12 +220,33 @@ export function registerRepositoryRoutes(
                   ne(repositories.id, current.id),
                   ne(repositories.deletionState, 'removed'),
                 ),
-              )
-              .limit(1);
+              );
+            const now = new Date();
+            const otherTarget = candidates.find(
+              (candidate) =>
+                candidate.organizationId === targetOrganizationId ||
+                (candidate.pendingBindingToken !== null &&
+                  candidate.pendingBindingStartedAt !== null &&
+                  now.getTime() - candidate.pendingBindingStartedAt.getTime() <
+                    config.sharedBindingClaimTtlMs),
+            );
             if (otherTarget) {
               throw ApiProblem.conflict(
                 `该组织当前已绑定共享仓库 ${otherTarget.fullName}（或正在绑定）；恢复 ${current.fullName} 会出现第二个共享目标，请先解绑或改为个人仓库`,
               );
+            }
+            for (const stale of candidates) {
+              // A confirmed target was already rejected above, so every
+              // remaining row is a dead pending marker.
+              await transaction
+                .update(repositories)
+                .set({
+                  pendingOrganizationId: null,
+                  pendingBindingToken: null,
+                  pendingBindingStartedAt: null,
+                  updatedAt: now,
+                })
+                .where(eq(repositories.id, stale.id));
             }
           }
           if (repositoryHistoryExpired(current)) {
@@ -236,6 +265,11 @@ export function registerRepositoryRoutes(
               deletionStartedAt: null,
               deletionFinishedAt: null,
               removedAt: null,
+              // A row removed mid-binding must not come back holding a stale
+              // claim; the organisation target check above already ran.
+              pendingOrganizationId: null,
+              pendingBindingToken: null,
+              pendingBindingStartedAt: null,
               updatedAt: new Date(),
             })
             .where(eq(repositories.id, current.id))

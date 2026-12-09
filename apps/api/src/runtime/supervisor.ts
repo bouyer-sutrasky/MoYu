@@ -76,7 +76,15 @@ export interface SupervisorClient {
    * it writes anything or lets the supervisor stop the old instance.
    */
   sharedSwitchPreflight(repositoryId: string): Promise<void>;
-  switchGithubCredentials(repositoryId: string): Promise<SupervisorInstance>;
+  /**
+   * Reconciles the instance with a pending shared binding. `bindingToken` makes
+   * the supervisor refuse a request whose attempt already lost ownership, so a
+   * superseded request cannot stop or re-provision the instance.
+   */
+  switchGithubCredentials(
+    repositoryId: string,
+    options?: { bindingToken?: string },
+  ): Promise<SupervisorInstance>;
   githubCredentialStatus(repositoryId: string): Promise<SupervisorGithubCredentialStatus>;
   /** Repository-level retry/refresh of the reusable Git copy. */
   prepareGit(repositoryId: string): Promise<SupervisorInstance>;
@@ -362,8 +370,13 @@ export function createSupervisorClient(config: ApiConfig): SupervisorClient | nu
     sharedSwitchPreflight: async (repositoryId) => {
       await request(`/control/v1/instances/${repositoryId}/github/preflight`, 'POST', {}, 30_000);
     },
-    switchGithubCredentials: (repositoryId) =>
-      request(`/control/v1/instances/${repositoryId}/github/switch`, 'POST', {}, 120_000),
+    switchGithubCredentials: (repositoryId, options = {}) =>
+      request(
+        `/control/v1/instances/${repositoryId}/github/switch`,
+        'POST',
+        options.bindingToken ? { bindingToken: options.bindingToken } : {},
+        120_000,
+      ),
     githubCredentialStatus: (repositoryId) =>
       request(`/control/v1/instances/${repositoryId}/github/status`, 'GET', undefined, 15_000),
     prepareGit: (repositoryId) =>

@@ -796,12 +796,23 @@ export class InstanceManager {
    * stays null until it calls `github/confirm` after the handshake, so members
    * cannot use the repository during this switch.
    */
-  async switchGithubCredentials(repositoryId: string): Promise<InstanceRow> {
+  async switchGithubCredentials(
+    repositoryId: string,
+    options: { bindingToken?: string } = {},
+  ): Promise<InstanceRow> {
     return this.withLock(async () => {
       const repository = await this.store.getRepository(repositoryId);
       if (!repository) throw Object.assign(new Error('Repository not found'), { statusCode: 404 });
       if (!needsSharedRuntime(repository)) {
         throw Object.assign(new Error('该仓库不是组织共享仓库或绑定尚未开始'), { statusCode: 409 });
+      }
+      // Checked inside the lock: a request that queued behind another switch or
+      // was superseded by a newer attempt must not touch the instance.
+      if (options.bindingToken && repository.pendingBindingToken !== options.bindingToken) {
+        throw Object.assign(new Error('该仓库的绑定已被另一次尝试接管；未停止或重新准备实例'), {
+          statusCode: 409,
+          code: 'binding_token_superseded',
+        });
       }
       const instance = await this.store.getInstance(repositoryId);
       // Validate the whole broker boundary before touching the live instance.

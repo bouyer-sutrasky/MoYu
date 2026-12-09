@@ -143,6 +143,49 @@ async function confirmRuntimeSharedMode(config: ApiConfig, repository: Repositor
   }
 }
 
+/**
+ * A pending marker only occupies the organisation while its attempt can still
+ * run. `SHARED_BINDING_CLAIM_TTL_MS` is validated to exceed the maximum attempt
+ * duration, so an expired marker belongs to a dead or superseded attempt and may
+ * be cleared under the organisation lock.
+ */
+function pendingBindingIsLive(
+  row: { pendingBindingToken: string | null; pendingBindingStartedAt: Date | null },
+  ttlMs: number,
+  now = new Date(),
+): boolean {
+  return (
+    row.pendingBindingToken !== null &&
+    row.pendingBindingStartedAt !== null &&
+    now.getTime() - row.pendingBindingStartedAt.getTime() < ttlMs
+  );
+}
+
+const PENDING_BINDING_CLEARED = {
+  pendingOrganizationId: null,
+  pendingBindingToken: null,
+  pendingBindingStartedAt: null,
+} as const;
+
+/**
+ * Proves this request still owns the binding and restarts the takeover window.
+ * Returns false when another attempt reclaimed the marker, which must then be
+ * treated as a lost attempt: no instance switch, no shared-mode write, no
+ * modification of the taker's state.
+ */
+async function renewBindingClaim(
+  database: Database,
+  repositoryId: string,
+  token: string,
+): Promise<boolean> {
+  const [renewed] = await database
+    .update(repositories)
+    .set({ pendingBindingStartedAt: new Date() })
+    .where(and(eq(repositories.id, repositoryId), eq(repositories.pendingBindingToken, token)))
+    .returning({ id: repositories.id });
+  return Boolean(renewed);
+}
+
 export interface BindOrganizationRepositoryInput {
   config: ApiConfig;
   database: Database;
@@ -223,11 +266,19 @@ export async function bindOrganizationRepository(
       );
     }
 
-    // One organisation has exactly one shared target. Reject a second row
-    // instead of silently leaving the organisation page pointing at the oldest
-    // binding while members can see both.
-    const [otherBinding] = await transaction
-      .select({ id: repositories.id, fullName: repositories.fullName })
+    // One organisation has exactly one shared target. A confirmed target always
+    // blocks; a pending marker blocks only while its attempt can still run, so a
+    // dead attempt can be released by retrying another repository instead of
+    // locking the organisation forever.
+    const bindingCandidates = await transaction
+      .select({
+        id: repositories.id,
+        fullName: repositories.fullName,
+        organizationId: repositories.organizationId,
+        pendingOrganizationId: repositories.pendingOrganizationId,
+        pendingBindingToken: repositories.pendingBindingToken,
+        pendingBindingStartedAt: repositories.pendingBindingStartedAt,
+      })
       .from(repositories)
       .where(
         and(
@@ -238,12 +289,25 @@ export async function bindOrganizationRepository(
           sql`${repositories.fullName} <> ${binding.fullName}`,
           sql`${repositories.deletionState} <> 'removed'`,
         ),
-      )
-      .limit(1);
+      );
+    const now = new Date();
+    const otherBinding = bindingCandidates.find(
+      (candidate) =>
+        candidate.organizationId === organizationId ||
+        pendingBindingIsLive(candidate, config.sharedBindingClaimTtlMs, now),
+    );
     if (otherBinding) {
       throw ApiProblem.conflict(
-        `该组织已绑定共享仓库 ${otherBinding.fullName}；一个组织只能有一个共享目标`,
+        `该组织已绑定共享仓库 ${otherBinding.fullName}（或正在绑定）；一个组织只能有一个共享目标`,
       );
+    }
+    for (const stale of bindingCandidates) {
+      if (stale.organizationId !== organizationId) {
+        await transaction
+          .update(repositories)
+          .set({ ...PENDING_BINDING_CLEARED, updatedAt: now })
+          .where(eq(repositories.id, stale.id));
+      }
     }
 
     const [existing] = await transaction
@@ -380,7 +444,14 @@ export async function bindOrganizationRepository(
     const token = attemptToken;
     if (!token) throw new Error('Binding attempt lost its token');
     try {
-      await supervisor.switchGithubCredentials(repositoryId);
+      // Renew immediately before the switch: combined with the claim TTL being
+      // longer than a full attempt, a takeover cannot happen while this request
+      // is allowed to run. The token also travels with the call so the
+      // supervisor refuses a request that queued behind a newer attempt.
+      if (!(await renewBindingClaim(database, repositoryId, token))) {
+        throw ApiProblem.conflict('该仓库的绑定已被另一次尝试接管；本次请求未切换实例');
+      }
+      await supervisor.switchGithubCredentials(repositoryId, { bindingToken: token });
       const deadline = Date.now() + config.sharedBindingConfirmTimeoutMs;
       let ready = false;
       while (Date.now() < deadline) {
@@ -393,6 +464,14 @@ export async function bindOrganizationRepository(
       }
       if (!ready) {
         throw new Error('Runtime 在等待时间内未确认机器人凭据');
+      }
+      // The handshake may have outlived this attempt's window; a newer attempt
+      // could have taken over and switched the instance again. Never write the
+      // shared mode for a superseded request.
+      if (!(await renewBindingClaim(database, repositoryId, token))) {
+        throw ApiProblem.conflict(
+          '该仓库的绑定已被另一次尝试接管；本次请求未写入共享模式，成员访问保持关闭',
+        );
       }
       const [current] = await database
         .select()

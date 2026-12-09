@@ -199,6 +199,16 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
   }
 
   const data = parsed.data;
+  // A takeover must never happen while the owning attempt is still allowed to
+  // run: the switch request may take up to 120s and the handshake another
+  // SHARED_BINDING_CONFIRM_TIMEOUT_MS. The claim survives at least that long, so
+  // an attempt that renews its marker cannot be superseded mid-flight.
+  const minimumClaimTtlMs = data.SHARED_BINDING_CONFIRM_TIMEOUT_MS + 180_000;
+  if (data.SHARED_BINDING_CLAIM_TTL_MS < minimumClaimTtlMs) {
+    throw new Error(
+      `Invalid API configuration: SHARED_BINDING_CLAIM_TTL_MS (${data.SHARED_BINDING_CLAIM_TTL_MS}) must be at least SHARED_BINDING_CONFIRM_TIMEOUT_MS + 180000 (${minimumClaimTtlMs}) so a live binding attempt cannot be taken over before it can finish`,
+    );
+  }
   const originIsHttps = new URL(data.WEBAUTHN_ORIGIN).protocol === 'https:';
 
   return {

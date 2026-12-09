@@ -48,6 +48,7 @@ const wakeSchema = z
   .strict();
 
 const sleepSchema = z.object({ manual: z.boolean().optional() }).strict();
+const switchSchema = z.object({ bindingToken: z.string().uuid().optional() }).strict();
 
 const reviewTicketSchema = z.object({ ticketId: z.string().min(1).max(200) }).strict();
 
@@ -112,7 +113,10 @@ export function buildSupervisorServer(options: {
 
   app.post('/control/v1/instances/:repositoryId/github/switch', async (request) => {
     const repositoryId = repositoryIdOf(request);
-    const instance = await manager.switchGithubCredentials(repositoryId);
+    const body = switchSchema.parse(request.body ?? {});
+    const instance = await manager.switchGithubCredentials(repositoryId, {
+      ...(body.bindingToken ? { bindingToken: body.bindingToken } : {}),
+    });
     return { data: instance };
   });
 

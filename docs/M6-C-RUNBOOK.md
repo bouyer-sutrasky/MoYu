@@ -116,11 +116,24 @@ Only one binding attempt may switch a repository at a time. The attempt writes
 duplicate submission returns 409 instead of starting a second switch, and
 confirmation or rollback only update the marker while it still carries that
 attempt's token, so a failed duplicate cannot undo a binding that another
-request confirmed. `SHARED_BINDING_CLAIM_TTL_MS` (default 600000) is how long a
-marker survives before another request may reclaim it, which keeps an API process
-that died mid-switch from blocking the repository forever. Both concurrency
-rules are also enforced for the removed-repository restore path, which checks
-confirmed and pending targets under the same organisation lock.
+request confirmed.
+
+`SHARED_BINDING_CLAIM_TTL_MS` (default 600000) is how long a marker survives
+before another request may reclaim it. The API refuses to start if it is shorter
+than `SHARED_BINDING_CONFIRM_TIMEOUT_MS + 180000`, so a live attempt always
+finishes before another request can take over. The attempt renews its marker
+immediately before the supervisor switch and again before the Runtime
+shared-mode acknowledgement, and the supervisor refuses a switch whose
+`bindingToken` no longer matches the repository row. A superseded request
+therefore cannot stop or re-provision the instance, cannot write shared mode and
+cannot clear the new attempt's state.
+
+A claim left behind by a process that died mid-switch is released the same way:
+an expired `pendingOrganizationId` no longer counts as the organisation's shared
+target, so an administrator can restore the removed repository or bind a
+replacement; the stale marker is cleared under the organisation lock. An
+unexpired marker still blocks a second target. The same liveness rule is applied
+by the removed-repository restore path.
 
 Reverse migration `0041` drops `pending_organization_id`; a database still
 holding a pending marker has an unfinished binding, so check it before rolling

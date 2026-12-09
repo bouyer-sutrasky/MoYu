@@ -89,7 +89,7 @@ pnpm --filter @moyu/supervisor exec vitest run test/git-cache.test.ts test/provi
                                             通过（26 个测试）
 pnpm --filter @moyu/supervisor exec vitest run test/shared-switch.test.ts
                                             通过（真实 socket 连通性预检）
-pnpm test:integration                       通过（db 81、api 299、dispatcher 134、
+pnpm test:integration                       通过（db 81、api 304、dispatcher 134、
                                             supervisor 4；1 个既有 skip）
 ```
 
@@ -122,8 +122,19 @@ bridge 的 `/bridge/v1/mode` 从未被调用，即旧 Runtime 在拒绝、挂起
 - 旧仓库恢复流程与绑定确认都在同一组织锁下同时校验 `organization_id` 与
   `pending_organization_id`；回归用例挂起新仓库握手时恢复旧仓库会被拒绝，最终断言组织
   最多暴露一个共享仓库（`refuses to restore an old shared target while a new binding is
-  in flight`）。标记超过 `SHARED_BINDING_CLAIM_TTL_MS`（默认 600000）后可被重试接管，避免
-  中途崩溃的进程永久占住仓库。
+  in flight`）。
+- 过期占用不再永久挡住组织：只有未过期的待确认标记才算目标。`SHARED_BINDING_CLAIM_TTL_MS`
+  （默认 600000，且配置校验要求大于凭据确认超时 + 180000）到期后，管理员可以在原仓库无法
+  重新绑定/通过预检时恢复旧仓库或绑定替代仓库，过期标记在组织锁内被清除
+  （`releases an expired pending occupancy when the old target cannot be rebound`、
+  `lets a replacement repository take over an expired pending occupancy`）；未过期的标记
+  仍然阻止第二个目标（`keeps an unexpired pending occupancy blocking a second target`）。
+- 被接管的旧请求不能继续操作 Runtime：切换请求携带本次 `bindingToken`，Supervisor 在锁内
+  校验并拒绝过期尝试；切换前与共享模式确认前各有一次 `pending_binding_token` 归属心跳。
+  用例分别覆盖 Supervisor 拒绝旧切换（`refuses a superseded attempt before it can switch
+  the instance`）与旧切换被接受后心跳阻止写入共享模式
+  （`stops a superseded attempt from writing shared mode after its switch`），并断言接管者
+  的 `organization_id` 未被改动。
 
 ## 未验证项与限制
 

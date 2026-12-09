@@ -57,6 +57,11 @@ let supervisorCalls: string[] = [];
 let supervisorPreflightFailure: { status: number; code: string; message: string } | null = null;
 /** When set, `github/switch` resolves only after this promise settles. */
 let supervisorSwitchHold: Promise<void> | null = null;
+/** Set to hold only the next switch call instead of every call. */
+let supervisorSwitchHoldNextOnly = false;
+let supervisorSwitchHoldUsed = false;
+/** When set, a switch carrying this binding token is refused as superseded. */
+let supervisorSupersededToken: string | null = null;
 /** When true, the fake supervisor reports the runtime as not yet shared. */
 let supervisorStatusPending = false;
 /** Marks a preflight call that must have happened before any switch/stop. */
@@ -200,13 +205,46 @@ beforeAll(async () => {
       return;
     }
     if (url.pathname.endsWith('/github/switch')) {
-      if (supervisorSwitchHold) {
-        void supervisorSwitchHold.then(() => {
+      // The body carries the binding token. Capture it so this fake can model a
+      // supervisor that refuses a request superseded by a newer attempt.
+      const chunks: Buffer[] = [];
+      request.on('data', (chunk: Buffer) => chunks.push(chunk));
+      request.on('end', () => {
+        let bindingToken: string | undefined;
+        try {
+          const body = chunks.length
+            ? (JSON.parse(Buffer.concat(chunks).toString('utf8')) as {
+                bindingToken?: string;
+              })
+            : {};
+          bindingToken = body.bindingToken;
+        } catch {
+          bindingToken = undefined;
+        }
+        const respond = (): void => {
+          if (supervisorSupersededToken && bindingToken === supervisorSupersededToken) {
+            response.writeHead(409, { 'content-type': 'application/json' });
+            response.end(
+              JSON.stringify({
+                error: {
+                  code: 'binding_token_superseded',
+                  message: '该仓库的绑定已被另一次尝试接管；未停止或重新准备实例',
+                },
+              }),
+            );
+            return;
+          }
           response.end(JSON.stringify({ data: { repositoryId: 'runtime', state: 'starting' } }));
-        });
-        return;
-      }
-      response.end(JSON.stringify({ data: { repositoryId: 'runtime', state: 'starting' } }));
+        };
+        const hold = supervisorSwitchHold;
+        const holdThisCall = hold && (!supervisorSwitchHoldNextOnly || !supervisorSwitchHoldUsed);
+        if (hold && holdThisCall) {
+          supervisorSwitchHoldUsed = true;
+          void hold.then(respond);
+          return;
+        }
+        respond();
+      });
       return;
     }
     response.writeHead(404);
@@ -663,6 +701,305 @@ describe('organisation workspace, binding and private-data isolation', () => {
       expect(row?.pendingBindingToken).toBeNull();
     } finally {
       supervisorSwitchHold = null;
+      await removeBoundTestRepository(repository!.id);
+    }
+  });
+
+  it('releases an expired pending occupancy when the old target cannot be rebound', async () => {
+    process.env.TEST_BRIDGE_TOKEN = 'repository-specific-token-0123456789';
+    const adminId = harness.idsByLogin.get('sutrasky')!;
+    // `acme/stuck-binding` has no GitHub entry: retrying it fails before the
+    // claim, exactly like a repository that no longer passes the preflight.
+    const [stuck] = await harness.database
+      .insert(repositories)
+      .values({
+        ownerId: adminId,
+        pendingOrganizationId: harness.organizationId,
+        pendingBindingToken: randomUUID(),
+        pendingBindingStartedAt: new Date(Date.now() - 20 * 60 * 1000),
+        fullName: 'acme/stuck-binding',
+        githubRepositoryId: 911,
+        defaultBranch: 'main',
+        status: 'active',
+      })
+      .returning();
+    const [oldTarget] = await harness.database
+      .insert(repositories)
+      .values({
+        ownerId: adminId,
+        organizationId: harness.organizationId,
+        fullName: 'acme/old-shared',
+        githubRepositoryId: 908,
+        defaultBranch: 'main',
+        status: 'sleeping',
+        deletionState: 'removed',
+        removedAt: new Date(),
+      })
+      .returning();
+    try {
+      // The administrator cannot free the claim by retrying the stuck row.
+      expect((await bind('sutrasky', 'acme/stuck-binding')).statusCode).toBe(403);
+
+      const restore = await harness.app.inject({
+        method: 'POST',
+        url: '/api/v1/repositories',
+        headers: { cookie: harness.cookiesByLogin.get('sutrasky')! },
+        payload: { fullName: 'acme/old-shared' },
+      });
+      expect(restore.statusCode).toBe(201);
+
+      // The dead claim is gone, so the restored repository is the only target.
+      const [stuckRow] = await harness.database
+        .select()
+        .from(repositories)
+        .where(eq(repositories.id, stuck!.id));
+      expect(stuckRow?.pendingOrganizationId).toBeNull();
+      expect(stuckRow?.pendingBindingToken).toBeNull();
+      expect(stuckRow?.pendingBindingStartedAt).toBeNull();
+      const targets = await harness.database
+        .select({ id: repositories.id, fullName: repositories.fullName })
+        .from(repositories)
+        .where(
+          and(
+            or(
+              eq(repositories.organizationId, harness.organizationId),
+              eq(repositories.pendingOrganizationId, harness.organizationId),
+            ),
+            sql`${repositories.deletionState} <> 'removed'`,
+          ),
+        );
+      expect(targets).toEqual([{ id: oldTarget!.id, fullName: 'acme/old-shared' }]);
+    } finally {
+      await removeBoundTestRepository(stuck!.id);
+      await removeBoundTestRepository(oldTarget!.id);
+    }
+  });
+
+  it('lets a replacement repository take over an expired pending occupancy', async () => {
+    process.env.TEST_BRIDGE_TOKEN = 'repository-specific-token-0123456789';
+    const liveBridge = `http://127.0.0.1:${(modeBridge.address() as { port: number }).port}`;
+    const adminId = harness.idsByLogin.get('sutrasky')!;
+    const [stuck] = await harness.database
+      .insert(repositories)
+      .values({
+        ownerId: adminId,
+        pendingOrganizationId: harness.organizationId,
+        pendingBindingToken: randomUUID(),
+        pendingBindingStartedAt: new Date(Date.now() - 20 * 60 * 1000),
+        fullName: 'acme/stuck-binding',
+        githubRepositoryId: 911,
+        defaultBranch: 'main',
+        status: 'active',
+      })
+      .returning();
+    const [replacement] = await harness.database
+      .insert(repositories)
+      .values({
+        ownerId: adminId,
+        fullName: 'acme/dup-binding',
+        githubRepositoryId: 909,
+        defaultBranch: 'main',
+        status: 'active',
+        bridgeUrl: liveBridge,
+        bridgeCredentialRef: 'TEST_BRIDGE_TOKEN',
+      })
+      .returning();
+    supervisorCalls = [];
+    try {
+      const bound = await bind('sutrasky', 'acme/dup-binding');
+      expect(bound.statusCode).toBe(200);
+      const [replacementRow] = await harness.database
+        .select()
+        .from(repositories)
+        .where(eq(repositories.id, replacement!.id));
+      expect(replacementRow?.organizationId).toBe(harness.organizationId);
+      const [stuckRow] = await harness.database
+        .select()
+        .from(repositories)
+        .where(eq(repositories.id, stuck!.id));
+      expect(stuckRow?.pendingOrganizationId).toBeNull();
+      expect(stuckRow?.pendingBindingToken).toBeNull();
+      expect(supervisorCalls.filter((call) => call.endsWith('/github/switch'))).toHaveLength(1);
+    } finally {
+      await removeBoundTestRepository(stuck!.id);
+      await removeBoundTestRepository(replacement!.id);
+    }
+  });
+
+  it('keeps an unexpired pending occupancy blocking a second target', async () => {
+    const adminId = harness.idsByLogin.get('sutrasky')!;
+    const token = randomUUID();
+    const [stuck] = await harness.database
+      .insert(repositories)
+      .values({
+        ownerId: adminId,
+        pendingOrganizationId: harness.organizationId,
+        pendingBindingToken: token,
+        pendingBindingStartedAt: new Date(),
+        fullName: 'acme/stuck-binding',
+        githubRepositoryId: 911,
+        defaultBranch: 'main',
+        status: 'active',
+      })
+      .returning();
+    const [oldTarget] = await harness.database
+      .insert(repositories)
+      .values({
+        ownerId: adminId,
+        organizationId: harness.organizationId,
+        fullName: 'acme/old-shared',
+        githubRepositoryId: 908,
+        defaultBranch: 'main',
+        status: 'sleeping',
+        deletionState: 'removed',
+        removedAt: new Date(),
+      })
+      .returning();
+    try {
+      const restore = await harness.app.inject({
+        method: 'POST',
+        url: '/api/v1/repositories',
+        headers: { cookie: harness.cookiesByLogin.get('sutrasky')! },
+        payload: { fullName: 'acme/old-shared' },
+      });
+      expect(restore.statusCode).toBe(409);
+      expect(restore.json().error.message).toContain('第二个共享目标');
+      supervisorCalls = [];
+      expect((await bind('sutrasky', 'acme/dup-binding')).statusCode).toBe(409);
+      expect(supervisorCalls.filter((call) => call.endsWith('/github/switch'))).toHaveLength(0);
+
+      const [stuckRow] = await harness.database
+        .select()
+        .from(repositories)
+        .where(eq(repositories.id, stuck!.id));
+      expect(stuckRow?.pendingOrganizationId).toBe(harness.organizationId);
+      expect(stuckRow?.pendingBindingToken).toBe(token);
+    } finally {
+      await removeBoundTestRepository(stuck!.id);
+      await removeBoundTestRepository(oldTarget!.id);
+    }
+  });
+
+  it('refuses a superseded attempt before it can switch the instance', async () => {
+    process.env.TEST_BRIDGE_TOKEN = 'repository-specific-token-0123456789';
+    const liveBridge = `http://127.0.0.1:${(modeBridge.address() as { port: number }).port}`;
+    const adminId = harness.idsByLogin.get('sutrasky')!;
+    const [repository] = await harness.database
+      .insert(repositories)
+      .values({
+        ownerId: adminId,
+        fullName: 'acme/dup-binding',
+        githubRepositoryId: 909,
+        defaultBranch: 'main',
+        status: 'active',
+        bridgeUrl: liveBridge,
+        bridgeCredentialRef: 'TEST_BRIDGE_TOKEN',
+      })
+      .returning();
+    let releaseSwitch!: () => void;
+    supervisorSwitchHold = new Promise<void>((resolve) => {
+      releaseSwitch = resolve;
+    });
+    supervisorSwitchHoldNextOnly = true;
+    supervisorSwitchHoldUsed = false;
+    modeCalls = [];
+    supervisorCalls = [];
+    try {
+      const first = bind('sutrasky', 'acme/dup-binding');
+      await waitForPendingClaim(repository!.id);
+      const [claimed] = await harness.database
+        .select({ token: repositories.pendingBindingToken })
+        .from(repositories)
+        .where(eq(repositories.id, repository!.id));
+      const supersededToken = claimed!.token!;
+      // Simulate the owning attempt having stalled past the takeover window.
+      await harness.database
+        .update(repositories)
+        .set({ pendingBindingStartedAt: new Date(Date.now() - 20 * 60 * 1000) })
+        .where(eq(repositories.id, repository!.id));
+
+      const second = await bind('sutrasky', 'acme/dup-binding');
+      expect(second.statusCode).toBe(200);
+      expect(modeCalls).toHaveLength(1);
+
+      // The supervisor refuses the superseded switch, as a real one would when
+      // the request finally acquires the lock.
+      supervisorSupersededToken = supersededToken;
+      releaseSwitch();
+      const stale = await first;
+      expect(stale.statusCode).toBe(409);
+      expect(stale.json().error.message).toContain('接管');
+      // No shared-mode write and no change to the taker's confirmed binding.
+      expect(modeCalls).toHaveLength(1);
+      const [row] = await harness.database
+        .select()
+        .from(repositories)
+        .where(eq(repositories.id, repository!.id));
+      expect(row?.organizationId).toBe(harness.organizationId);
+      expect(row?.pendingOrganizationId).toBeNull();
+      expect(row?.pendingBindingToken).toBeNull();
+    } finally {
+      supervisorSwitchHold = null;
+      supervisorSwitchHoldNextOnly = false;
+      supervisorSwitchHoldUsed = false;
+      supervisorSupersededToken = null;
+      await removeBoundTestRepository(repository!.id);
+    }
+  });
+
+  it('stops a superseded attempt from writing shared mode after its switch', async () => {
+    process.env.TEST_BRIDGE_TOKEN = 'repository-specific-token-0123456789';
+    const liveBridge = `http://127.0.0.1:${(modeBridge.address() as { port: number }).port}`;
+    const adminId = harness.idsByLogin.get('sutrasky')!;
+    const [repository] = await harness.database
+      .insert(repositories)
+      .values({
+        ownerId: adminId,
+        fullName: 'acme/dup-binding',
+        githubRepositoryId: 909,
+        defaultBranch: 'main',
+        status: 'active',
+        bridgeUrl: liveBridge,
+        bridgeCredentialRef: 'TEST_BRIDGE_TOKEN',
+      })
+      .returning();
+    let releaseSwitch!: () => void;
+    supervisorSwitchHold = new Promise<void>((resolve) => {
+      releaseSwitch = resolve;
+    });
+    supervisorSwitchHoldNextOnly = true;
+    supervisorSwitchHoldUsed = false;
+    supervisorSupersededToken = null;
+    modeCalls = [];
+    try {
+      const first = bind('sutrasky', 'acme/dup-binding');
+      await waitForPendingClaim(repository!.id);
+      await harness.database
+        .update(repositories)
+        .set({ pendingBindingStartedAt: new Date(Date.now() - 20 * 60 * 1000) })
+        .where(eq(repositories.id, repository!.id));
+
+      const second = await bind('sutrasky', 'acme/dup-binding');
+      expect(second.statusCode).toBe(200);
+      expect(modeCalls).toHaveLength(1);
+
+      // The old switch is accepted, but the claim was taken over: the heartbeat
+      // before the shared-mode write must stop it there.
+      releaseSwitch();
+      const stale = await first;
+      expect(stale.statusCode).toBe(409);
+      expect(stale.json().error.message).toContain('未写入共享模式');
+      expect(modeCalls).toHaveLength(1);
+      const [row] = await harness.database
+        .select()
+        .from(repositories)
+        .where(eq(repositories.id, repository!.id));
+      expect(row?.organizationId).toBe(harness.organizationId);
+      expect(row?.pendingBindingToken).toBeNull();
+    } finally {
+      supervisorSwitchHold = null;
+      supervisorSwitchHoldNextOnly = false;
+      supervisorSwitchHoldUsed = false;
       await removeBoundTestRepository(repository!.id);
     }
   });

@@ -99,7 +99,11 @@ function pidAlive(pid: number): boolean {
   }
 }
 
-function harness(options: { socket: string; instance: InstanceRow }) {
+function harness(options: {
+  socket: string;
+  instance: InstanceRow;
+  pendingBindingToken?: string | null;
+}) {
   const root = mkdtempSync(join(tmpdir(), 'moyu-shared-switch-'));
   roots.push(root);
   const updates: Array<Record<string, unknown>> = [];
@@ -110,6 +114,8 @@ function harness(options: { socket: string; instance: InstanceRow }) {
     organizationId: null,
     // The platform records the intent before asking the supervisor to switch.
     pendingOrganizationId: '33333333-3333-4333-8333-333333333333',
+    pendingBindingToken: options.pendingBindingToken ?? null,
+    pendingBindingStartedAt: options.pendingBindingToken ? new Date() : null,
     fullName: 'acme/widgets',
     defaultBranch: 'main',
     bridgeUrl: null,
@@ -209,6 +215,30 @@ describe('shared credential switch', () => {
     expect(h.stopped()).toBe(false);
     expect(h.updates).toHaveLength(0);
     // The live process the switch would have stopped is still running.
+    expect(pidAlive(pid)).toBe(true);
+  });
+
+  it('refuses a superseded attempt before it can stop the instance', async () => {
+    const pid = liveRuntime();
+    const instance = { ...baseInstance(), pid };
+    const root = mkdtempSync(join(tmpdir(), 'moyu-superseded-'));
+    roots.push(root);
+    const h = harness({
+      socket: join(root, 'broker.sock'),
+      instance,
+      pendingBindingToken: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',
+    });
+    await expect(
+      h.manager.switchGithubCredentials(instance.repositoryId, {
+        bindingToken: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+      }),
+    ).rejects.toMatchObject({
+      code: 'binding_token_superseded',
+      statusCode: 409,
+    });
+    // No stop, no preparation, no state write and no touched process.
+    expect(h.stopped()).toBe(false);
+    expect(h.updates).toHaveLength(0);
     expect(pidAlive(pid)).toBe(true);
   });
 
