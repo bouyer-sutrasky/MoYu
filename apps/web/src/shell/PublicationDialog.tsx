@@ -1,6 +1,11 @@
 import { useEffect, useRef, useState } from 'react';
 
-import type { ModelSelection, PublicationSummary, RepositorySummary } from '@moyu/contracts';
+import type {
+  ModelSelection,
+  OwnerGithubTokenSummary,
+  PublicationSummary,
+  RepositorySummary,
+} from '@moyu/contracts';
 
 import { api, ApiClientError } from '../lib/api';
 import { describeApiError } from '../lib/errors';
@@ -100,6 +105,8 @@ export function PublicationDialog({
   const [loadingDraft, setLoadingDraft] = useState(
     Boolean(sourceConversationId) && !usablePersisted && !manualDraft && !explicitPublished,
   );
+  const [githubToken, setGithubToken] = useState<OwnerGithubTokenSummary | null>(null);
+  const [loadingGithubToken, setLoadingGithubToken] = useState(true);
   const announcedRef = useRef(false);
   const submittedRef = useRef(false);
   const createdAtRef = useRef(usablePersisted?.createdAt ?? new Date().toISOString());
@@ -339,6 +346,25 @@ export function PublicationDialog({
     setUnconfirmed(true);
   }
 
+  useEffect(() => {
+    let cancelled = false;
+    setLoadingGithubToken(true);
+    api
+      .githubToken()
+      .then((result) => {
+        if (!cancelled) setGithubToken(result.githubToken);
+      })
+      .catch(() => {
+        // Older API builds without the endpoint fall back to server-side checks.
+      })
+      .finally(() => {
+        if (!cancelled) setLoadingGithubToken(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [ownerId]);
+
   const publish = async () => {
     if (busy || title.trim().length === 0 || body.trim().length === 0) return;
     setBusy(true);
@@ -387,9 +413,24 @@ export function PublicationDialog({
         return;
       }
       if (caught instanceof ApiClientError && caught.status === 409) {
-        // The server may already have the row with this exact id: show it
-        // instead of creating a second request.
-        await reconcileLostResponse();
+        // The server may already have the row with this exact id: check once,
+        // otherwise surface the real conflict reason (e.g. missing PAT or broker).
+        try {
+          const check = await api.publications({
+            repositoryId: repository.id,
+            clientRequestId: clientRequestId.current,
+          });
+          const found = check.publications[0] ?? null;
+          if (found) {
+            settlePublication(found);
+            if (found.state === 'publishing') setPhase('confirming');
+            else setPhase('editing');
+            return;
+          }
+        } catch {
+          // Fall through to showing the original 409 conflict message.
+        }
+        setError(caught.message);
         setPhase('editing');
         return;
       }
@@ -452,8 +493,10 @@ export function PublicationDialog({
             </p>
             <p className={styles.publicationHint}>
               {publisherReady
-                ? `机器人身份：${organization.publisher.login ?? '已配置'}`
-                : '等待管理员配置机器人安装身份后才能发布；不会改用个人账号。'}
+                ? githubToken?.configured
+                  ? `Issue 作者：@${githubToken.githubLogin ?? '已绑定'} · 执行/PR 机器人：${organization.publisher.login ?? '已配置'}`
+                  : `执行/PR 机器人：${organization.publisher.login ?? '已配置'}（请先在「设置 → 账号管理」绑定你的 GitHub Fine-grained PAT）`
+                : '等待管理员配置机器人安装身份后才能发布。'}
             </p>
           </div>
           <button type="button" className={styles.dialogClose} onClick={onClose} aria-label="关闭">
@@ -574,9 +617,15 @@ export function PublicationDialog({
                 {error}
               </p>
             ) : null}
+            {!loadingGithubToken && githubToken && !githubToken.configured ? (
+              <p className={styles.formError} role="alert">
+                尚未绑定个人 GitHub Fine-grained PAT。请先在「设置 → 账号管理」粘贴仅含目标仓库
+                Issues 读写权限的 PAT，以你本人账号发布 Issue。
+              </p>
+            ) : null}
             {!publisherReady ? (
               <p className={styles.formError} role="alert">
-                管理员尚未配置机器人安装身份；当前环境只显示待配置状态，不会改用个人账号发布。
+                管理员尚未配置机器人安装身份；当前环境只显示待配置状态。
               </p>
             ) : null}
             <div className={styles.dialogActions}>

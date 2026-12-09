@@ -191,6 +191,55 @@ export class SupervisorStore {
     return result.rows[0]?.id ?? null;
   }
 
+  /**
+   * Returns every MoYu owner UUID that may originate workspace tasks for this
+   * repository. Personal repositories allow their owner; shared organisation
+   * repositories (including while a binding switch is pending) allow every
+   * active member of that organisation plus the repository owner.
+   */
+  async workspaceAllowedOwnerIds(
+    repository: Pick<RepositoryRow, 'ownerId' | 'organizationId' | 'pendingOrganizationId'>,
+  ): Promise<string[]> {
+    const ids = new Set<string>();
+    if (repository.ownerId) ids.add(repository.ownerId);
+    const organizationId = repository.organizationId ?? repository.pendingOrganizationId;
+    if (organizationId) {
+      const result = await this.pool.query<{ owner_id: string }>(
+        `select om.owner_id
+           from organization_members om
+           join owners o on o.id = om.owner_id
+          where om.organization_id = $1
+            and o.status = 'active'
+          order by om.created_at, om.owner_id`,
+        [organizationId],
+      );
+      for (const row of result.rows) {
+        ids.add(row.owner_id);
+      }
+    }
+    if (ids.size === 0) {
+      const first = await this.firstOwnerId();
+      if (first) ids.add(first);
+    }
+    return [...ids];
+  }
+
+  /**
+   * Resets a repository's Bridge pull cursor when the runtime's event log has
+   * a lower highest sequence than PostgreSQL (for example after switching to a
+   * fresh runtime home/stateDir).
+   */
+  async resetCursorIfAheadOf(repositoryId: string, maxEventSeq: number): Promise<boolean> {
+    const result = await this.pool.query(
+      `update runtime_cursors
+          set cursor = 0, updated_at = now()
+        where repository_id = $1
+          and cursor > $2`,
+      [repositoryId, String(Math.max(0, Math.floor(maxEventSeq)))],
+    );
+    return (result.rowCount ?? 0) > 0;
+  }
+
   async getInstance(repositoryId: string): Promise<InstanceRow | null> {
     const result = await this.pool.query<InstanceRow>(
       `select ${INSTANCE_COLUMNS}

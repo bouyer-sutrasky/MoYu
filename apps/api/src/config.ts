@@ -94,6 +94,8 @@ const environmentSchema = z
       .optional(),
     GITHUB_API_BASE_URL: z.string().url().default('https://api.github.com'),
     GITHUB_PUBLISH_TIMEOUT_MS: z.coerce.number().int().min(1000).max(120_000).default(15_000),
+    GITHUB_TOKEN_ENCRYPTION_KEY: z.string().min(16).optional(),
+    GITHUB_REQUIRE_MEMBER_ISSUE_TOKEN: booleanStringSchema,
 
     // Worktree cleanup (M6-B). Only merged, untouched worktrees older than the
     // retention window are proposed; the preview stays executable for a short
@@ -179,6 +181,8 @@ export type ApiConfig = {
   githubAppSlug?: string;
   githubApiBaseUrl: string;
   githubPublishTimeoutMs: number;
+  githubTokenEncryptionKey?: string;
+  githubRequireMemberIssueToken: boolean;
   cleanupRetentionDays: number;
   cleanupPreviewTtlMs: number;
   cleanupMaxCandidates: number;
@@ -246,6 +250,9 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
     githubAppSlug: data.GITHUB_APP_SLUG,
     githubApiBaseUrl: data.GITHUB_API_BASE_URL.replace(/\/$/, ''),
     githubPublishTimeoutMs: data.GITHUB_PUBLISH_TIMEOUT_MS,
+    githubTokenEncryptionKey: data.GITHUB_TOKEN_ENCRYPTION_KEY,
+    githubRequireMemberIssueToken:
+      data.GITHUB_REQUIRE_MEMBER_ISSUE_TOKEN ?? data.NODE_ENV !== 'test',
     cleanupRetentionDays: data.CLEANUP_RETENTION_DAYS,
     cleanupPreviewTtlMs: data.CLEANUP_PREVIEW_TTL_MINUTES * 60 * 1000,
     cleanupMaxCandidates: data.CLEANUP_MAX_CANDIDATES,

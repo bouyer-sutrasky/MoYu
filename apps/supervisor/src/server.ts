@@ -16,9 +16,9 @@ import { z } from 'zod';
 import { uuidSchema } from '@moyu/contracts';
 
 import type { SupervisorConfig } from './config';
-import { instanceIdentity, type SupervisorStore } from './store';
+import { instanceIdentity, needsSharedRuntime, type SupervisorStore } from './store';
 import type { SupervisorLogger } from './logger';
-import { gitCachePath } from './git-cache';
+import { gitCachePath, githubHttpsUrl } from './git-cache';
 import { buildInstancePrepareCommand, type InstanceManager } from './manager';
 import { managedSettingsIssues } from './managed-settings';
 import { createReviewService } from './review';
@@ -247,19 +247,25 @@ export function buildSupervisorServer(options: {
     if (!profile) {
       throw Object.assign(new Error('Instance profile is not prepared yet'), { statusCode: 409 });
     }
+    const shared = needsSharedRuntime(repository);
+    const workspaceAllowedOwnerIds = await options.store.workspaceAllowedOwnerIds(repository);
+    const pinnedHome = config.pinned.get(repository.fullName)?.runtimeHome;
+    const runtimeHome = pinnedHome ?? join(config.dshHome, 'homes', profile);
     return {
       instance,
       invariants: {
         repository: instance.row.fullName,
         ownerId: repository.ownerId,
+        workspaceAllowedOwnerIds,
         githubAllowedUsers: config.githubAllowedUsers,
-        githubCli: config.githubCli,
+        githubCli: shared ? join(runtimeHome, 'bin', 'gh') : config.githubCli,
         worktreeDir: join(config.worktreeRoot, profile),
         prepare: buildInstancePrepareCommand({
           fullName: instance.row.fullName,
           githubAccount: config.githubAccount,
           githubCommitEmail: config.githubCommitEmail,
           cacheDir: gitCachePath(config.worktreeRoot, profile),
+          ...(shared ? { remoteUrl: githubHttpsUrl(instance.row.fullName) } : {}),
         }),
       },
     };

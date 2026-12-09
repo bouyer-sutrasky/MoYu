@@ -28,6 +28,7 @@ import {
   recoverInterruptedDeletions,
 } from './domain/repository-removal';
 import { registerAuthRoutes } from './routes/auth';
+import { registerGithubTokenRoutes } from './routes/github-tokens';
 import { registerConversationRoutes } from './routes/conversations';
 import { registerEventRoutes } from './routes/events';
 import { registerHistoryRoutes } from './routes/history';
@@ -211,6 +212,7 @@ export function buildApp({
       authenticate,
       authenticateAdmin,
     });
+    registerGithubTokenRoutes(app, { config, database, authenticate });
     const publisher = injectedPublisher ?? createGitHubPublisher(config);
     const publicationDependencies = { config, database, publisher };
     let publishing = false;

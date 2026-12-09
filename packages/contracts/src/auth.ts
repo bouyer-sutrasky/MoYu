@@ -227,3 +227,32 @@ export const sessionListDataSchema = z.object({
 export const logoutDataSchema = z.object({
   revoked: z.literal(true),
 });
+
+/**
+ * Per-member GitHub Fine-grained PAT status. The plaintext token is never
+ * returned after saving; only the verified GitHub identity and a short suffix
+ * preview are exposed.
+ */
+export const ownerGithubTokenSummarySchema = z.object({
+  configured: z.boolean(),
+  githubLogin: z.string().nullable(),
+  githubUserId: z.number().int().positive().nullable(),
+  tokenPreview: z.string().nullable(),
+  updatedAt: isoTimestampSchema.nullable(),
+});
+
+export type OwnerGithubTokenSummary = z.infer<typeof ownerGithubTokenSummarySchema>;
+
+export const ownerGithubTokenDataSchema = z.object({
+  githubToken: ownerGithubTokenSummarySchema,
+});
+
+export type OwnerGithubTokenData = z.infer<typeof ownerGithubTokenDataSchema>;
+
+export const saveOwnerGithubTokenInputSchema = z
+  .object({
+    token: z.string().trim().min(10).max(512),
+  })
+  .strict();
+
+export type SaveOwnerGithubTokenInput = z.infer<typeof saveOwnerGithubTokenInputSchema>;

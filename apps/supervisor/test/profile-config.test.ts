@@ -263,4 +263,23 @@ describe('mergeProfileSettings — repository isolation', () => {
       model: 'deepseek/deepseek-v4.1-pro',
     });
   });
+
+  it('merges every shared organisation member into workspace.allowed without duplicates', () => {
+    const merged = mergeProfileSettings(
+      configured(),
+      {
+        ...invariants,
+        workspaceAllowedOwnerIds: ['owner-1', 'member-2', 'member-3'],
+      },
+      false,
+    );
+    const policy = blockOf(merged, 'policy')!.value as {
+      sources: { workspace: { allowed: Array<{ id: string }> } };
+    };
+    expect(policy.sources.workspace.allowed.map((entry) => entry.id)).toEqual([
+      'owner-1',
+      'member-2',
+      'member-3',
+    ]);
+  });
 });

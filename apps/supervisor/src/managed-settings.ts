@@ -12,6 +12,7 @@
 export interface ManagedProfileInvariants {
   repository: string;
   ownerId: string;
+  workspaceAllowedOwnerIds?: string[];
   githubAllowedUsers: string[];
   githubCli: string;
   worktreeDir: string;
@@ -107,12 +108,15 @@ export function managedSettingsIssues(
     const sources = record(current.sources);
     const workspace = record(sources.workspace);
     const github = record(sources.github);
-    const missingWorkspace = missingIds(workspace.allowed, [invariants.ownerId]);
+    const requiredWorkspaceOwners = [
+      ...new Set([invariants.ownerId, ...(invariants.workspaceAllowedOwnerIds ?? [])]),
+    ];
+    const missingWorkspace = missingIds(workspace.allowed, requiredWorkspaceOwners);
     if (missingWorkspace.length > 0) {
       issues.push(
         issue(
           'sources.workspace.allowed',
-          'The owner identity is required in the workspace policy allow-list',
+          'Required workspace member identities are missing from the workspace policy allow-list',
         ),
       );
     }

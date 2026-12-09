@@ -21,6 +21,7 @@ import {
   createMessageDataSchema,
   organizationDataSchema,
   organizationListDataSchema,
+  ownerGithubTokenDataSchema,
   publicationDataSchema,
   publicationDraftDataSchema,
   publicationListDataSchema,
@@ -81,6 +82,7 @@ import {
   type NewTaskFromTaskPreviewData,
   type OrganizationData,
   type OrganizationListData,
+  type OwnerGithubTokenData,
   type PublicationData,
   type PublicationDraftData,
   type PublicationListData,
@@ -337,6 +339,20 @@ export const api = {
   },
   revokeCredential(id: string): Promise<{ revoked: true }> {
     return request(`/api/v1/auth/credentials/${id}`, revokeSessionDataSchema, {
+      method: 'DELETE',
+    });
+  },
+  githubToken(): Promise<OwnerGithubTokenData> {
+    return request('/api/v1/account/github-token', ownerGithubTokenDataSchema);
+  },
+  saveGithubToken(token: string): Promise<OwnerGithubTokenData> {
+    return request('/api/v1/account/github-token', ownerGithubTokenDataSchema, {
+      method: 'PUT',
+      body: { token },
+    });
+  },
+  deleteGithubToken(): Promise<OwnerGithubTokenData> {
+    return request('/api/v1/account/github-token', ownerGithubTokenDataSchema, {
       method: 'DELETE',
     });
   },

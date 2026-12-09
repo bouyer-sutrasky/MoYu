@@ -38,6 +38,7 @@ import {
 import { ApiProblem } from '../lib/errors';
 import { isUniqueViolation } from '../lib/pg';
 import { requestWake } from './instances';
+import { getOwnerGithubTokenSecret, getOwnerGithubTokenSummary } from './github-tokens';
 import { requiredChecksSummary } from './merges';
 import { findOrganizationBoundRepository, requireOrganizationMember } from './organizations';
 
@@ -313,6 +314,14 @@ export async function createPublication(
       'Runtime 尚未确认 GitHub App broker 凭据；发布保持关闭，等待实例完成受控切换',
     );
   }
+  if (dependencies.config.githubRequireMemberIssueToken) {
+    const memberToken = await getOwnerGithubTokenSummary(database, auth.owner.id);
+    if (!memberToken.githubToken.configured) {
+      throw ApiProblem.conflict(
+        '请先在「设置 → 账号管理」中绑定你的 GitHub Fine-grained PAT（仅需目标仓库的 Issues 读写权限），以便以你本人账号发布 Issue',
+      );
+    }
+  }
   await assertSourceConversation(
     database,
     {
@@ -465,6 +474,7 @@ async function completePublicationLocally(
   operation: PublicationOperation,
   issue: GitHubIssue,
   ownerLabel: string,
+  botIdentity: { login: string | null; id: number | null },
 ): Promise<LocalCompletion> {
   const externalKey = `github:${issue.number}`;
   let [conversation] = await transaction
@@ -573,8 +583,8 @@ async function completePublicationLocally(
       sourceOwnerId: operation.sourceOwnerId,
       prState: 'published',
       checksState: 'unknown',
-      botLogin: issue.authorLogin,
-      botId: issue.authorId,
+      botLogin: botIdentity.login,
+      botId: botIdentity.id,
     })
     .onConflictDoUpdate({
       target: [
@@ -587,8 +597,8 @@ async function completePublicationLocally(
         issueUrl: issue.url,
         issueTitle: operation.title,
         sourceOwnerId: operation.sourceOwnerId,
-        botLogin: issue.authorLogin,
-        botId: issue.authorId,
+        botLogin: botIdentity.login,
+        botId: botIdentity.id,
         updatedAt: new Date(),
       },
     });
@@ -659,17 +669,37 @@ async function processOperation(
     }
   }
   if (!issue) {
+    const memberToken = await getOwnerGithubTokenSecret(
+      dependencies.config,
+      database,
+      operation.sourceOwnerId,
+    );
+    if (dependencies.config.githubRequireMemberIssueToken && !memberToken) {
+      throw new GitHubPublishError(
+        '发起人尚未绑定 GitHub Fine-grained PAT，请在「设置 → 账号管理」绑定后重试发布',
+        { status: 409, retryable: false },
+      );
+    }
     issue = await publisher.createIssue({
       fullName: repository.fullName,
       title: operation.title,
       body: operation.body,
       operationId: operation.id,
+      ...(memberToken ? { userToken: memberToken.token } : {}),
     });
     current = await saveIssueIdentity(database, operation, issue);
   }
 
+  const botIdentity =
+    publisher.kind === 'app'
+      ? {
+          login: publisher.label,
+          id: issue.authorLogin === publisher.label ? issue.authorId : null,
+        }
+      : { login: issue.authorLogin, id: issue.authorId };
+
   await database.transaction(async (transaction) => {
-    await completePublicationLocally(transaction, current, issue, ownerLabel);
+    await completePublicationLocally(transaction, current, issue, ownerLabel, botIdentity);
   });
 
   await requestWake(database, dependencies.config, repository, 'new_task', logger);

@@ -296,6 +296,118 @@ export interface CreateIssueInput {
   title: string;
   body: string;
   operationId: string;
+  /**
+   * Optional per-member GitHub PAT. When present, the Issue is authored by the
+   * initiating human member instead of the GitHub App bot while PRs, checks,
+   * merges and rollbacks remain on the App identity.
+   */
+  userToken?: string;
+}
+
+export interface VerifiedGitHubUser {
+  login: string;
+  id: number;
+}
+
+/**
+ * Verifies a member's Fine-grained PAT against GitHub `GET /user` and rejects
+ * bot/app accounts so published Issues are always authored by a real person.
+ */
+export async function verifyUserGithubToken(
+  config: Pick<ApiConfig, 'githubApiBaseUrl' | 'githubPublishTimeoutMs'>,
+  token: string,
+  options: { repositoryFullName?: string } = {},
+): Promise<VerifiedGitHubUser> {
+  const trimmed = token.trim();
+  let response: Response;
+  try {
+    response = await fetch(`${config.githubApiBaseUrl}/user`, {
+      method: 'GET',
+      headers: {
+        authorization: `Bearer ${trimmed}`,
+        accept: 'application/vnd.github+json',
+        'x-github-api-version': '2022-11-28',
+      },
+      signal: AbortSignal.timeout(config.githubPublishTimeoutMs),
+    });
+  } catch {
+    throw new GitHubPublishError('连接 GitHub 验证令牌超时，请稍后重试', {
+      status: null,
+      retryable: true,
+    });
+  }
+  const text = await response.text();
+  if (!response.ok) {
+    if (response.status === 401) {
+      throw new GitHubPublishError('GitHub Token 无效或已过期，请重新生成后再绑定', {
+        status: 401,
+        retryable: false,
+      });
+    }
+    if (response.status === 403) {
+      throw new GitHubPublishError(
+        '该 Token 无法读取当前 GitHub 用户身份（HTTP 403），请确认使用个人 Fine-grained PAT',
+        {
+          status: 403,
+          retryable: false,
+        },
+      );
+    }
+    throw new GitHubPublishError(`GitHub 验证令牌失败（HTTP ${response.status}）`, {
+      status: response.status,
+      retryable: response.status === 429 || response.status >= 500,
+    });
+  }
+  let parsed: { login?: unknown; id?: unknown; type?: unknown } | null = null;
+  try {
+    parsed = text ? (JSON.parse(text) as { login?: unknown; id?: unknown; type?: unknown }) : null;
+  } catch {
+    throw new GitHubPublishError('GitHub 返回了无法解析的用户信息', {
+      status: response.status,
+      retryable: false,
+    });
+  }
+  const login = typeof parsed?.login === 'string' ? parsed.login.trim() : '';
+  const id = Number(parsed?.id);
+  const type = typeof parsed?.type === 'string' ? parsed.type : undefined;
+  if (!login || !Number.isSafeInteger(id) || id <= 0) {
+    throw new GitHubPublishError('GitHub 未返回有效的用户身份信息', {
+      status: null,
+      retryable: false,
+    });
+  }
+  if (login.endsWith('[bot]') || (type && type !== 'User')) {
+    throw new GitHubPublishError('只能绑定个人 GitHub 账号的 PAT，不能使用机器人账号', {
+      status: 422,
+      retryable: false,
+    });
+  }
+  if (options.repositoryFullName) {
+    let repoResponse: Response;
+    try {
+      repoResponse = await fetch(`${config.githubApiBaseUrl}/repos/${options.repositoryFullName}`, {
+        method: 'GET',
+        headers: {
+          authorization: `Bearer ${trimmed}`,
+          accept: 'application/vnd.github+json',
+          'x-github-api-version': '2022-11-28',
+        },
+        signal: AbortSignal.timeout(config.githubPublishTimeoutMs),
+      });
+    } catch {
+      throw new GitHubPublishError('连接 GitHub 校验仓库访问权限超时，请稍后重试', {
+        status: null,
+        retryable: true,
+      });
+    }
+    if (!repoResponse.ok) {
+      throw new GitHubPublishError(
+        `该 Token 无法访问当前共享仓库 ${options.repositoryFullName}（HTTP ${repoResponse.status}），请确认 Fine-grained PAT 已勾选该仓库并授予 Issues 读写权限`,
+        { status: repoResponse.status, retryable: false },
+      );
+    }
+  }
+  return { login, id };
 }
 
 /**
@@ -994,7 +1106,7 @@ class AppGitHubPublisher implements GitHubMergePublisher {
   }
 
   async createIssue(input: CreateIssueInput): Promise<GitHubIssue> {
-    const token = await this.installationToken(input.fullName);
+    const token = input.userToken ?? (await this.installationToken(input.fullName));
     const body = `${sanitizeIssueBody(input.body)}\n\n${publishMarker(input.operationId)}\n`;
     const created = await this.request<Record<string, unknown>>(`/repos/${input.fullName}/issues`, {
       method: 'POST',

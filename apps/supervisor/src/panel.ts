@@ -76,6 +76,7 @@ export interface ConfigureProfileInput {
   port: number;
   repository: string;
   ownerId: string;
+  workspaceAllowedOwnerIds?: string[];
   githubAllowedUsers: string[];
   githubCli: string;
   model: { provider: string; model: string; reasoningEffort?: string };
@@ -190,6 +191,9 @@ export async function configureProfile(input: ConfigureProfileInput): Promise<vo
     {
       repository: input.repository,
       ownerId: input.ownerId,
+      ...(input.workspaceAllowedOwnerIds
+        ? { workspaceAllowedOwnerIds: input.workspaceAllowedOwnerIds }
+        : {}),
       githubAllowedUsers: input.githubAllowedUsers,
       githubCli: input.githubCli,
       worktreeDir: input.worktreeDir,

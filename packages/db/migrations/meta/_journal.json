@@ -302,6 +302,13 @@
       "when": 1796784570153,
       "tag": "0042_unique_master_chief",
       "breakpoints": true
+    },
+    {
+      "idx": 43,
+      "version": "7",
+      "when": 1796820000000,
+      "tag": "0043_owner_github_tokens",
+      "breakpoints": true
     }
   ]
 }

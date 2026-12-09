@@ -2295,6 +2295,26 @@ export async function syncOnce(
   const page = await bridge.events(cursor, 100);
   await recoverReservedTasks(pool, repository, bridge, logger);
   if (page.events.length === 0) {
+    // When a repository runtime switches to a fresh stateDir (for example personal
+    // to shared), its Bridge events.jsonl restarts at seq 1 while runtime_cursors
+    // still holds the previous instance's higher sequence number. Reset to 0 so
+    // the next tick replays from seq 1 instead of stranding every new decision.
+    if (typeof page.lastSeq === 'number' && BigInt(page.lastSeq) < cursor) {
+      await pool.query(
+        `update runtime_cursors set cursor = 0, updated_at = now() where repository_id = $1`,
+        [repository.id],
+      );
+      logger.warn(
+        {
+          event: 'bridge.cursor_reset',
+          repository: repository.fullName,
+          previousCursor: String(cursor),
+          runtimeLastSeq: page.lastSeq,
+        },
+        'runtime Bridge event sequence is behind the stored cursor; reset cursor to 0',
+      );
+      return true;
+    }
     return false;
   }
 

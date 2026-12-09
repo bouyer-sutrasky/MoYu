@@ -2243,12 +2243,42 @@ req.end(body);
     return join(this.config.instanceEnvDir, `${profile}.profile-seeded.json`);
   }
 
+  /** Reads the highest event `seq` recorded in a runtime's `bridge/events.jsonl` (0 when empty/absent). */
+  private readBridgeMaxSeq(stateDir: string): number {
+    const eventsPath = join(stateDir, 'bridge', 'events.jsonl');
+    if (!pathExists(eventsPath)) return 0;
+    try {
+      const text = readFileSync(eventsPath, 'utf8');
+      let maxSeq = 0;
+      for (const line of text.split(/\r?\n/)) {
+        const trimmed = line.trim();
+        if (!trimmed) continue;
+        try {
+          const parsed = JSON.parse(trimmed) as { seq?: unknown };
+          if (
+            typeof parsed.seq === 'number' &&
+            Number.isInteger(parsed.seq) &&
+            parsed.seq > maxSeq
+          ) {
+            maxSeq = parsed.seq;
+          }
+        } catch {
+          // Ignore partial trailing lines while the Bridge appends.
+        }
+      }
+      return maxSeq;
+    } catch {
+      return 0;
+    }
+  }
+
   private async settleStart(
     repositoryId: string,
     generation: number,
     prepared: PreparedInstance,
   ): Promise<void> {
-    const ownerId = await this.store.firstOwnerId();
+    const workspaceAllowedOwnerIds = await this.store.workspaceAllowedOwnerIds(prepared.repository);
+    const ownerId = workspaceAllowedOwnerIds[0] ?? (await this.store.firstOwnerId());
     const model = modelParts(this.config.executorModel);
     const prepare = buildInstancePrepareCommand({
       fullName: prepared.repository.fullName,
@@ -2282,11 +2312,8 @@ req.end(body);
     }
     try {
       if (this.stopped) return;
-      await waitForPanel(
-        prepared.dshPort,
-        this.config.startTimeoutMs,
-        prepared.stateDir ?? join(this.config.dshHome, 'state', prepared.profile),
-      );
+      const stateDir = prepared.stateDir ?? join(this.config.dshHome, 'state', prepared.profile);
+      await waitForPanel(prepared.dshPort, this.config.startTimeoutMs, stateDir);
       const deadline = Date.now() + this.config.startTimeoutMs;
       while (Date.now() < deadline && !(await portOpen(prepared.bridgePort))) {
         await delay(500);
@@ -2295,6 +2322,18 @@ req.end(body);
         throw new Error('The runtime Bridge port did not open');
       }
       if (!ownerId) throw new Error('No owner is registered for the instance policy');
+      // If this runtime started with a fresh or smaller Bridge event log than
+      // PostgreSQL's stored cursor (e.g. after switching into an isolated shared
+      // home), reset the cursor to 0 before marking the instance online so
+      // dispatcher does not miss seq 1..N decisions and strand leases.
+      const maxEventSeq = this.readBridgeMaxSeq(stateDir);
+      const cursorReset = await this.store.resetCursorIfAheadOf(repositoryId, maxEventSeq);
+      if (cursorReset) {
+        this.logger.warn(
+          { event: 'supervisor.bridge_cursor_reset', repositoryId, maxEventSeq },
+          'reset stale runtime_cursors entry that was ahead of the runtime Bridge event log',
+        );
+      }
       // First-run defaults are written once per instance; every later start only
       // re-asserts the platform invariants so owner edits survive sleep/wake/restart.
       // Marker existence alone cannot distinguish a fresh profile from an old
@@ -2307,6 +2346,7 @@ req.end(body);
         port: prepared.dshPort,
         repository: prepared.repository.fullName,
         ownerId,
+        workspaceAllowedOwnerIds,
         githubAllowedUsers: this.config.githubAllowedUsers,
         githubCli: prepared.githubCli,
         model: {

@@ -30,6 +30,8 @@ export interface PanelSettingsView {
 export interface ProfileInvariants {
   repository: string;
   ownerId: string;
+  /** Additional workspace owner UUIDs (e.g. active members of a shared org repository). */
+  workspaceAllowedOwnerIds?: string[];
   githubAllowedUsers: string[];
   githubCli: string;
   worktreeDir: string;
@@ -178,7 +180,10 @@ export function mergeProfileSettings(
         ...sources,
         workspace: {
           ...workspace,
-          allowed: allowList(workspace.allowed, [invariants.ownerId]),
+          allowed: allowList(workspace.allowed, [
+            invariants.ownerId,
+            ...(invariants.workspaceAllowedOwnerIds ?? []),
+          ]),
         },
         github: {
           ...github,

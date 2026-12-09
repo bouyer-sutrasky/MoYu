@@ -1,0 +1,48 @@
+diff --git a/src/app/bridge.ts b/src/app/bridge.ts
+index 06ff78f..22ebf47 100644
+--- a/src/app/bridge.ts
++++ b/src/app/bridge.ts
+@@ -159,10 +159,10 @@ export class EventLog {
+   previousState(ticketId: string): string | undefined { return this.states.get(ticketId) }
+ 
+   /** Events with `seq > after`, oldest first, at most `limit`; `next` is the cursor to continue from. */
+-  read(after: number, limit: number): { events: BridgeEvent[]; next: number; hasMore: boolean } {
++  read(after: number, limit: number): { events: BridgeEvent[]; next: number; hasMore: boolean; lastSeq: number } {
+     const page = this.events.filter(event => event.seq > after).slice(0, limit)
+     const next = page.length ? page[page.length - 1]!.seq : after
+-    return { events: page, next, hasMore: this.events.some(event => event.seq > next) }
++    return { events: page, next, hasMore: this.events.some(event => event.seq > next), lastSeq: this.last }
+   }
+ 
+   /** The highest sequence number logged so far (0 while empty). */
+diff --git a/src/sources/github.ts b/src/sources/github.ts
+index 5969874..1431c37 100644
+--- a/src/sources/github.ts
++++ b/src/sources/github.ts
+@@ -152,6 +152,9 @@ interface Round {
+ const newRound = (signal?: AbortSignal): Round => ({ started: new Date().toISOString(), signal, pulls: new Map(), read: new Set(),
+   failures: [], dropped: [], abandoned: [], tally: { skipped: 0 } })
+ const stopped = (ctx: SourceContext, round: Round): boolean => !!round.signal?.aborted || !ctx.config(SOURCE)
++/** Issues created by the MoYu platform publish flow already enqueue a workspace Bridge task; skip them in the GitHub source to avoid duplicate tickets. */
++const isMoyuPublishedIssue = (body: string | null | undefined): boolean =>
++  typeof body === 'string' && /<!--\s*moyu-publish:[0-9a-f-]+\s*-->/i.test(body)
+ export interface Retry { since: string; pr: boolean; failedAt?: string; attempts?: number }
+ const RETRY_WINDOW_MS = 24 * 3600_000
+ /** True when GitHub returns HTTP 410 (Gone); HTTP 404 is retried because it can indicate revoked access to a private repository. */
+@@ -229,6 +232,7 @@ async function readStream(ctx: SourceContext, round: Round, id: string, path: st
+       const issue = IssueSchema.safeParse(item)
+       const pr = issue.success && !!issue.data.pull_request
+       if (!issue.success || !fresh(issue.data.created_at, pr ? 'pulls' : 'issues')) continue
++      if (!pr && isMoyuPublishedIssue(issue.data.body)) continue
+       await ctx.receive(pr ? pullTrigger(issue.data, login) : issueTrigger(issue.data, login))
+       nameThread(ctx, issue.data.number, issue.data.title)
+       continue
+@@ -354,7 +358,7 @@ async function readNotified(ctx: SourceContext, round: Round, number: number, it
+       // An Issue opened by someone other than the agent since the cursor brings its body so a mention in it reaches the gate.
+       // A mention added by a later edit to the body is not read: only the author can be the actor of the body.
+       const { login } = ctx.deployment.github
+-      const opened = Date.parse(issue.created_at) >= Date.parse(since) && !sameName(issue.user.login, login)
++      const opened = Date.parse(issue.created_at) >= Date.parse(since) && !sameName(issue.user.login, login) && !isMoyuPublishedIssue(issue.body)
+       if (opened) await ctx.receive(issueTrigger(issue, login))
+       await intakeComments(ctx, { number, isPr: false, url: issue.html_url }, since, round)
+       nameThread(ctx, number, issue.title)

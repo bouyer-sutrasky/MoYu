@@ -12,6 +12,7 @@ export * from './duplicate-tickets';
 export * from './messages';
 export * from './organization-publications';
 export * from './organizations';
+export * from './owner-github-tokens';
 export * from './owners';
 export * from './publication-merge-operations';
 export * from './publication-operations';

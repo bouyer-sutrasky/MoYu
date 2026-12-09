@@ -4,6 +4,7 @@ import { startAuthentication, startRegistration } from '@simplewebauthn/browser'
 import type {
   AuthMeData,
   AuthStateData,
+  OwnerGithubTokenSummary,
   PasskeyCredentialSummary,
   SessionSummary,
 } from '@moyu/contracts';
@@ -106,6 +107,8 @@ export function SettingsPage({
   const [verificationRequired, setVerificationRequired] = useState(
     me.owner.loginVerificationRequired,
   );
+  const [githubToken, setGithubToken] = useState<OwnerGithubTokenSummary | null>(null);
+  const [patInput, setPatInput] = useState('');
   const supported = isWebAuthnSupported();
   const isAccount = ACCOUNT_SECTIONS.includes(section);
   const handleError = useCallback(
@@ -121,12 +124,14 @@ export function SettingsPage({
 
   const reload = useCallback(async () => {
     try {
-      const [credentialResult, sessionResult] = await Promise.all([
+      const [credentialResult, sessionResult, githubTokenResult] = await Promise.all([
         api.credentials(),
         api.sessions(),
+        api.githubToken().catch(() => null),
       ]);
       setCredentials(credentialResult.credentials);
       setSessions(sessionResult.sessions);
+      if (githubTokenResult) setGithubToken(githubTokenResult.githubToken);
     } catch (caught) {
       handleError(caught);
     }
@@ -280,6 +285,41 @@ export function SettingsPage({
     }
   }
 
+  async function saveGithubPat() {
+    const trimmed = patInput.trim();
+    if (!trimmed) return;
+    setBusy('github-token-save');
+    setError(null);
+    setNotice(null);
+    try {
+      const result = await api.saveGithubToken(trimmed);
+      setGithubToken(result.githubToken);
+      setPatInput('');
+      setNotice(
+        `已绑定 GitHub 账号 @${result.githubToken.githubLogin ?? ''}，之后你发布的 Issue 将由你本人账号创建。`,
+      );
+    } catch (caught) {
+      handleError(caught);
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function removeGithubPat() {
+    setBusy('github-token-delete');
+    setError(null);
+    setNotice(null);
+    try {
+      const result = await api.deleteGithubToken();
+      setGithubToken(result.githubToken);
+      setNotice('已解绑 GitHub 个人令牌。');
+    } catch (caught) {
+      handleError(caught);
+    } finally {
+      setBusy(null);
+    }
+  }
+
   const isAdmin = me.owner.role === 'admin';
   // Chat profile endpoints require an administrator session that is also
   // Passkey-unlocked. Members never see this section, not even as a dead tab.
@@ -369,6 +409,67 @@ export function SettingsPage({
                   <Icon name="logout" size={15} />
                   退出登录
                 </button>
+              </div>
+            </section>
+
+            <section className={styles.section} aria-labelledby="github-pat-heading">
+              <div className={styles.sectionHeading}>
+                <h3 id="github-pat-heading">GitHub 发 Issue 令牌（Fine-grained PAT）</h3>
+                <p>
+                  用于以你本人的 GitHub 账号发布组织共享仓库的 Issue（PR
+                  创建、审查检查与合并仍由组织机器人执行）。在 GitHub 创建 Fine-grained PAT
+                  时，只需选择目标组织仓库并授予 <code>Issues: Read and write</code> 权限。
+                </p>
+              </div>
+              <dl className={styles.facts}>
+                <div>
+                  <dt>绑定状态</dt>
+                  <dd>
+                    {githubToken?.configured
+                      ? `已绑定 @${githubToken.githubLogin ?? 'unknown'}（${githubToken.tokenPreview ?? ''}）`
+                      : '未绑定'}
+                  </dd>
+                </div>
+                {githubToken?.updatedAt ? (
+                  <div>
+                    <dt>最近更新</dt>
+                    <dd>{formatDate(githubToken.updatedAt)}</dd>
+                  </div>
+                ) : null}
+              </dl>
+              <div className={styles.addRow}>
+                <input
+                  type="password"
+                  className={styles.input}
+                  value={patInput}
+                  onChange={(event) => setPatInput(event.target.value)}
+                  placeholder="粘贴 github_pat_...（保存后仅加密存储，不再明文显示）"
+                  autoComplete="off"
+                  aria-label="GitHub Fine-grained PAT"
+                />
+                <button
+                  type="button"
+                  className={styles.primaryButton}
+                  disabled={busy === 'github-token-save' || patInput.trim().length < 10}
+                  onClick={() => void saveGithubPat()}
+                >
+                  <Icon name="key" size={15} />
+                  {busy === 'github-token-save'
+                    ? '正在验证…'
+                    : githubToken?.configured
+                      ? '更新令牌'
+                      : '验证并绑定'}
+                </button>
+                {githubToken?.configured ? (
+                  <button
+                    type="button"
+                    className={styles.dangerButton}
+                    disabled={busy === 'github-token-delete'}
+                    onClick={() => void removeGithubPat()}
+                  >
+                    {busy === 'github-token-delete' ? '正在解绑…' : '解绑'}
+                  </button>
+                ) : null}
               </div>
             </section>
 

@@ -206,6 +206,8 @@ export const bridgeEventPageSchema = z.object({
   events: z.array(bridgeEventSchema),
   next: z.number().int().nonnegative(),
   hasMore: z.boolean(),
+  /** Highest logged event seq on the Bridge, used to detect a reset runtime log. */
+  lastSeq: z.number().int().nonnegative().optional(),
 });
 
 export type BridgeEvent = z.infer<typeof bridgeEventSchema>;
