@@ -30,6 +30,11 @@ import { ApiProblem } from '../lib/errors';
 import { resolveBridgeCredentials } from '../runtime/bridge';
 import { createSupervisorClient } from '../runtime/supervisor';
 import { ensureConfiguredRepository } from './repositories';
+import {
+  pendingBindingIsLive,
+  releaseExpiredBindingClaim,
+  renewBindingClaim,
+} from './shared-binding';
 
 const ACTIVITY_PAGE_DEFAULT = 30;
 const ACTIVITY_PAGE_MAX = 100;
@@ -143,49 +148,6 @@ async function confirmRuntimeSharedMode(config: ApiConfig, repository: Repositor
   }
 }
 
-/**
- * A pending marker only occupies the organisation while its attempt can still
- * run. `SHARED_BINDING_CLAIM_TTL_MS` is validated to exceed the maximum attempt
- * duration, so an expired marker belongs to a dead or superseded attempt and may
- * be cleared under the organisation lock.
- */
-function pendingBindingIsLive(
-  row: { pendingBindingToken: string | null; pendingBindingStartedAt: Date | null },
-  ttlMs: number,
-  now = new Date(),
-): boolean {
-  return (
-    row.pendingBindingToken !== null &&
-    row.pendingBindingStartedAt !== null &&
-    now.getTime() - row.pendingBindingStartedAt.getTime() < ttlMs
-  );
-}
-
-const PENDING_BINDING_CLEARED = {
-  pendingOrganizationId: null,
-  pendingBindingToken: null,
-  pendingBindingStartedAt: null,
-} as const;
-
-/**
- * Proves this request still owns the binding and restarts the takeover window.
- * Returns false when another attempt reclaimed the marker, which must then be
- * treated as a lost attempt: no instance switch, no shared-mode write, no
- * modification of the taker's state.
- */
-async function renewBindingClaim(
-  database: Database,
-  repositoryId: string,
-  token: string,
-): Promise<boolean> {
-  const [renewed] = await database
-    .update(repositories)
-    .set({ pendingBindingStartedAt: new Date() })
-    .where(and(eq(repositories.id, repositoryId), eq(repositories.pendingBindingToken, token)))
-    .returning({ id: repositories.id });
-  return Boolean(renewed);
-}
-
 export interface BindOrganizationRepositoryInput {
   config: ApiConfig;
   database: Database;
@@ -290,23 +252,24 @@ export async function bindOrganizationRepository(
           sql`${repositories.deletionState} <> 'removed'`,
         ),
       );
-    const now = new Date();
-    const otherBinding = bindingCandidates.find(
-      (candidate) =>
-        candidate.organizationId === organizationId ||
-        pendingBindingIsLive(candidate, config.sharedBindingClaimTtlMs, now),
-    );
-    if (otherBinding) {
-      throw ApiProblem.conflict(
-        `该组织已绑定共享仓库 ${otherBinding.fullName}（或正在绑定）；一个组织只能有一个共享目标`,
+    for (const candidate of bindingCandidates) {
+      if (candidate.organizationId === organizationId) {
+        throw ApiProblem.conflict(
+          `该组织已绑定共享仓库 ${candidate.fullName}；一个组织只能有一个共享目标`,
+        );
+      }
+      // Re-reads and locks this row: an expired marker is released here, a live
+      // one (including one renewed after the query above) refuses the bind.
+      const release = await releaseExpiredBindingClaim(
+        transaction,
+        candidate.id,
+        organizationId,
+        config.sharedBindingClaimTtlMs,
       );
-    }
-    for (const stale of bindingCandidates) {
-      if (stale.organizationId !== organizationId) {
-        await transaction
-          .update(repositories)
-          .set({ ...PENDING_BINDING_CLEARED, updatedAt: now })
-          .where(eq(repositories.id, stale.id));
+      if (!release.released) {
+        throw ApiProblem.conflict(
+          `该组织已绑定共享仓库 ${release.occupiedBy}（或正在绑定）；一个组织只能有一个共享目标`,
+        );
       }
     }
 
@@ -346,11 +309,7 @@ export async function bindOrganizationRepository(
           // duplicate request for the same repository serialises behind it and
           // then sees either a live attempt (refused) or the confirmed binding.
           const now = new Date();
-          const claimStartedAt = existing.pendingBindingStartedAt;
-          const liveAttempt =
-            existing.pendingBindingToken !== null &&
-            claimStartedAt !== null &&
-            now.getTime() - claimStartedAt.getTime() < config.sharedBindingClaimTtlMs;
+          const liveAttempt = pendingBindingIsLive(existing, config.sharedBindingClaimTtlMs, now);
           if (liveAttempt) {
             throw ApiProblem.conflict(
               '该仓库正在切换为共享仓库；请等待当前绑定结束后再重试，成员访问仍保持关闭',
@@ -448,7 +407,9 @@ export async function bindOrganizationRepository(
       // longer than a full attempt, a takeover cannot happen while this request
       // is allowed to run. The token also travels with the call so the
       // supervisor refuses a request that queued behind a newer attempt.
-      if (!(await renewBindingClaim(database, repositoryId, token))) {
+      if (
+        !(await renewBindingClaim(database, repositoryId, token, config.sharedBindingClaimTtlMs))
+      ) {
         throw ApiProblem.conflict('该仓库的绑定已被另一次尝试接管；本次请求未切换实例');
       }
       await supervisor.switchGithubCredentials(repositoryId, { bindingToken: token });
@@ -468,7 +429,9 @@ export async function bindOrganizationRepository(
       // The handshake may have outlived this attempt's window; a newer attempt
       // could have taken over and switched the instance again. Never write the
       // shared mode for a superseded request.
-      if (!(await renewBindingClaim(database, repositoryId, token))) {
+      if (
+        !(await renewBindingClaim(database, repositoryId, token, config.sharedBindingClaimTtlMs))
+      ) {
         throw ApiProblem.conflict(
           '该仓库的绑定已被另一次尝试接管；本次请求未写入共享模式，成员访问保持关闭',
         );

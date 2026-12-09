@@ -89,7 +89,7 @@ pnpm --filter @moyu/supervisor exec vitest run test/git-cache.test.ts test/provi
                                             通过（26 个测试）
 pnpm --filter @moyu/supervisor exec vitest run test/shared-switch.test.ts
                                             通过（真实 socket 连通性预检）
-pnpm test:integration                       通过（db 81、api 304、dispatcher 134、
+pnpm test:integration                       通过（db 81、api 306、dispatcher 134、
                                             supervisor 4；1 个既有 skip）
 ```
 
@@ -135,6 +135,12 @@ bridge 的 `/bridge/v1/mode` 从未被调用，即旧 Runtime 在拒绝、挂起
   the instance`）与旧切换被接受后心跳阻止写入共享模式
   （`stops a superseded attempt from writing shared mode after its switch`），并断言接管者
   的 `organization_id` 未被改动。
+- 续期与清理对同一条记录互斥：续期是带 TTL 下限的条件更新，过期占用无法再续期；清理在
+  `FOR UPDATE` 下重读记录，并用读到的 token 与时间戳作为清除条件。确定性用例
+  `cannot renew an expired claim and never clears a renewed one`（过期续期失败、清理与
+  等待中的续期互斥、活跃占用拒绝清理）与
+  `pauses a restore cleanup while the old attempt renews and refuses that renewal`（清理
+  持锁期间旧请求续期被拒、未写共享模式、未再切换实例，恢复后组织只有一个共享目标）。
 
 ## 未验证项与限制
 

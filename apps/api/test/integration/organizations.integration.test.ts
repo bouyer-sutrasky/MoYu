@@ -33,6 +33,7 @@ import { buildApp } from '../../src/app';
 import { hashSecret, randomToken } from '../../src/auth/crypto';
 import { sessionCookieName } from '../../src/auth/cookies';
 import { loadConfig } from '../../src/config';
+import { releaseExpiredBindingClaim, renewBindingClaim } from '../../src/domain/shared-binding';
 import { appendEvent } from '../../src/events/append';
 import { createTestDatabase, type TestDatabase } from './helpers';
 
@@ -41,6 +42,7 @@ interface Harness {
   database: Database;
   organizationId: string;
   repositoryId: string;
+  claimTtlMs: number;
   socksByLogin: Map<string, string>;
   cookiesByLogin: Map<string, string>;
   idsByLogin: Map<string, string>;
@@ -295,6 +297,7 @@ beforeAll(async () => {
     database,
     organizationId: seeded.organization.id,
     repositoryId: repository.id,
+    claimTtlMs: config.sharedBindingClaimTtlMs,
     socksByLogin: socks,
     cookiesByLogin: cookies,
     idsByLogin: ids,
@@ -1001,6 +1004,201 @@ describe('organisation workspace, binding and private-data isolation', () => {
       supervisorSwitchHoldNextOnly = false;
       supervisorSwitchHoldUsed = false;
       await removeBoundTestRepository(repository!.id);
+    }
+  });
+
+  it('cannot renew an expired claim and never clears a renewed one', async () => {
+    const adminId = harness.idsByLogin.get('sutrasky')!;
+    const token = randomUUID();
+    const [repository] = await harness.database
+      .insert(repositories)
+      .values({
+        ownerId: adminId,
+        pendingOrganizationId: harness.organizationId,
+        pendingBindingToken: token,
+        pendingBindingStartedAt: new Date(),
+        fullName: 'acme/claim-probe',
+        githubRepositoryId: 912,
+        defaultBranch: 'main',
+        status: 'active',
+      })
+      .returning();
+    try {
+      // A live claim can renew.
+      expect(
+        await renewBindingClaim(harness.database, repository!.id, token, harness.claimTtlMs),
+      ).toBe(true);
+      // Once it expired, renewal is refused: a stalled request cannot come back.
+      await harness.database
+        .update(repositories)
+        .set({ pendingBindingStartedAt: new Date(Date.now() - harness.claimTtlMs - 60_000) })
+        .where(eq(repositories.id, repository!.id));
+      expect(
+        await renewBindingClaim(harness.database, repository!.id, token, harness.claimTtlMs),
+      ).toBe(false);
+
+      // The cleanup holds the row while a renewal is already waiting, so the
+      // two operations are mutually exclusive for this row.
+      let renewal: Promise<boolean> | undefined;
+      await harness.database.transaction(async (transaction) => {
+        const [observed] = await transaction
+          .select({ token: repositories.pendingBindingToken })
+          .from(repositories)
+          .where(eq(repositories.id, repository!.id))
+          .for('update');
+        renewal = renewBindingClaim(
+          harness.database,
+          repository!.id,
+          observed!.token!,
+          harness.claimTtlMs,
+        );
+        const [cleared] = await transaction
+          .update(repositories)
+          .set({
+            pendingOrganizationId: null,
+            pendingBindingToken: null,
+            pendingBindingStartedAt: null,
+          })
+          .where(eq(repositories.id, repository!.id))
+          .returning({ id: repositories.id });
+        expect(cleared).toBeDefined();
+      });
+      expect(await renewal!).toBe(false);
+      const [clearedRow] = await harness.database
+        .select()
+        .from(repositories)
+        .where(eq(repositories.id, repository!.id));
+      expect(clearedRow?.pendingBindingToken).toBeNull();
+
+      // A live claim is never cleaned up: the cleanup refuses instead.
+      await harness.database
+        .update(repositories)
+        .set({
+          pendingOrganizationId: harness.organizationId,
+          pendingBindingToken: token,
+          pendingBindingStartedAt: new Date(),
+        })
+        .where(eq(repositories.id, repository!.id));
+      const occupied = await harness.database.transaction((transaction) =>
+        releaseExpiredBindingClaim(
+          transaction,
+          repository!.id,
+          harness.organizationId,
+          harness.claimTtlMs,
+        ),
+      );
+      expect(occupied).toEqual({ released: false, occupiedBy: 'acme/claim-probe' });
+      const [liveRow] = await harness.database
+        .select()
+        .from(repositories)
+        .where(eq(repositories.id, repository!.id));
+      expect(liveRow?.pendingBindingToken).toBe(token);
+    } finally {
+      await removeBoundTestRepository(repository!.id);
+    }
+  });
+
+  it('pauses a restore cleanup while the old attempt renews and refuses that renewal', async () => {
+    process.env.TEST_BRIDGE_TOKEN = 'repository-specific-token-0123456789';
+    const liveBridge = `http://127.0.0.1:${(modeBridge.address() as { port: number }).port}`;
+    const adminId = harness.idsByLogin.get('sutrasky')!;
+    const [oldTarget] = await harness.database
+      .insert(repositories)
+      .values({
+        ownerId: adminId,
+        organizationId: harness.organizationId,
+        fullName: 'acme/old-shared',
+        githubRepositoryId: 908,
+        defaultBranch: 'main',
+        status: 'sleeping',
+        deletionState: 'removed',
+        removedAt: new Date(),
+      })
+      .returning();
+    const [pendingTarget] = await harness.database
+      .insert(repositories)
+      .values({
+        ownerId: adminId,
+        fullName: 'acme/dup-binding',
+        githubRepositoryId: 909,
+        defaultBranch: 'main',
+        status: 'active',
+        bridgeUrl: liveBridge,
+        bridgeCredentialRef: 'TEST_BRIDGE_TOKEN',
+      })
+      .returning();
+    let releaseSwitch!: () => void;
+    supervisorSwitchHold = new Promise<void>((resolve) => {
+      releaseSwitch = resolve;
+    });
+    supervisorSwitchHoldNextOnly = true;
+    supervisorSwitchHoldUsed = false;
+    modeCalls = [];
+    supervisorCalls = [];
+    try {
+      // The old attempt claims the marker and waits at its instance switch.
+      const first = bind('sutrasky', 'acme/dup-binding');
+      await waitForPendingClaim(pendingTarget!.id);
+      await harness.database
+        .update(repositories)
+        .set({ pendingBindingStartedAt: new Date(Date.now() - harness.claimTtlMs - 60_000) })
+        .where(eq(repositories.id, pendingTarget!.id));
+
+      // Hold the pending row: the restore reads the expired candidate, then
+      // pauses before it can clear anything. The old request is released at the
+      // same moment, so its renewal queues behind that lock.
+      const lock = harness.database.transaction(async (transaction) => {
+        await transaction
+          .select({ id: repositories.id })
+          .from(repositories)
+          .where(eq(repositories.id, pendingTarget!.id))
+          .for('update');
+        await new Promise((resolve) => setTimeout(resolve, 300));
+      });
+      const restore = harness.app.inject({
+        method: 'POST',
+        url: '/api/v1/repositories',
+        headers: { cookie: harness.cookiesByLogin.get('sutrasky')! },
+        payload: { fullName: 'acme/old-shared' },
+      });
+      await new Promise((resolve) => setTimeout(resolve, 150));
+      releaseSwitch();
+      const stale = await first;
+      expect(stale.statusCode).toBe(409);
+      expect(stale.json().error.message).toContain('未写入共享模式');
+      await lock;
+      const restored = await restore;
+      expect(restored.statusCode).toBe(201);
+
+      // The superseded attempt never wrote shared mode, and the organisation
+      // ends with exactly the restored repository.
+      expect(modeCalls).toHaveLength(0);
+      expect(supervisorCalls.filter((call) => call.endsWith('/github/switch'))).toHaveLength(1);
+      const [pendingRow] = await harness.database
+        .select()
+        .from(repositories)
+        .where(eq(repositories.id, pendingTarget!.id));
+      expect(pendingRow?.pendingOrganizationId).toBeNull();
+      expect(pendingRow?.pendingBindingToken).toBeNull();
+      const targets = await harness.database
+        .select({ id: repositories.id, fullName: repositories.fullName })
+        .from(repositories)
+        .where(
+          and(
+            or(
+              eq(repositories.organizationId, harness.organizationId),
+              eq(repositories.pendingOrganizationId, harness.organizationId),
+            ),
+            sql`${repositories.deletionState} <> 'removed'`,
+          ),
+        );
+      expect(targets).toEqual([{ id: oldTarget!.id, fullName: 'acme/old-shared' }]);
+    } finally {
+      supervisorSwitchHold = null;
+      supervisorSwitchHoldNextOnly = false;
+      supervisorSwitchHoldUsed = false;
+      await removeBoundTestRepository(pendingTarget!.id);
+      await removeBoundTestRepository(oldTarget!.id);
     }
   });
 

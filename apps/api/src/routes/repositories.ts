@@ -41,6 +41,7 @@ import {
   sleepRepository,
   wakeRepository,
 } from '../domain/instances';
+import { releaseExpiredBindingClaim } from '../domain/shared-binding';
 import { listGithubRepositories, requireWritableGithubRepository } from '../github/repositories';
 import { ApiProblem } from '../lib/errors';
 import { parseInput, sendData } from '../lib/http';
@@ -207,8 +208,6 @@ export function registerRepositoryRoutes(
                 id: repositories.id,
                 fullName: repositories.fullName,
                 organizationId: repositories.organizationId,
-                pendingBindingToken: repositories.pendingBindingToken,
-                pendingBindingStartedAt: repositories.pendingBindingStartedAt,
               })
               .from(repositories)
               .where(
@@ -221,32 +220,25 @@ export function registerRepositoryRoutes(
                   ne(repositories.deletionState, 'removed'),
                 ),
               );
-            const now = new Date();
-            const otherTarget = candidates.find(
-              (candidate) =>
-                candidate.organizationId === targetOrganizationId ||
-                (candidate.pendingBindingToken !== null &&
-                  candidate.pendingBindingStartedAt !== null &&
-                  now.getTime() - candidate.pendingBindingStartedAt.getTime() <
-                    config.sharedBindingClaimTtlMs),
-            );
-            if (otherTarget) {
-              throw ApiProblem.conflict(
-                `该组织当前已绑定共享仓库 ${otherTarget.fullName}（或正在绑定）；恢复 ${current.fullName} 会出现第二个共享目标，请先解绑或改为个人仓库`,
+            for (const candidate of candidates) {
+              if (candidate.organizationId === targetOrganizationId) {
+                throw ApiProblem.conflict(
+                  `该组织当前已绑定共享仓库 ${candidate.fullName}；恢复 ${current.fullName} 会出现第二个共享目标，请先解绑或改为个人仓库`,
+                );
+              }
+              // Locks the row and refuses a live claim, including one renewed
+              // after the query above; releases only an expired marker.
+              const release = await releaseExpiredBindingClaim(
+                transaction,
+                candidate.id,
+                targetOrganizationId,
+                config.sharedBindingClaimTtlMs,
               );
-            }
-            for (const stale of candidates) {
-              // A confirmed target was already rejected above, so every
-              // remaining row is a dead pending marker.
-              await transaction
-                .update(repositories)
-                .set({
-                  pendingOrganizationId: null,
-                  pendingBindingToken: null,
-                  pendingBindingStartedAt: null,
-                  updatedAt: now,
-                })
-                .where(eq(repositories.id, stale.id));
+              if (!release.released) {
+                throw ApiProblem.conflict(
+                  `该组织当前已绑定共享仓库 ${release.occupiedBy}（或正在绑定）；恢复 ${current.fullName} 会出现第二个共享目标，请先解绑或改为个人仓库`,
+                );
+              }
             }
           }
           if (repositoryHistoryExpired(current)) {

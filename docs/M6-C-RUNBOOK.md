@@ -135,6 +135,13 @@ replacement; the stale marker is cleared under the organisation lock. An
 unexpired marker still blocks a second target. The same liveness rule is applied
 by the removed-repository restore path.
 
+Renewal and cleanup are mutually exclusive per row. A renewal is a conditional
+`UPDATE` that also requires the claim to still be inside its TTL, so an expired
+claim can never be renewed back to life. The cleanup re-reads the row with
+`FOR UPDATE` and clears it with a predicate on the observed token and start
+timestamp; a row that changed in between is re-evaluated instead of cleared. A
+cleanup that finds a live claim refuses the restore/bind instead of releasing it.
+
 Reverse migration `0041` drops `pending_organization_id`; a database still
 holding a pending marker has an unfinished binding, so check it before rolling
 back.
