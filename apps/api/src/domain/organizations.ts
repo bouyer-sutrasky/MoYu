@@ -454,8 +454,12 @@ export async function bindOrganizationRepository(
           .where(eq(organizations.id, organizationId))
           .for('update');
         if (!lockedOrganization) throw ApiProblem.notFound('Organisation not found');
-        const [otherTarget] = await transaction
-          .select({ fullName: repositories.fullName })
+        const otherTargets = await transaction
+          .select({
+            id: repositories.id,
+            fullName: repositories.fullName,
+            organizationId: repositories.organizationId,
+          })
           .from(repositories)
           .where(
             and(
@@ -466,12 +470,27 @@ export async function bindOrganizationRepository(
               ne(repositories.id, repositoryId),
               sql`${repositories.deletionState} <> 'removed'`,
             ),
-          )
-          .limit(1);
-        if (otherTarget) {
-          throw ApiProblem.conflict(
-            `该组织已有共享仓库 ${otherTarget.fullName}，本次绑定取消；成员访问保持关闭`,
           );
+        for (const otherTarget of otherTargets) {
+          if (otherTarget.organizationId === organizationId) {
+            throw ApiProblem.conflict(
+              `该组织已有共享仓库 ${otherTarget.fullName}，本次绑定取消；成员访问保持关闭`,
+            );
+          }
+          // A stale or incomplete marker (for example one upgraded from 0041
+          // without a token) is released here instead of blocking the
+          // confirmation of the binding that already switched the instance.
+          const release = await releaseExpiredBindingClaim(
+            transaction,
+            otherTarget.id,
+            organizationId,
+            config.sharedBindingClaimTtlMs,
+          );
+          if (!release.released) {
+            throw ApiProblem.conflict(
+              `该组织已有进行中的共享仓库绑定 ${release.occupiedBy}，本次绑定取消；成员访问保持关闭`,
+            );
+          }
         }
         const [confirmed] = await transaction
           .update(repositories)

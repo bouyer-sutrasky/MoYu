@@ -89,7 +89,7 @@ pnpm --filter @moyu/supervisor exec vitest run test/git-cache.test.ts test/provi
                                             通过（26 个测试）
 pnpm --filter @moyu/supervisor exec vitest run test/shared-switch.test.ts
                                             通过（真实 socket 连通性预检）
-pnpm test:integration                       通过（db 81、api 306、dispatcher 134、
+pnpm test:integration                       通过（db 81、api 309、dispatcher 134、
                                             supervisor 4；1 个既有 skip）
 ```
 
@@ -135,12 +135,20 @@ bridge 的 `/bridge/v1/mode` 从未被调用，即旧 Runtime 在拒绝、挂起
   the instance`）与旧切换被接受后心跳阻止写入共享模式
   （`stops a superseded attempt from writing shared mode after its switch`），并断言接管者
   的 `organization_id` 未被改动。
-- 续期与清理对同一条记录互斥：续期是带 TTL 下限的条件更新，过期占用无法再续期；清理在
-  `FOR UPDATE` 下重读记录，并用读到的 token 与时间戳作为清除条件。确定性用例
+- 续期与清理对同一条记录互斥：续期先取仓库行锁、再用数据库语句时间判断 TTL，因此排队等锁
+  期间过期的续期不会用等待前的时间成功；清理在 `FOR UPDATE` 下重读记录，并用读到的 token
+  与时间戳作为清除条件。确定性用例
   `cannot renew an expired claim and never clears a renewed one`（过期续期失败、清理与
-  等待中的续期互斥、活跃占用拒绝清理）与
+  等待中的续期互斥、活跃占用拒绝清理）、
+  `fails a renewal that waited past the claim deadline`（显式行锁屏障：有效期内发起续期，
+  等锁期间过期，释放后返回 false）与
   `pauses a restore cleanup while the old attempt renews and refuses that renewal`（清理
   持锁期间旧请求续期被拒、未写共享模式、未再切换实例，恢复后组织只有一个共享目标）。
+- 升级遗留的不完整占用（`0041` 有 `pending_organization_id`、`0042` 的 token/时间戳为空）
+  会被真正清空而不是「已释放但仍占用」；最终确认也按同一规则处理。用例
+  `releases an incomplete pending occupancy left by the 0041 upgrade`：替代仓库完成确认，
+  旧占用三列为空，组织只剩一个目标；`refuses the switch when the first renewal is already
+  expired` 用触发器让认领即过期，断言旧请求不再发出 `github/switch` 或 `/bridge/v1/mode`。
 
 ## 未验证项与限制
 

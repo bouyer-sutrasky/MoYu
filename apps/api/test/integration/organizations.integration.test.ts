@@ -1202,6 +1202,194 @@ describe('organisation workspace, binding and private-data isolation', () => {
     }
   });
 
+  it('fails a renewal that waited past the claim deadline', async () => {
+    const adminId = harness.idsByLogin.get('sutrasky')!;
+    const token = randomUUID();
+    const [repository] = await harness.database
+      .insert(repositories)
+      .values({
+        ownerId: adminId,
+        pendingOrganizationId: harness.organizationId,
+        pendingBindingToken: token,
+        // Still inside the TTL when the renewal starts, but it expires while
+        // the renewal waits for the row lock below.
+        pendingBindingStartedAt: new Date(Date.now() - harness.claimTtlMs + 500),
+        fullName: 'acme/claim-probe',
+        githubRepositoryId: 912,
+        defaultBranch: 'main',
+        status: 'active',
+      })
+      .returning();
+    let releaseHolder!: () => void;
+    const barrier = new Promise<void>((resolve) => {
+      releaseHolder = resolve;
+    });
+    try {
+      const holder = harness.database.transaction(async (transaction) => {
+        await transaction
+          .select({ id: repositories.id })
+          .from(repositories)
+          .where(eq(repositories.id, repository!.id))
+          .for('update');
+        await barrier;
+      });
+      // Starts inside the TTL and blocks on the row lock.
+      const renewal = renewBindingClaim(
+        harness.database,
+        repository!.id,
+        token,
+        harness.claimTtlMs,
+      );
+      await new Promise((resolve) => setTimeout(resolve, 800));
+      releaseHolder();
+      await holder;
+      // The database evaluates the deadline after acquiring the lock, so the
+      // stale timestamp from before the wait cannot renew an expired claim.
+      expect(await renewal).toBe(false);
+      const [row] = await harness.database
+        .select()
+        .from(repositories)
+        .where(eq(repositories.id, repository!.id));
+      expect(row?.pendingBindingToken).toBe(token);
+    } finally {
+      await removeBoundTestRepository(repository!.id);
+    }
+  });
+
+  it('refuses the switch when the first renewal is already expired', async () => {
+    process.env.TEST_BRIDGE_TOKEN = 'repository-specific-token-0123456789';
+    const liveBridge = `http://127.0.0.1:${(modeBridge.address() as { port: number }).port}`;
+    const adminId = harness.idsByLogin.get('sutrasky')!;
+    const [repository] = await harness.database
+      .insert(repositories)
+      .values({
+        ownerId: adminId,
+        fullName: 'acme/dup-binding',
+        githubRepositoryId: 909,
+        defaultBranch: 'main',
+        status: 'active',
+        bridgeUrl: liveBridge,
+        bridgeCredentialRef: 'TEST_BRIDGE_TOKEN',
+      })
+      .returning();
+    // Model a claim that is already expired when the request reaches its
+    // pre-switch renewal, so the request must stop before touching the Runtime.
+    await harness.database.execute(
+      sql.raw(`
+        CREATE OR REPLACE FUNCTION moyu_test_expire_pending_claim() RETURNS trigger AS $$
+        BEGIN
+          IF NEW.id = '${repository!.id}'::uuid
+             AND NEW.pending_binding_token IS NOT NULL
+             AND OLD.pending_binding_token IS DISTINCT FROM NEW.pending_binding_token THEN
+            NEW.pending_binding_started_at := statement_timestamp() - interval '1 hour';
+          END IF;
+          RETURN NEW;
+        END;
+        $$ LANGUAGE plpgsql;
+      `),
+    );
+    await harness.database.execute(
+      sql.raw(
+        'CREATE TRIGGER moyu_test_expire_pending_claim BEFORE UPDATE ON repositories FOR EACH ROW EXECUTE FUNCTION moyu_test_expire_pending_claim()',
+      ),
+    );
+    supervisorCalls = [];
+    modeCalls = [];
+    try {
+      const response = await bind('sutrasky', 'acme/dup-binding');
+      expect(response.statusCode).toBe(409);
+      expect(response.json().error.message).toContain('未切换实例');
+      // The request stopped at its renewal: no instance switch, no shared mode.
+      expect(supervisorCalls.filter((call) => call.endsWith('/github/switch'))).toHaveLength(0);
+      expect(modeCalls).toHaveLength(0);
+      const [row] = await harness.database
+        .select()
+        .from(repositories)
+        .where(eq(repositories.id, repository!.id));
+      expect(row?.organizationId).toBeNull();
+      expect(row?.pendingOrganizationId).toBeNull();
+      expect(row?.pendingBindingToken).toBeNull();
+    } finally {
+      await harness.database.execute(
+        sql.raw('DROP TRIGGER IF EXISTS moyu_test_expire_pending_claim ON repositories'),
+      );
+      await harness.database.execute(
+        sql.raw('DROP FUNCTION IF EXISTS moyu_test_expire_pending_claim()'),
+      );
+      await removeBoundTestRepository(repository!.id);
+    }
+  });
+
+  it('releases an incomplete pending occupancy left by the 0041 upgrade', async () => {
+    process.env.TEST_BRIDGE_TOKEN = 'repository-specific-token-0123456789';
+    const liveBridge = `http://127.0.0.1:${(modeBridge.address() as { port: number }).port}`;
+    const adminId = harness.idsByLogin.get('sutrasky')!;
+    // 0042 added the token columns; a row that was already pending under 0041
+    // has the organisation marker but neither a token nor a start time.
+    const [legacy] = await harness.database
+      .insert(repositories)
+      .values({
+        ownerId: adminId,
+        pendingOrganizationId: harness.organizationId,
+        pendingBindingToken: null,
+        pendingBindingStartedAt: null,
+        fullName: 'acme/stuck-binding',
+        githubRepositoryId: 911,
+        defaultBranch: 'main',
+        status: 'active',
+      })
+      .returning();
+    const [replacement] = await harness.database
+      .insert(repositories)
+      .values({
+        ownerId: adminId,
+        fullName: 'acme/dup-binding',
+        githubRepositoryId: 909,
+        defaultBranch: 'main',
+        status: 'active',
+        bridgeUrl: liveBridge,
+        bridgeCredentialRef: 'TEST_BRIDGE_TOKEN',
+      })
+      .returning();
+    supervisorCalls = [];
+    modeCalls = [];
+    try {
+      const bound = await bind('sutrasky', 'acme/dup-binding');
+      expect(bound.statusCode).toBe(200);
+
+      const [legacyRow] = await harness.database
+        .select()
+        .from(repositories)
+        .where(eq(repositories.id, legacy!.id));
+      expect(legacyRow?.pendingOrganizationId).toBeNull();
+      expect(legacyRow?.pendingBindingToken).toBeNull();
+      expect(legacyRow?.pendingBindingStartedAt).toBeNull();
+      const [replacementRow] = await harness.database
+        .select()
+        .from(repositories)
+        .where(eq(repositories.id, replacement!.id));
+      expect(replacementRow?.organizationId).toBe(harness.organizationId);
+      expect(replacementRow?.pendingOrganizationId).toBeNull();
+      expect(supervisorCalls.filter((call) => call.endsWith('/github/switch'))).toHaveLength(1);
+      const targets = await harness.database
+        .select({ id: repositories.id, fullName: repositories.fullName })
+        .from(repositories)
+        .where(
+          and(
+            or(
+              eq(repositories.organizationId, harness.organizationId),
+              eq(repositories.pendingOrganizationId, harness.organizationId),
+            ),
+            sql`${repositories.deletionState} <> 'removed'`,
+          ),
+        );
+      expect(targets).toEqual([{ id: replacement!.id, fullName: 'acme/dup-binding' }]);
+    } finally {
+      await removeBoundTestRepository(legacy!.id);
+      await removeBoundTestRepository(replacement!.id);
+    }
+  });
+
   it('requires an unlocked administrator and a GitHub organisation to bind', async () => {
     // The repository carries its own credential; the global BRIDGE_TOKEN differs.
     process.env.TEST_BRIDGE_TOKEN = 'repository-specific-token-0123456789';

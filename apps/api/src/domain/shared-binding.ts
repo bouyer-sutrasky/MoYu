@@ -1,4 +1,4 @@
-import { and, eq, gt } from 'drizzle-orm';
+import { and, eq, isNull, sql } from 'drizzle-orm';
 
 import { repositories, type Database, type DatabaseTransaction } from '@moyu/db';
 
@@ -33,11 +33,12 @@ export function pendingBindingIsLive(
 /**
  * Proves this request still owns the binding and restarts the takeover window.
  *
- * The update is conditional on the claim still being inside its TTL, so an
- * expired claim can never be renewed back to life. The `UPDATE` takes the same
- * row lock as the expired-claim cleanup, which makes the two mutually exclusive
- * for one row: whichever runs first decides, and the other observes its result.
- * Returns false when this request no longer owns a live claim.
+ * The row lock is taken first, so a renewal that queued behind a cleanup is
+ * decided after that cleanup committed. The deadline is then evaluated by the
+ * database with `statement_timestamp()` of the update statement — which runs
+ * after the lock was acquired — so a renewal that waited past the TTL cannot
+ * succeed using the time from before the wait. Returns false when this request
+ * no longer owns a live claim.
  */
 export async function renewBindingClaim(
   database: Database,
@@ -45,19 +46,26 @@ export async function renewBindingClaim(
   token: string,
   ttlMs: number,
 ): Promise<boolean> {
-  const now = new Date();
-  const [renewed] = await database
-    .update(repositories)
-    .set({ pendingBindingStartedAt: now })
-    .where(
-      and(
-        eq(repositories.id, repositoryId),
-        eq(repositories.pendingBindingToken, token),
-        gt(repositories.pendingBindingStartedAt, new Date(now.getTime() - ttlMs)),
-      ),
-    )
-    .returning({ id: repositories.id });
-  return Boolean(renewed);
+  return database.transaction(async (transaction) => {
+    const [observed] = await transaction
+      .select({ token: repositories.pendingBindingToken })
+      .from(repositories)
+      .where(eq(repositories.id, repositoryId))
+      .for('update');
+    if (observed?.token !== token) return false;
+    const [renewed] = await transaction
+      .update(repositories)
+      .set({ pendingBindingStartedAt: sql`statement_timestamp()` })
+      .where(
+        and(
+          eq(repositories.id, repositoryId),
+          eq(repositories.pendingBindingToken, token),
+          sql`${repositories.pendingBindingStartedAt} > statement_timestamp() - (${ttlMs} * interval '1 millisecond')`,
+        ),
+      )
+      .returning({ id: repositories.id });
+    return Boolean(renewed);
+  });
 }
 
 /**
@@ -90,21 +98,20 @@ export async function releaseExpiredBindingClaim(
         pendingBindingStartedAt: repositories.pendingBindingStartedAt,
       })
       .from(repositories)
-      .where(
-        and(
-          eq(repositories.id, repositoryId),
-          eq(repositories.pendingOrganizationId, organizationId),
-        ),
-      )
+      .where(eq(repositories.id, repositoryId))
       .for('update');
-    if (!observed) return { released: true };
-    if (pendingBindingIsLive(observed, ttlMs)) {
-      return { released: false, occupiedBy: observed.fullName };
-    }
-    if (observed.pendingBindingToken === null || observed.pendingBindingStartedAt === null) {
+    if (!observed || observed.pendingOrganizationId !== organizationId) {
       return { released: true };
     }
-    // `FOR UPDATE` above already excludes a concurrent renewal, but keep the
+    // A row upgraded from 0041 may carry an organisation marker without a token
+    // or start time. It cannot be a live attempt, so it is cleared rather than
+    // reported as released while still blocking later binds and confirmations.
+    const complete =
+      observed.pendingBindingToken !== null && observed.pendingBindingStartedAt !== null;
+    if (complete && pendingBindingIsLive(observed, ttlMs)) {
+      return { released: false, occupiedBy: observed.fullName };
+    }
+    // The `FOR UPDATE` above already excludes a concurrent renewal, but keep the
     // observed values in the predicate: if anything still changed the row, the
     // update affects nothing and the condition is re-evaluated from fresh data.
     const [cleared] = await transaction
@@ -119,8 +126,12 @@ export async function releaseExpiredBindingClaim(
         and(
           eq(repositories.id, repositoryId),
           eq(repositories.pendingOrganizationId, organizationId),
-          eq(repositories.pendingBindingToken, observed.pendingBindingToken),
-          eq(repositories.pendingBindingStartedAt, observed.pendingBindingStartedAt),
+          observed.pendingBindingToken === null
+            ? isNull(repositories.pendingBindingToken)
+            : eq(repositories.pendingBindingToken, observed.pendingBindingToken),
+          observed.pendingBindingStartedAt === null
+            ? isNull(repositories.pendingBindingStartedAt)
+            : eq(repositories.pendingBindingStartedAt, observed.pendingBindingStartedAt),
         ),
       )
       .returning({ id: repositories.id });
