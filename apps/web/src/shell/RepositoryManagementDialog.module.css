@@ -20,7 +20,7 @@
   justify-content: space-between;
   gap: 16px;
   padding: 12px 14px;
-  border: 1px solid var(--dsw-alias-border-secondary, rgb(0 0 0 / 12%));
+  border: 1px solid var(--dsw-alias-border-l2);
   border-radius: 10px;
 }
 
@@ -78,7 +78,7 @@
   flex: none;
   padding: 7px 12px;
   border-radius: 8px;
-  border: 1px solid var(--dsw-alias-border-secondary, rgb(0 0 0 / 12%));
+  border: 1px solid var(--dsw-alias-border-l2);
   background: transparent;
   color: var(--dsw-alias-label-primary);
   cursor: pointer;

@@ -143,8 +143,8 @@
 }
 
 .categoryTag[data-category='review'] {
-  background: color-mix(in srgb, var(--dsw-alias-state-warning-primary, #b7791f) 14%, transparent);
-  color: var(--dsw-alias-state-warning-primary, #b7791f);
+  background: color-mix(in srgb, var(--dsw-alias-state-warn-primary) 14%, transparent);
+  color: var(--dsw-alias-state-warn-primary);
 }
 
 .categoryTag[data-category='completed'] {

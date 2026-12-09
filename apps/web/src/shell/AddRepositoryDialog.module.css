@@ -104,8 +104,8 @@
   margin: 0;
   padding: 8px 10px;
   border-radius: var(--dsw-radius-sm);
-  background: var(--dsw-alias-bg-error, rgba(190, 50, 50, 0.12));
-  color: var(--dsw-alias-label-error, #b42318);
+  background: color-mix(in srgb, var(--dsw-alias-state-error-primary) 10%, transparent);
+  color: var(--dsw-alias-state-error-primary);
   font: var(--dsw-font-xs-13);
 }
 
