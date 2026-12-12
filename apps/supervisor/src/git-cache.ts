@@ -20,6 +20,7 @@
 import { spawn as defaultSpawn, type ChildProcess, type SpawnOptions } from 'node:child_process';
 import { readdirSync, renameSync, rmSync } from 'node:fs';
 import { dirname, join } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 
 import type { SupervisorConfig } from './config';
 import type { SupervisorLogger } from './logger';
@@ -66,7 +67,63 @@ export function githubHttpsUrl(fullName: string): string {
   return `https://github.com/${fullName}.git`;
 }
 
-interface GitCacheOptions {
+export const GIT_HTTP_TRANSPORT_ARGS = [
+  '-c',
+  'http.version=HTTP/1.1',
+  '-c',
+  'http.lowSpeedLimit=1000',
+  '-c',
+  'http.lowSpeedTime=30',
+] as const;
+
+// Also used as an extended regular expression by the POSIX prepare command.
+export const GIT_TRANSIENT_NETWORK_PATTERN =
+  'GnuTLS|TLS connection|gnutls_handshake|SSL_ERROR_SYSCALL|OpenSSL SSL_|HTTP/2|RPC failed|early EOF|Connection reset by peer|Connection timed out|Could not resolve host|Temporary failure in name resolution|Failed to connect|unexpected disconnect|curl (18|28|35|52|55|56|92)|proxy CONNECT|Network is unreachable';
+const transientGitNetworkError = new RegExp(GIT_TRANSIENT_NETWORK_PATTERN, 'i');
+
+export function isTransientGitNetworkError(stderr: string): boolean {
+  return transientGitNetworkError.test(stderr);
+}
+
+const proxyVariables = [
+  'HTTP_PROXY',
+  'HTTPS_PROXY',
+  'ALL_PROXY',
+  'http_proxy',
+  'https_proxy',
+  'all_proxy',
+];
+const networkVariables = [
+  ...proxyVariables,
+  'NO_PROXY',
+  'no_proxy',
+  'SSL_CERT_FILE',
+  'SSL_CERT_DIR',
+  'GIT_SSL_CAINFO',
+  'GIT_SSL_CAPATH',
+];
+
+export function pickForwardedNetworkEnvironment(
+  source: NodeJS.ProcessEnv = process.env,
+): Record<string, string> {
+  const env: Record<string, string> = {};
+  for (const key of networkVariables) {
+    const value = source[key];
+    if (value) env[key] = value;
+  }
+  if (proxyVariables.some((key) => env[key])) {
+    const entries = `${env.NO_PROXY ?? ''},${env.no_proxy ?? ''},127.0.0.1,localhost,::1`
+      .split(',')
+      .map((entry) => entry.trim())
+      .filter(Boolean);
+    const bypass = [...new Set(entries)].join(',');
+    env.NO_PROXY = bypass;
+    env.no_proxy = bypass;
+  }
+  return env;
+}
+
+export interface RepositoryGitCacheOptions {
   /** Test seam: the remote a repository is cloned from. */
   remoteUrl?: (repository: RepositoryRow) => string;
   /** Test seam: overrides the wall clock used in the reported rows. */
@@ -75,6 +132,8 @@ interface GitCacheOptions {
   env?: Record<string, string>;
   /** Test seam: observes/stubs the process spawns used by one preparation. */
   spawn?: GitSpawn;
+  maxNetworkAttempts?: number;
+  retryDelayMs?: number;
 }
 
 /** The narrow spawn shape this module needs; `child_process.spawn` satisfies it. */
@@ -179,12 +238,8 @@ export function explainGitFailure(input: {
   ) {
     return `无法用专用账号的 SSH 凭据读取仓库（${phase}，权限或 known_hosts 未配置）；可从仓库面板重试。${raw ? ` Git 输出：${raw}` : ''}`;
   }
-  if (
-    /Could not resolve host|Connection timed out|Connection refused|Network is unreachable/i.test(
-      input.stderr,
-    )
-  ) {
-    return `仓库准备时网络不可达（${phase}）；可从仓库面板重试。${raw ? ` Git 输出：${raw}` : ''}`;
+  if (isTransientGitNetworkError(input.stderr) || /Connection refused/i.test(input.stderr)) {
+    return `连接 GitHub 失败（${phase}）；可从仓库面板重试。${raw ? ` Git 输出：${raw}` : ''}`;
   }
   if (/not found|does not appear to be a git repository|Repository not found/i.test(input.stderr)) {
     return `仓库地址不存在或专用账号无权访问（${phase}）；请检查仓库是否已被删除或转移。${raw ? ` Git 输出：${raw}` : ''}`;
@@ -270,7 +325,8 @@ async function runGit(input: RunGitInput, spawn: GitSpawn = defaultSpawn): Promi
       clearTimeout(timer);
       resolve({ code: null, signal: null, timedOut, stdout, stderr, spawnError: error.message });
     });
-    child.once('exit', (code, signal) => {
+    // Drain Git's stderr before classifying its failure for retry.
+    child.once('close', (code, signal) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
@@ -306,7 +362,7 @@ function baseEnvironment(): NodeJS.ProcessEnv {
   for (const [key, value] of Object.entries(process.env)) {
     if (value !== undefined && allowed.has(key)) result[key] = value;
   }
-  return result;
+  return { ...result, ...pickForwardedNetworkEnvironment() };
 }
 
 /**
@@ -333,7 +389,7 @@ export class RepositoryGitCache {
     private readonly config: SupervisorConfig,
     private readonly store: SupervisorStore,
     private readonly logger: SupervisorLogger,
-    private readonly options: GitCacheOptions = {},
+    private readonly options: RepositoryGitCacheOptions = {},
   ) {}
 
   private now(): Date {
@@ -509,6 +565,7 @@ export class RepositoryGitCache {
     const cache = this.cacheDir(profile);
     const remote = this.remoteUrl(repository);
     const startedAt = this.now();
+    const deadline = performance.now() + this.config.repoPrepareTimeoutMs;
     let progress: Progress = { phase: 'connecting', percent: null, detail: null };
     let lastWrite = 0;
     let lastPhase: GitPhase = 'connecting';
@@ -596,13 +653,20 @@ export class RepositoryGitCache {
       GIT_TERMINAL_PROMPT: '0',
       ...this.options.env,
     };
-    const run = (argv: string[]): Promise<GitRunResult> =>
-      runGit(
+    const prepareTimeout = (): GitPreparationError =>
+      new GitPreparationError(
+        'timeout',
+        explainGitFailure({ phase: progress.phase, timedOut: true, stderr: '' }),
+      );
+    const run = async (argv: string[]): Promise<GitRunResult> => {
+      const timeoutMs = Math.floor(deadline - performance.now());
+      if (timeoutMs <= 0) throw prepareTimeout();
+      const result = await runGit(
         {
           argv,
           cwd: this.config.worktreeRoot,
           env,
-          timeoutMs: this.config.repoPrepareTimeoutMs,
+          timeoutMs,
           ...(identity ? { identity } : {}),
           onLine: (line) => {
             const parsed = parseGitProgress(line, progress);
@@ -613,6 +677,9 @@ export class RepositoryGitCache {
         },
         this.options.spawn,
       );
+      if (result.timedOut) throw prepareTimeout();
+      return result;
+    };
 
     let partial: string | null = null;
     try {
@@ -629,15 +696,36 @@ export class RepositoryGitCache {
       // A mirror's fetch refspec maps every ref, so `git fetch` both updates an
       // existing copy and reports the same progress lines a clone does.
       if (existing) await this.ensureOrigin(target, remote, run);
-      const transfer = existing
-        ? await run(['-C', target, 'fetch', '--prune', '--progress', 'origin'])
-        : await run(['clone', '--mirror', '--progress', remote, target]);
-      if (transfer.timedOut || transfer.code !== 0) {
+      const argv = existing
+        ? [...GIT_HTTP_TRANSPORT_ARGS, '-C', target, 'fetch', '--prune', '--progress', 'origin']
+        : [...GIT_HTTP_TRANSPORT_ARGS, 'clone', '--mirror', '--progress', remote, target];
+      const maxAttempts = Math.max(1, Math.floor(this.options.maxNetworkAttempts ?? 3));
+      const retryDelayMs = Math.max(0, this.options.retryDelayMs ?? 1_000);
+      let transfer = await run(argv);
+      for (let attempt = 1; attempt < maxAttempts; attempt += 1) {
+        if (transfer.code === 0 || !isTransientGitNetworkError(transfer.stderr)) break;
+        const backoff = retryDelayMs * attempt;
+        if (partial) rmSync(partial, { recursive: true, force: true });
+        if (backoff >= deadline - performance.now()) break;
+        this.logger.warn(
+          {
+            event: 'supervisor.git_prepare_retry',
+            repository: repository.fullName,
+            profile,
+            attempt,
+            maxAttempts,
+          },
+          'retrying repository Git transfer after a network failure',
+        );
+        if (backoff > 0) await delay(backoff);
+        transfer = await run(argv);
+      }
+      if (transfer.code !== 0) {
         throw new GitPreparationError(
-          transfer.timedOut ? 'timeout' : 'git_failed',
+          'git_failed',
           explainGitFailure({
             phase: progress.phase,
-            timedOut: transfer.timedOut,
+            timedOut: false,
             stderr: transfer.stderr,
             ...(transfer.spawnError ? { spawnError: transfer.spawnError } : {}),
           }),
@@ -739,7 +827,7 @@ export class RepositoryGitCache {
         'git_failed',
         explainGitFailure({
           phase: 'connecting',
-          timedOut: add.timedOut,
+          timedOut: false,
           stderr: add.stderr,
           ...(add.spawnError ? { spawnError: add.spawnError } : {}),
         }),

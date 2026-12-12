@@ -7,30 +7,35 @@ import {
 } from 'node:child_process';
 import {
   chmodSync,
+  existsSync,
   mkdirSync,
   mkdtempSync,
+  readFileSync,
   readdirSync,
   rmSync,
   statSync,
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { delimiter, join } from 'node:path';
 
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import type { SupervisorConfig } from '../src/config';
 import {
-  explainGitFailure,
   GIT_CACHE_DIRECTORY,
+  GIT_HTTP_TRANSPORT_ARGS,
+  explainGitFailure,
+  githubHttpsUrl,
   parseGitProgress,
+  pickForwardedNetworkEnvironment,
   RepositoryGitCache,
 } from '../src/git-cache';
 import { buildInstancePrepareCommand } from '../src/manager';
-import { githubHttpsUrl } from '../src/git-cache';
 import type { InstanceRow, RepositoryRow, SupervisorStore } from '../src/store';
 
 const roots: string[] = [];
+const tlsError = 'GnuTLS recv error (-110): The TLS connection was non-properly terminated.';
 
 afterEach(() => {
   for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
@@ -257,8 +262,73 @@ describe('repository Git copy preparation', () => {
       // Regression: without this literal `git`, setpriv executes `clone` and
       // reports "failed to execute clone: No such file or directory".
       expect(call.args[separator + 1]).toBe('git');
+      if (call.args.includes('clone') || call.args.includes('fetch')) {
+        const start = separator + 2;
+        expect(call.args.slice(start, start + GIT_HTTP_TRANSPORT_ARGS.length)).toEqual(
+          GIT_HTTP_TRANSPORT_ARGS,
+        );
+      }
     }
   });
+
+  it.each([
+    { error: tlsError, retryDelayMs: 0, attempts: 2, state: 'ready' },
+    { error: tlsError, retryDelayMs: 0, attempts: 3, state: 'failed' },
+    { error: 'Repository not found', retryDelayMs: 0, attempts: 1, state: 'failed' },
+    { error: tlsError, retryDelayMs: 30_000, attempts: 1, state: 'failed' },
+  ] as const)(
+    'uses $attempts clone attempt(s) for "$error" with $retryDelayMs ms backoff',
+    async ({ error, retryDelayMs, attempts, state }) => {
+      const h = harness('');
+      const { origin, commit } = originRepository(h.root);
+      const warn = vi.spyOn(h.logger, 'warn');
+      const clones: { args: readonly string[]; hadPartial: boolean }[] = [];
+      const cache = new RepositoryGitCache(h.config, h.store, h.logger as never, {
+        remoteUrl: () => origin,
+        retryDelayMs,
+        spawn: (command, args, options) => {
+          if (args.includes('clone')) {
+            const partial = args.at(-1)!;
+            clones.push({ args, hadPartial: existsSync(partial) });
+            if (clones.length === 1 || state === 'failed') {
+              mkdirSync(partial);
+              writeFileSync(join(partial, 'incomplete'), 'partial copy');
+              return spawn(
+                process.execPath,
+                ['-e', 'console.error(process.argv[1]); process.exitCode = 128', error],
+                options,
+              );
+            }
+          }
+          return spawn(command, args, options);
+        },
+      });
+
+      await cache.begin(h.repositoryId);
+      await waitForRow(h.row, state);
+      expect(clones).toHaveLength(attempts);
+      for (const clone of clones) {
+        expect(clone.args.slice(0, GIT_HTTP_TRANSPORT_ARGS.length)).toEqual(
+          GIT_HTTP_TRANSPORT_ARGS,
+        );
+        expect(clone.hadPartial).toBe(false);
+      }
+      expect(warn).toHaveBeenCalledTimes(attempts - 1);
+      if (state === 'ready') {
+        expect(warn).toHaveBeenCalledWith(
+          expect.objectContaining({ event: 'supervisor.git_prepare_retry', attempt: 1 }),
+          expect.any(String),
+        );
+        expect(h.row.gitHead).toBe(commit);
+      } else {
+        expect(h.row.gitDetail).toContain(error);
+      }
+      expect(h.row.gitAttempts).toBe(1);
+      expect(readdirSync(join(h.worktreeRoot, 'p1'))).toEqual(
+        state === 'ready' ? [GIT_CACHE_DIRECTORY] : [],
+      );
+    },
+  );
 
   it('joins two concurrent preparations instead of starting a second clone', async () => {
     const h = harness('');
@@ -381,6 +451,15 @@ describe('repository Git copy preparation', () => {
 });
 
 describe('Git progress and failure explanation', () => {
+  it.each([tlsError, 'RPC failed; HTTP/2 stream closed', 'fatal: early EOF'])(
+    'explains a network failure and retains the Git diagnostic for "%s"',
+    (stderr) => {
+      const detail = explainGitFailure({ phase: 'connecting', timedOut: false, stderr });
+      expect(detail).toContain('连接 GitHub 失败（阶段 connecting）');
+      expect(detail).toContain(stderr);
+    },
+  );
+
   it('maps Git progress lines to phases and keeps an absent percentage absent', () => {
     const start = { phase: 'connecting' as const, percent: null, detail: null };
     expect(parseGitProgress('Receiving objects:  43% (430/1000), 1.2 MiB', start)).toMatchObject({
@@ -420,6 +499,44 @@ describe('Git progress and failure explanation', () => {
   });
 });
 
+describe('forwarded network environment', () => {
+  it('forwards proxy and CA settings and merges the bypass lists with loopback hosts', () => {
+    const network = {
+      HTTP_PROXY: 'http://proxy.example:8080',
+      HTTPS_PROXY: 'http://proxy.example:8443',
+      ALL_PROXY: 'socks5://proxy.example:1080',
+      http_proxy: 'http://proxy.example:8081',
+      https_proxy: 'http://proxy.example:8444',
+      all_proxy: 'socks5://proxy.example:1081',
+      SSL_CERT_FILE: '/etc/ca.pem',
+      SSL_CERT_DIR: '/etc/certs',
+      GIT_SSL_CAINFO: '/etc/git.pem',
+      GIT_SSL_CAPATH: '/etc/git-certs',
+    };
+    const bypass = 'internal.example,localhost,sibling.example,127.0.0.1,::1';
+    expect(
+      pickForwardedNetworkEnvironment({
+        ...network,
+        NO_PROXY: 'internal.example, localhost',
+        no_proxy: 'sibling.example,internal.example,,localhost',
+        SUPERVISOR_TOKEN: 'fixture-secret',
+      }),
+    ).toEqual({ ...network, NO_PROXY: bypass, no_proxy: bypass });
+    expect(pickForwardedNetworkEnvironment({ all_proxy: network.all_proxy })).toEqual({
+      all_proxy: network.all_proxy,
+      NO_PROXY: '127.0.0.1,localhost,::1',
+      no_proxy: '127.0.0.1,localhost,::1',
+    });
+  });
+
+  it('leaves bypass settings alone when no proxy is configured', () => {
+    expect(pickForwardedNetworkEnvironment({ HTTPS_PROXY: '', NO_PROXY: '' })).toEqual({});
+    expect(pickForwardedNetworkEnvironment({ no_proxy: 'internal.example' })).toEqual({
+      no_proxy: 'internal.example',
+    });
+  });
+});
+
 describe('the task prepare command built from the repository copy', () => {
   it('uses the bound repository HTTPS origin for shared worktrees', () => {
     const prepare = buildInstancePrepareCommand({
@@ -430,6 +547,7 @@ describe('the task prepare command built from the repository copy', () => {
       remoteUrl: githubHttpsUrl('acme/widgets'),
     });
     expect(prepare).toContain("REMOTE='https://github.com/acme/widgets.git'");
+    expect(prepare).toContain('-c http.version=HTTP/1.1');
   });
 
   function command(cacheDir: string, remote: string): string {
@@ -499,6 +617,79 @@ describe('the task prepare command built from the repository copy', () => {
     expect(git(destination, ['rev-parse', 'HEAD'])).toBe(next);
     expect(git(destination, ['rev-parse', '--abbrev-ref', 'HEAD'])).toBe('agent/fix-t2');
     expect(commit).not.toBe(next);
+  });
+
+  it.each([
+    { branch: 'main', error: tlsError, transient: true },
+    { branch: 'HEAD', error: tlsError, transient: true },
+    { branch: 'main', error: 'fatal: Authentication failed', transient: false },
+  ])('prepares a missing commit from $branch after "$error"', ({ branch, error, transient }) => {
+    const root = mkdtempSync(join(tmpdir(), 'moyu-prepare-retry-'));
+    roots.push(root);
+    const { origin, work } = originRepository(root);
+    const cache = join(root, 'cache.git');
+    execFileSync('git', ['clone', '--mirror', origin, cache]);
+    git(work, ['commit', '--allow-empty', '-m', 'frozen commit']);
+    git(work, ['push', '-q', 'origin', 'main']);
+    const commit = git(work, ['rev-parse', 'HEAD']);
+
+    const realGit = execFileSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).trim();
+    const bin = join(root, 'bin');
+    const fetchLog = join(root, 'fetch.log');
+    mkdirSync(bin);
+    writeFileSync(
+      join(bin, 'git'),
+      `#!/bin/sh
+case " $* " in
+  *" fetch --no-tags origin "*)
+    if [ "$GIT_TERMINAL_PROMPT" != 0 ]; then exit 99; fi
+    if [ ! -f "$TEST_FETCH_LOG" ]; then
+      printf '%s\\n' "$*" >> "$TEST_FETCH_LOG"
+      printf '%s\\n' "$TEST_FETCH_ERROR" >&2
+      exit 128
+    fi
+    printf '%s\\n' "$*" >> "$TEST_FETCH_LOG"
+    ;;
+esac
+exec "$TEST_REAL_GIT" "$@"
+`,
+      { mode: 0o755 },
+    );
+    const destination = join(root, 'task');
+    const result = spawnSync('sh', ['-c', command(cache, origin)], {
+      cwd: root,
+      encoding: 'utf8',
+      env: {
+        ...process.env,
+        PATH: `${bin}${delimiter}${process.env.PATH ?? ''}`,
+        TEST_REAL_GIT: realGit,
+        TEST_FETCH_LOG: fetchLog,
+        TEST_FETCH_ERROR: error,
+        DSH_SUPERAGENT_DIR: destination,
+        DSH_SUPERAGENT_NAME: 'fix-retry',
+        DSH_SUPERAGENT_WORKSPACE_BASE_COMMIT: commit,
+        DSH_SUPERAGENT_WORKSPACE_BASE_BRANCH: branch,
+        MOYU_GIT_FETCH_RETRY_DELAY_SECONDS: '0',
+      },
+    });
+
+    expect(result.status, result.stderr).toBe(transient ? 0 : 128);
+    const attempts = readFileSync(fetchLog, 'utf8').trim().split('\n');
+    const ref = branch === 'HEAD' ? commit : '+refs/heads/main:refs/remotes/origin/main';
+    expect(attempts).toHaveLength(transient ? 2 : 1);
+    for (const attempt of attempts) {
+      expect(attempt).toContain(
+        `${GIT_HTTP_TRANSPORT_ARGS.join(' ')} fetch --no-tags origin ${ref}`,
+      );
+    }
+    if (transient) {
+      expect(git(destination, ['rev-parse', 'HEAD'])).toBe(commit);
+      expect(result.stderr).not.toContain(error);
+    } else {
+      expect(result.stderr).toContain(error);
+      expect(existsSync(destination)).toBe(false);
+    }
+    expect(readdirSync(root).filter((name) => /\.preparing-|\.fetch-err$/.test(name))).toEqual([]);
   });
 
   it('refuses to run when the repository copy is not ready and leaves no task directory', () => {
