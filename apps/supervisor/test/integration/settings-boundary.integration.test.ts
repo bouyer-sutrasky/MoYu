@@ -6,11 +6,27 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 
 import { buildInstancePrepareCommand } from '../../src/manager';
 import { readDeployment } from '../../src/deployment-config';
-import { instanceIdentity } from '../../src/store';
+import { instanceIdentity, type RepositoryRow } from '../../src/store';
 import { buildSupervisorServer } from '../../src/server';
 
 const repositoryId = '00000000-0000-4000-8000-000000000001';
 const ownerId = '00000000-0000-4000-8000-000000000002';
+const organizationId = '00000000-0000-4000-8000-000000000003';
+const sharedRepositories = [
+  {
+    id: '00000000-0000-4000-8000-000000000004',
+    fullName: 'acme/shared',
+    organizationId,
+    pendingOrganizationId: null,
+  },
+  {
+    id: '00000000-0000-4000-8000-000000000005',
+    fullName: 'acme/pending',
+    organizationId: null,
+    pendingOrganizationId: organizationId,
+  },
+];
+const personalGithubCli = '/opt/moyu/bin/gh-agent';
 
 const PROFILE = `# test profile
 - id: dsh-superagent
@@ -53,10 +69,11 @@ describe('supervisor settings write boundary', () => {
       token: 'secret',
       dshHome: root,
       worktreeRoot: join(root, 'worktrees'),
-      githubCli: '/opt/moyu/bin/gh-agent',
+      githubCli: personalGithubCli,
       githubAllowedUsers: ['Bouyer12'],
       githubAccount: 'Bouyer12',
       githubCommitEmail: 'agent@example.invalid',
+      pinned: new Map([['acme/shared', { runtimeHome: join(root, 'pinned-home') }]]),
     };
     app = buildSupervisorServer({
       config: config as never,
@@ -67,17 +84,29 @@ describe('supervisor settings write boundary', () => {
         },
       } as never,
       store: {
-        getInstance: async () => instance,
-        getRepository: async () => ({
-          id: repositoryId,
-          ownerId,
-          fullName: instance.fullName,
-          defaultBranch: 'main',
-          bridgeUrl: null,
-          bridgeCredentialRef: null,
-          checkCommands: null,
-          status: 'active',
-        }),
+        getInstance: async (id: string) => {
+          const shared = sharedRepositories.find((repository) => repository.id === id);
+          return shared ? { ...instance, repositoryId: id, fullName: shared.fullName } : instance;
+        },
+        getRepository: async (id: string): Promise<RepositoryRow> => {
+          const shared = sharedRepositories.find((repository) => repository.id === id);
+          return {
+            id,
+            ownerId,
+            fullName: shared?.fullName ?? instance.fullName,
+            organizationId: shared?.organizationId ?? null,
+            pendingOrganizationId: shared?.pendingOrganizationId ?? null,
+            pendingBindingToken: null,
+            pendingBindingStartedAt: null,
+            defaultBranch: 'main',
+            bridgeUrl: null,
+            bridgeCredentialRef: null,
+            checkCommands: null,
+            status: 'active',
+            deletionState: 'none',
+          };
+        },
+        workspaceAllowedOwnerIds: async (repository: RepositoryRow) => [repository.ownerId],
       } as never,
       logger: { info: () => undefined, warn: () => undefined, error: () => undefined } as never,
     });
@@ -157,6 +186,50 @@ describe('supervisor settings write boundary', () => {
     // The fake port has no runtime; the important point is that validation did
     // not reject the request before the fixed panel call.
     expect(response.statusCode).toBe(503);
+  });
+
+  it.each(sharedRepositories)('enforces HTTPS and broker CLI for $fullName', async (row) => {
+    const id = instanceIdentity({ ...instance, repositoryId: row.id });
+    const directory = join(root, 'worktrees', 'p1');
+    const input = {
+      fullName: row.fullName,
+      githubAccount: 'Bouyer12',
+      githubCommitEmail: 'agent@example.invalid',
+      cacheDir: join(directory, '.repository.git'),
+    };
+    const save = (block: string, value: Record<string, unknown>) =>
+      app.inject({
+        method: 'PUT',
+        url: `/control/v1/instances/${row.id}/panel/settings/${block}`,
+        headers: auth,
+        payload: { value, revision: 1, expectedInstanceId: id },
+      });
+    const prepare = buildInstancePrepareCommand({
+      ...input,
+      remoteUrl: `https://github.com/${row.fullName}.git`,
+    });
+    const executor = { maxWorkers: 1, directory, prepare };
+    const runtimeHome = row.organizationId ? join(root, 'pinned-home') : join(root, 'homes', 'p1');
+    const github = { repository: row.fullName, cli: join(runtimeHome, 'bin', 'gh') };
+
+    expect((await save('executor', executor)).statusCode).toBe(503);
+    expect((await save('source:github', { config: github })).statusCode).toBe(503);
+
+    const ssh = await save('executor', {
+      ...executor,
+      prepare: buildInstancePrepareCommand(input),
+    });
+    expect(ssh.statusCode).toBe(422);
+    expect(ssh.json()).toMatchObject({
+      error: { code: 'managed_field' },
+      issues: [expect.objectContaining({ path: 'prepare' })],
+    });
+    const personal = await save('source:github', { config: { ...github, cli: personalGithubCli } });
+    expect(personal.statusCode).toBe(422);
+    expect(personal.json()).toMatchObject({
+      error: { code: 'managed_field' },
+      issues: [expect.objectContaining({ path: 'config.cli' })],
+    });
   });
 
   it('serializes two Deployment saves on the same revision and persists the first one', async () => {

@@ -39,7 +39,15 @@ import {
   type StopProcessResult,
   type StoredOwnership,
 } from './process';
-import { githubCloneUrl, githubHttpsUrl, gitCachePath, RepositoryGitCache } from './git-cache';
+import {
+  GIT_HTTP_TRANSPORT_ARGS,
+  GIT_TRANSIENT_NETWORK_PATTERN,
+  githubCloneUrl,
+  githubHttpsUrl,
+  gitCachePath,
+  pickForwardedNetworkEnvironment,
+  RepositoryGitCache,
+} from './git-cache';
 import { removeRepositoryPaths, repositoryRemovalPaths } from './removal';
 import {
   assertSharedSwitchPreflight,
@@ -103,20 +111,39 @@ export function buildInstancePrepareCommand(input: {
     'BRANCH="${DSH_SUPERAGENT_WORKSPACE_BASE_BRANCH:-HEAD}"',
     'TMP="${DEST}.preparing-$$"',
     'if [ ! -d "$CACHE" ]; then echo "仓库的 Git 副本尚未准备好（仓库准备未完成或失败），请先在仓库面板重试准备。" >&2; exit 75; fi',
-    'trap \'rm -rf "$TMP"\' EXIT HUP INT TERM',
+    'trap \'rm -rf "$TMP" "${TMP}.fetch-err"\' EXIT HUP INT TERM',
+    'fetch_with_retry() {',
+    '  attempt=1',
+    '  err_file="${TMP}.fetch-err"',
+    '  while :; do',
+    '    rc=0',
+    `    GIT_TERMINAL_PROMPT=0 git -C "$TMP" ${GIT_HTTP_TRANSPORT_ARGS.join(' ')} fetch --no-tags origin "$1" 2>"$err_file" || rc=$?`,
+    '    if [ "$rc" -eq 0 ]; then rm -f "$err_file"; return 0; fi',
+    '    err_msg=$(cat "$err_file" 2>/dev/null || true)',
+    '    rm -f "$err_file"',
+    `    if [ "$attempt" -lt 3 ] && printf '%s\\n' "$err_msg" | grep -Eiq ${quote(GIT_TRANSIENT_NETWORK_PATTERN)}; then`,
+    '      retry_delay=$((attempt * ${MOYU_GIT_FETCH_RETRY_DELAY_SECONDS:-1}))',
+    '      if [ "$retry_delay" -gt 0 ]; then sleep "$retry_delay"; fi',
+    '      attempt=$((attempt + 1))',
+    '      continue',
+    '    fi',
+    '    printf \'%s\\n\' "$err_msg" >&2',
+    '    return "$rc"',
+    '  done',
+    '}',
     'git -c safe.directory=\'*\' clone --no-tags --local "$CACHE" "$TMP"',
     'git -C "$TMP" remote set-url origin "$REMOTE"',
     'if ! git -C "$TMP" cat-file -e "${COMMIT}^{commit}" 2>/dev/null; then',
-    '  if [ "$BRANCH" != "HEAD" ]; then git -C "$TMP" fetch --no-tags origin "+refs/heads/${BRANCH}:refs/remotes/origin/${BRANCH}"; fi',
-    '  if ! git -C "$TMP" cat-file -e "${COMMIT}^{commit}" 2>/dev/null; then git -C "$TMP" fetch --no-tags origin "$COMMIT"; fi',
+    '  if [ "$BRANCH" != "HEAD" ]; then fetch_with_retry "+refs/heads/${BRANCH}:refs/remotes/origin/${BRANCH}"; fi',
+    '  if ! git -C "$TMP" cat-file -e "${COMMIT}^{commit}" 2>/dev/null; then fetch_with_retry "$COMMIT"; fi',
     'fi',
     'git -C "$TMP" -c advice.detachedHead=false checkout "$COMMIT"',
     `git -C "$TMP" config user.name ${name}`,
     `git -C "$TMP" config user.email ${email}`,
     'git -C "$TMP" switch -c "agent/$DSH_SUPERAGENT_NAME"',
     'if [ -e "$DEST" ]; then echo "任务工作区已存在，拒绝覆盖；请用原任务继续或新建任务。" >&2; exit 74; fi',
-    'trap - EXIT HUP INT TERM',
     'mv "$TMP" "$DEST"',
+    'trap - EXIT HUP INT TERM',
   ].join('\n');
 }
 
@@ -265,7 +292,7 @@ function baseEnvironment(): Record<string, string> {
   for (const [key, value] of Object.entries(process.env)) {
     if (value !== undefined && allowed.has(key)) result[key] = value;
   }
-  return result;
+  return { ...result, ...pickForwardedNetworkEnvironment() };
 }
 
 async function portOpen(port: number, timeoutMs = 600): Promise<boolean> {
